@@ -426,20 +426,334 @@ export function renameTotalumProject(
   );
 }
 
+export type AgentMode = 'agent' | 'plan';
+
+export interface UploadedAttachment {
+  id: string;
+  fileName: string;
+  mimeType: string;
+  size: number;
+  uploadedAt: string;
+}
+
+export interface AgentBridgeSnapshot {
+  projectId: string;
+  runId: string | null;
+  state: string;
+  stage: string;
+  startedAt: string | null;
+  finishedAt: string | null;
+  turns: number | null;
+  steps: TotalumProgressStep[];
+  totalSteps: number | null;
+  files: TotalumChangedFile[];
+  counts: {
+    reads?: number;
+    searches?: number;
+    edits?: number;
+    commands?: number;
+    failedCommands?: number;
+  } | null;
+  build: { ok?: boolean } | null;
+  tests: { runs?: number; failed?: number; failedFlows?: string[] } | null;
+  versionId: string | null;
+  failure: string | null;
+  creditsSpent: number | null;
+  previewAt: string | null;
+  realtimeConversation: TotalumConversationMessage[];
+  secretsNeeded: TotalumSecretNeeded[];
+  latestMessage: string | null;
+  errorMessage: string | null;
+  previewUrl: string | null;
+  updatedAt: string;
+}
+
+export interface AgentBridgeEvent {
+  seq: number;
+  type:
+    | 'snapshot'
+    | 'status_change'
+    | 'message'
+    | 'step'
+    | 'file'
+    | 'build'
+    | 'error'
+    | 'done';
+  projectId: string;
+  runId: string | null;
+  timestamp: string;
+  data: Record<string, unknown>;
+}
+
 export function startTotalumAgent(
   accessToken: string,
   projectId: string,
-  payload: { prompt: string; tier?: AgentTier }
+  payload: {
+    prompt: string;
+    tier?: AgentTier;
+    mode?: AgentMode;
+    attachmentIds?: string[];
+  }
 ) {
   return requestTotalumApi<{
     runId?: string;
     agentRunId?: string;
     status?: string;
     tier: AgentTier;
+    mode?: AgentMode;
+    attachments?: UploadedAttachment[];
   }>(`/api/totalum/projects/${encodeURIComponent(projectId)}/agent/start`, accessToken, {
     method: 'POST',
     body: payload,
   });
+}
+
+export function uploadTotalumAttachment(
+  accessToken: string,
+  projectId: string,
+  payload: {
+    fileName: string;
+    mimeType: string;
+    contentBase64: string;
+  }
+) {
+  return requestTotalumApi<UploadedAttachment>(
+    `/api/totalum/projects/${encodeURIComponent(projectId)}/attachments`,
+    accessToken,
+    {
+      method: 'POST',
+      body: payload,
+      timeoutMs: 30000,
+    }
+  );
+}
+
+export function deleteTotalumAttachment(
+  accessToken: string,
+  projectId: string,
+  attachmentId: string
+) {
+  return requestTotalumApi<{ deleted: boolean }>(
+    `/api/totalum/projects/${encodeURIComponent(projectId)}/attachments/${encodeURIComponent(attachmentId)}`,
+    accessToken,
+    { method: 'DELETE' }
+  );
+}
+
+export function getTotalumAgentHistory(
+  accessToken: string,
+  projectId: string,
+  afterSeq = 0
+) {
+  const qs = afterSeq > 0 ? `?afterSeq=${afterSeq}` : '';
+  return requestTotalumApi<{
+    snapshot: AgentBridgeSnapshot;
+    events: AgentBridgeEvent[];
+    stale: boolean;
+  }>(
+    `/api/totalum/projects/${encodeURIComponent(projectId)}/agent/history${qs}`,
+    accessToken
+  );
+}
+
+export interface SubscribeAgentEventsOptions {
+  accessToken: string;
+  projectId: string;
+  onSnapshot: (snapshot: AgentBridgeSnapshot) => void;
+  onEvent: (event: AgentBridgeEvent) => void;
+  onError?: (err: {
+    errorCode: string;
+    errorMessage: string;
+    retryAfterSeconds?: number | null;
+  }) => void;
+  onConnectionState?: (state: 'connecting' | 'connected' | 'reconnecting' | 'closed') => void;
+}
+
+/**
+ * Authenticated SSE stream client using fetch() + ReadableStream so Supabase JWT
+ * stays in the Authorization header. Handles reconnection with Last-Event-ID,
+ * duplicate sequence filtering, and tab visibility resyncs.
+ */
+export function subscribeTotalumAgentEvents(
+  options: SubscribeAgentEventsOptions
+): () => void {
+  let disposed = false;
+  let lastSeq = 0;
+  let retryAttempt = 0;
+  let controller: AbortController | null = null;
+  let reconnectTimer: number | null = null;
+
+  const clearReconnect = () => {
+    if (reconnectTimer !== null) {
+      window.clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+  };
+
+  const scheduleReconnect = (delayMs?: number) => {
+    if (disposed) return;
+    clearReconnect();
+    const backoff =
+      delayMs ?? Math.min(30000, 1500 * Math.pow(2, Math.min(retryAttempt, 4)));
+    retryAttempt += 1;
+    options.onConnectionState?.('reconnecting');
+    reconnectTimer = window.setTimeout(() => {
+      if (!disposed) void connect();
+    }, backoff);
+  };
+
+  const handleVisibility = () => {
+    if (disposed || document.visibilityState !== 'visible') return;
+    // Fetch latest state immediately when returning to the tab
+    void getTotalumAgentHistory(options.accessToken, options.projectId, lastSeq)
+      .then((res) => {
+        if (disposed) return;
+        options.onSnapshot(res.snapshot);
+        for (const ev of res.events) {
+          if (ev.seq > lastSeq) {
+            lastSeq = ev.seq;
+            options.onEvent(ev);
+          }
+        }
+      })
+      .catch(() => {
+        // Reconnect loop handles transient errors
+      });
+  };
+
+  document.addEventListener('visibilitychange', handleVisibility);
+
+  const connect = async () => {
+    if (disposed) return;
+    controller?.abort();
+    controller = new AbortController();
+    options.onConnectionState?.(retryAttempt > 0 ? 'reconnecting' : 'connecting');
+
+    try {
+      const qs = lastSeq > 0 ? `?afterSeq=${lastSeq}` : '';
+      const response = await fetch(
+        `/api/totalum/projects/${encodeURIComponent(options.projectId)}/agent/events${qs}`,
+        {
+          method: 'GET',
+          headers: {
+            Authorization: `Bearer ${options.accessToken}`,
+            Accept: 'text/event-stream',
+            ...(lastSeq > 0 ? { 'Last-Event-ID': String(lastSeq) } : {}),
+          },
+          signal: controller.signal,
+        }
+      );
+
+      if (!response.ok || !response.body) {
+        if (response.status === 401 || response.status === 403) {
+          options.onError?.({
+            errorCode: 'AUTH_EXPIRED',
+            errorMessage: 'Session expired. Please sign in again.',
+          });
+          options.onConnectionState?.('closed');
+          return;
+        }
+        throw new Error(`SSE HTTP ${response.status}`);
+      }
+
+      retryAttempt = 0;
+      options.onConnectionState?.('connected');
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+
+      while (!disposed) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+
+        let boundary = buffer.indexOf('\n\n');
+        while (boundary !== -1) {
+          const rawBlock = buffer.slice(0, boundary);
+          buffer = buffer.slice(boundary + 2);
+          boundary = buffer.indexOf('\n\n');
+
+          if (!rawBlock.trim() || rawBlock.startsWith(':')) continue;
+
+          let eventName = 'message';
+          let eventId: number | null = null;
+          const dataLines: string[] = [];
+
+          for (const line of rawBlock.split('\n')) {
+            if (line.startsWith('event:')) {
+              eventName = line.slice(6).trim();
+            } else if (line.startsWith('id:')) {
+              const parsedId = Number(line.slice(3).trim());
+              if (Number.isInteger(parsedId) && parsedId > 0) {
+                eventId = parsedId;
+              }
+            } else if (line.startsWith('data:')) {
+              dataLines.push(line.slice(5).trim());
+            }
+          }
+
+          if (dataLines.length === 0) continue;
+          const payloadStr = dataLines.join('\n');
+          let parsed: Record<string, unknown>;
+          try {
+            parsed = JSON.parse(payloadStr) as Record<string, unknown>;
+          } catch {
+            continue;
+          }
+
+          if (eventId !== null) {
+            if (eventId <= lastSeq) {
+              continue; // Deduplicate already-processed event
+            }
+            lastSeq = eventId;
+          }
+
+          if (eventName === 'snapshot' && parsed.snapshot) {
+            options.onSnapshot(parsed.snapshot as AgentBridgeSnapshot);
+          } else if (eventName === 'error') {
+            options.onError?.({
+              errorCode:
+                typeof parsed.errorCode === 'string'
+                  ? parsed.errorCode
+                  : 'AGENT_ERROR',
+              errorMessage:
+                typeof parsed.errorMessage === 'string'
+                  ? parsed.errorMessage
+                  : 'Agent stream error.',
+              retryAfterSeconds:
+                typeof parsed.retryAfterSeconds === 'number'
+                  ? parsed.retryAfterSeconds
+                  : null,
+            });
+          } else if (
+            typeof parsed.seq === 'number' &&
+            typeof parsed.type === 'string'
+          ) {
+            options.onEvent(parsed as unknown as AgentBridgeEvent);
+          }
+        }
+      }
+
+      // Stream ended cleanly (e.g. terminal state reached)
+      if (!disposed) {
+        options.onConnectionState?.('closed');
+      }
+    } catch (err) {
+      if (disposed) return;
+      if (err instanceof Error && err.name === 'AbortError') return;
+      scheduleReconnect();
+    }
+  };
+
+  void connect();
+
+  return () => {
+    disposed = true;
+    clearReconnect();
+    document.removeEventListener('visibilitychange', handleVisibility);
+    controller?.abort();
+  };
 }
 
 export function getTotalumAgentStatus(

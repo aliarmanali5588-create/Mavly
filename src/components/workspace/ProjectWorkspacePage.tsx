@@ -1,19 +1,31 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { motion, useReducedMotion } from 'motion/react';
 import { Eye, MessageSquare } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import {
   deployTotalumProject,
-  getTotalumAgentProgress,
-  getTotalumAgentStatus,
+  getTotalumAgentHistory,
   getTotalumDeploymentStatus,
   getTotalumPreviewStatus,
   getTotalumProject,
   startTotalumAgent,
+  subscribeTotalumAgentEvents,
   TotalumApiClientError,
+  type AgentBridgeEvent,
+  type AgentBridgeSnapshot,
+  type AgentMode,
   type AgentTier,
+  type TotalumChangedFile,
+  type TotalumConversationMessage,
+  type TotalumProgressStep,
   type TotalumProjectSummary,
+  type UploadedAttachment,
 } from '../../services/totalumApi';
+import {
+  adaptTotalumSnapshotToUIMessages,
+  isTotalumRunActive,
+  mapSnapshotToChatStatus,
+} from './totalumMessageAdapter';
 import { WorkspaceComposer } from './WorkspaceComposer';
 import { WorkspaceConversation } from './WorkspaceConversation';
 import { WorkspaceDashboardPane } from './WorkspaceDashboardPane';
@@ -141,6 +153,16 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
   const [livePreviewState, setLivePreviewState] =
     useState<LivePreviewWorkerState>('idle');
   const [livePreviewError, setLivePreviewError] = useState<string | null>(null);
+  const [liveSnapshot, setLiveSnapshot] = useState<AgentBridgeSnapshot | null>(
+    null
+  );
+  const [sseConnectionState, setSseConnectionState] = useState<
+    'connecting' | 'connected' | 'reconnecting' | 'closed'
+  >('closed');
+  const [sseSessionKey, setSseSessionKey] = useState(0);
+  const [pendingUserMessages, setPendingUserMessages] = useState<
+    Array<{ id: string; content: string; attachmentNames?: string[] }>
+  >([]);
 
   const [timelineState, setTimelineState] = useState<LiveBuildTimelineState>({
     status: 'queued',
@@ -216,77 +238,89 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
     [accessToken]
   );
 
+  const applyBridgeSnapshot = useCallback(
+    (snapshot: AgentBridgeSnapshot, opts: { probePreview?: boolean } = {}) => {
+      setLiveSnapshot(snapshot);
+      const active = isTotalumRunActive(snapshot.state);
+      const buildErr = snapshot.failure || snapshot.errorMessage || null;
+
+      if (active) {
+        codeRefreshPendingRef.current = true;
+      } else if (codeRefreshPendingRef.current) {
+        codeRefreshPendingRef.current = false;
+        setCodeRefreshSignal((value) => value + 1);
+      }
+
+      setTimelineState((prev) => ({
+        ...prev,
+        status: snapshot.state,
+        stage: snapshot.stage,
+        message: snapshot.latestMessage ?? prev.message,
+        steps: snapshot.steps,
+        changedFiles: snapshot.files,
+        secretsNeeded: snapshot.secretsNeeded,
+        buildError: buildErr,
+        creditsSpent:
+          typeof snapshot.creditsSpent === 'number'
+            ? snapshot.creditsSpent
+            : prev.creditsSpent,
+        isPolling: active,
+        retryInSeconds: null,
+        pollError: null,
+        needsAuth: false,
+      }));
+
+      // Prune optimistic user messages once Totalum echoes them
+      if (snapshot.realtimeConversation.length > 0) {
+        const echoed = new Set(
+          snapshot.realtimeConversation
+            .filter((m) => m.author === 'user' && typeof m.message === 'string')
+            .map((m) => m.message!.trim())
+        );
+        setPendingUserMessages((prev) =>
+          prev.filter((p) => !echoed.has(p.content.trim()))
+        );
+      }
+
+      const previewUrl =
+        liveProject?.temporalDevelopmentProjectUrl ??
+        liveProject?.previewUrl ??
+        snapshot.previewUrl;
+
+      if (previewUrl) {
+        if (
+          opts.probePreview ||
+          (!active && snapshot.build?.ok === true) ||
+          Boolean(snapshot.previewAt)
+        ) {
+          void probeLivePreview(snapshot.projectId, 0);
+        } else if (livePreviewStateRef.current === 'idle') {
+          setLivePreviewState('loading');
+        }
+      } else {
+        setLivePreviewState(active ? 'loading' : 'idle');
+      }
+    },
+    [
+      liveProject?.previewUrl,
+      liveProject?.temporalDevelopmentProjectUrl,
+      probeLivePreview,
+    ]
+  );
+
   const syncLiveProjectData = useCallback(
     async (opts: { probePreview?: boolean } = {}) => {
-      if (!isLiveProject || !liveProjectId || !accessToken) return;
+      if (!isLiveProject || !liveProjectId || !accessToken) return null;
 
       try {
-        const [projectData, statusData, progressData] = await Promise.all([
+        const [projectData, historyData] = await Promise.all([
           getTotalumProject(accessToken, liveProjectId),
-          getTotalumAgentStatus(accessToken, liveProjectId),
-          getTotalumAgentProgress(accessToken, liveProjectId).catch(() => null),
+          getTotalumAgentHistory(accessToken, liveProjectId),
         ]);
 
         setLiveProject(projectData);
         setSelectedTier(projectData.defaultTier ?? 'auto');
-
-        const nextStatus =
-          progressData?.state ||
-          progressData?.status ||
-          statusData.status ||
-          projectData.agentProcessStatus ||
-          projectData.agentStatus ||
-          'done';
-        const nextStage = progressData?.stage || nextStatus;
-        const buildErr =
-          progressData?.failure ||
-          statusData.errorMessage ||
-          projectData.lastBuildError ||
-          null;
-
-        const nextSecrets = statusData.secretsNeeded ?? [];
-
-        const active = isAgentStatusActive(nextStatus);
-        if (active) {
-          codeRefreshPendingRef.current = true;
-        } else if (codeRefreshPendingRef.current) {
-          codeRefreshPendingRef.current = false;
-          setCodeRefreshSignal((value) => value + 1);
-        }
-
-        setTimelineState((prev) => ({
-          ...prev,
-          status: nextStatus,
-          stage: nextStage,
-          message: statusData.latestMessage ?? prev.message,
-          steps: progressData?.steps ?? prev.steps,
-          changedFiles: progressData?.files ?? prev.changedFiles,
-          secretsNeeded: nextSecrets,
-          buildError: buildErr,
-          creditsSpent:
-            typeof progressData?.creditsSpent === 'number'
-              ? progressData.creditsSpent
-              : typeof statusData.creditsSpent === 'number'
-                ? statusData.creditsSpent
-                : prev.creditsSpent,
-          isPolling: active,
-          retryInSeconds: null,
-          pollError: null,
-          needsAuth: false,
-        }));
-
-        const previewUrl =
-          projectData.temporalDevelopmentProjectUrl ?? projectData.previewUrl;
-
-        if (previewUrl) {
-          if (opts.probePreview || !active) {
-            void probeLivePreview(liveProjectId, 0);
-          } else if (livePreviewStateRef.current === 'idle') {
-            setLivePreviewState('loading');
-          }
-        } else {
-          setLivePreviewState(active ? 'loading' : 'idle');
-        }
+        applyBridgeSnapshot(historyData.snapshot, opts);
       } catch (err) {
         if (err instanceof TotalumApiClientError && err.retryAfterSeconds) {
           const waitSec = err.retryAfterSeconds;
@@ -318,7 +352,7 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
       }
       return null;
     },
-    [isLiveProject, liveProjectId, accessToken, probeLivePreview]
+    [isLiveProject, liveProjectId, accessToken, applyBridgeSnapshot]
   );
 
   // Initialize live project messages and data when liveProjectId changes
@@ -384,60 +418,171 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
     syncLiveProjectData,
   ]);
 
-  // Active agent status polling loop (11s interval, 45m deadline, Retry-After backoff)
+  // Real-time SSE event bridge subscription while an agent run is active
+  const isRunActive = isAgentStatusActive(
+    liveSnapshot?.state ?? timelineState.status
+  );
+
   useEffect(() => {
     if (!isLiveProject || !liveProjectId || !accessToken) return;
-    if (timelineState.pollingTimedOut) return;
-    if (!isAgentStatusActive(timelineState.status)) return;
+    if (!isRunActive && sseSessionKey === 0) return;
 
-    let cancelled = false;
-
-    const scheduleNext = (delayMs: number) => {
-      if (cancelled) return;
-      agentPollTimerRef.current = window.setTimeout(async () => {
-        if (cancelled) return;
-        if (Date.now() - pollingStartRef.current > MAX_POLLING_DURATION_MS) {
-          setTimelineState((prev) => ({
-            ...prev,
-            isPolling: false,
-            pollingTimedOut: true,
-          }));
-          return;
+    const applyIncrementalEvent = (ev: AgentBridgeEvent) => {
+      setLiveSnapshot((prev) => {
+        if (!prev) return prev;
+        const data = ev.data;
+        switch (ev.type) {
+          case 'status_change': {
+            const nextState =
+              typeof data.state === 'string' ? data.state : prev.state;
+            const nextStage =
+              typeof data.stage === 'string' ? data.stage : prev.stage;
+            const nextRunId =
+              typeof data.runId === 'string' ? data.runId : prev.runId;
+            return {
+              ...prev,
+              state: nextState,
+              stage: nextStage,
+              runId: nextRunId,
+              turns:
+                typeof data.turns === 'number' ? data.turns : prev.turns,
+              totalSteps:
+                typeof data.totalSteps === 'number'
+                  ? data.totalSteps
+                  : prev.totalSteps,
+              updatedAt: ev.timestamp,
+            };
+          }
+          case 'message': {
+            const msg = data.message as TotalumConversationMessage | undefined;
+            if (!msg) return prev;
+            const existing = [...prev.realtimeConversation];
+            const idx = existing.findIndex(
+              (m) => m.id && msg.id && m.id === msg.id
+            );
+            if (idx >= 0) {
+              existing[idx] = msg;
+            } else {
+              existing.push(msg);
+            }
+            return {
+              ...prev,
+              realtimeConversation: existing,
+              latestMessage:
+                typeof msg.message === 'string'
+                  ? msg.message
+                  : prev.latestMessage,
+              updatedAt: ev.timestamp,
+            };
+          }
+          case 'step': {
+            const step = data.step as TotalumProgressStep | undefined;
+            if (!step) return prev;
+            return {
+              ...prev,
+              steps: [...prev.steps, step],
+              updatedAt: ev.timestamp,
+            };
+          }
+          case 'file': {
+            const files = Array.isArray(data.files)
+              ? (data.files as TotalumChangedFile[])
+              : prev.files;
+            return { ...prev, files, updatedAt: ev.timestamp };
+          }
+          case 'build': {
+            const nextBuild =
+              (data.build as { ok?: boolean } | null | undefined) ?? prev.build;
+            const nextTests =
+              (data.tests as AgentBridgeSnapshot['tests'] | undefined) ??
+              prev.tests;
+            const nextPreviewAt =
+              typeof data.previewAt === 'string'
+                ? data.previewAt
+                : prev.previewAt;
+            if (nextBuild?.ok === true || nextPreviewAt) {
+              void probeLivePreview(liveProjectId, 0);
+            }
+            return {
+              ...prev,
+              build: nextBuild,
+              tests: nextTests,
+              previewAt: nextPreviewAt,
+              versionId:
+                typeof data.versionId === 'string'
+                  ? data.versionId
+                  : prev.versionId,
+              updatedAt: ev.timestamp,
+            };
+          }
+          case 'done': {
+            const nextState =
+              typeof data.state === 'string' ? data.state : 'done';
+            const nextStage =
+              typeof data.stage === 'string' ? data.stage : nextState;
+            const credits =
+              typeof data.creditsSpent === 'number'
+                ? data.creditsSpent
+                : prev.creditsSpent;
+            if (codeRefreshPendingRef.current) {
+              codeRefreshPendingRef.current = false;
+              setCodeRefreshSignal((v) => v + 1);
+            }
+            void probeLivePreview(liveProjectId, 0);
+            return {
+              ...prev,
+              state: nextState,
+              stage: nextStage,
+              finishedAt:
+                typeof data.finishedAt === 'string'
+                  ? data.finishedAt
+                  : prev.finishedAt,
+              creditsSpent: credits,
+              versionId:
+                typeof data.versionId === 'string'
+                  ? data.versionId
+                  : prev.versionId,
+              updatedAt: ev.timestamp,
+            };
+          }
+          default:
+            return prev;
         }
-
-        const retrySec = await syncLiveProjectData({ probePreview: true });
-        if (cancelled) return;
-        // Keep polling while the run is active; a stable status must not stop
-        // the loop just because the effect's dependencies did not change.
-        if (!isAgentStatusActive(timelineStatusRef.current)) return;
-        scheduleNext(
-          typeof retrySec === 'number' && retrySec > 0
-            ? retrySec * 1000
-            : AGENT_POLL_INTERVAL_MS
-        );
-      }, delayMs);
+      });
     };
 
-    scheduleNext(
-      timelineState.retryInSeconds
-        ? timelineState.retryInSeconds * 1000
-        : AGENT_POLL_INTERVAL_MS
-    );
+    const unsubscribe = subscribeTotalumAgentEvents({
+      accessToken,
+      projectId: liveProjectId,
+      onSnapshot: (snap) => {
+        applyBridgeSnapshot(snap);
+      },
+      onEvent: (ev) => {
+        applyIncrementalEvent(ev);
+      },
+      onError: (err) => {
+        setTimelineState((prev) => ({
+          ...prev,
+          retryInSeconds: err.retryAfterSeconds ?? null,
+          pollError: err.errorMessage,
+          needsAuth: err.errorCode === 'AUTH_EXPIRED',
+        }));
+      },
+      onConnectionState: setSseConnectionState,
+    });
 
     return () => {
-      cancelled = true;
-      if (agentPollTimerRef.current !== null) {
-        window.clearTimeout(agentPollTimerRef.current);
-        agentPollTimerRef.current = null;
-      }
+      unsubscribe();
+      setSseConnectionState('closed');
     };
   }, [
     isLiveProject,
     liveProjectId,
     accessToken,
-    timelineState.status,
-    timelineState.pollingTimedOut,
-    syncLiveProjectData,
+    isRunActive,
+    sseSessionKey,
+    applyBridgeSnapshot,
+    probeLivePreview,
   ]);
 
   // Active deployment status polling loop
@@ -587,7 +732,9 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
 
   const handleSendMessage = async (
     content: string,
-    attachmentName?: string
+    attachmentName?: string,
+    attachments?: UploadedAttachment[],
+    requestedMode: AgentMode = 'agent'
   ) => {
     if (!isLiveProject || !liveProjectId) {
       const userMsg: WorkspaceMessage = {
@@ -616,27 +763,26 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
       return;
     }
 
-    const promptText = attachmentName
-      ? `${content}\n\nReference file noted: ${attachmentName}`
-      : content;
-
     setComposerError(null);
     setIsSendingPrompt(true);
 
-    const userMsg: WorkspaceMessage = {
-      id: `user-${Date.now()}`,
-      role: 'user',
-      content,
-      attachmentName,
-      timestamp: 'Just now',
-    };
-    setMessages((prev) => [...prev, userMsg]);
+    const pendingId = `pending-user-${Date.now()}`;
+    setPendingUserMessages((prev) => [
+      ...prev,
+      {
+        id: pendingId,
+        content,
+        attachmentNames: attachments?.map((a) => a.fileName),
+      },
+    ]);
     setLeftView('conversation');
 
     try {
       const started = await startTotalumAgent(accessToken, liveProjectId, {
-        prompt: promptText,
+        prompt: content,
         tier: selectedTier,
+        mode: requestedMode,
+        attachmentIds: attachments?.map((a) => a.id),
       });
 
       codeRefreshPendingRef.current = true;
@@ -645,13 +791,15 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
         ...prev,
         status: started.status || 'init',
         stage: 'queued',
-        message: 'Applying your requested changes...',
+        message: null,
         buildError: null,
         isPolling: true,
         pollingTimedOut: false,
         pollError: null,
       }));
+      setSseSessionKey((k) => k + 1);
     } catch (err) {
+      setPendingUserMessages((prev) => prev.filter((p) => p.id !== pendingId));
       const msg =
         err instanceof Error ? err.message : 'Unable to send prompt to agent.';
       setComposerError(msg);
@@ -765,6 +913,19 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
     setMode('preview');
     setMobilePane('workspace');
   };
+
+  const uiMessages = useMemo(
+    () =>
+      isLiveProject
+        ? adaptTotalumSnapshotToUIMessages(liveSnapshot, pendingUserMessages)
+        : [],
+    [isLiveProject, liveSnapshot, pendingUserMessages]
+  );
+
+  const chatStatus = useMemo(
+    () => mapSnapshotToChatStatus(liveSnapshot, isSendingPrompt),
+    [liveSnapshot, isSendingPrompt]
+  );
 
   const isStyleOpen = leftView === 'style';
   const livePreviewUrl =
@@ -885,6 +1046,11 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
                 onSelectPalette={setSelectedPalette}
                 activePreviewPage={activePreviewPage}
                 onSelectPreviewPage={handleSelectPreviewPageFromConversation}
+                isLiveProject={isLiveProject}
+                uiMessages={uiMessages}
+                chatStatus={chatStatus}
+                liveSnapshot={liveSnapshot}
+                sseConnectionState={sseConnectionState}
                 liveTimelineState={isLiveProject ? timelineState : null}
                 onRefreshLiveStatus={() =>
                   void syncLiveProjectData({ probePreview: true })
@@ -896,6 +1062,7 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
                     pollingTimedOut: false,
                     isPolling: true,
                   }));
+                  setSseSessionKey((k) => k + 1);
                   void syncLiveProjectData({ probePreview: true });
                 }}
                 onNavigateLogin={() => onNavigate('/login')}
@@ -923,6 +1090,9 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
               isSending={isLiveProject ? isSendingPrompt : false}
               submitError={isLiveProject ? composerError : null}
               onDismissError={() => setComposerError(null)}
+              isLiveProject={isLiveProject}
+              liveProjectId={liveProjectId}
+              accessToken={accessToken}
             />
           </div>
         </aside>

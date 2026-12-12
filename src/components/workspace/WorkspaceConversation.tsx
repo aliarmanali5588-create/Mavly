@@ -1,13 +1,24 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
+import type { ChatStatus, UIMessage } from 'ai';
 import {
   ChevronDown,
   ChevronLeft,
   ChevronRight,
   FileText,
   Folder,
+  RefreshCw,
   Sparkles,
 } from 'lucide-react';
+import { AgentChat } from '../agent-elements/agent-chat';
+import { Markdown } from '../agent-elements/markdown';
+import { SpiralLoader } from '../agent-elements/spiral-loader';
+import { TextShimmer } from '../agent-elements/text-shimmer';
+import type { AgentBridgeSnapshot } from '../../services/totalumApi';
+import {
+  formatTotalumStage,
+  isTotalumRunActive,
+} from './totalumMessageAdapter';
 import {
   COLOR_PALETTE_PRESETS,
   SITE_STRUCTURE_NODES,
@@ -22,12 +33,19 @@ import {
 
 const easeMinimal = [0.16, 1, 0.3, 1] as const;
 
+const EmptyInputSlot: React.FC = () => null;
+
 interface WorkspaceConversationProps {
   messages: WorkspaceMessage[];
   selectedPalette: ColorPalettePreset;
   onSelectPalette: (palette: ColorPalettePreset) => void;
   activePreviewPage: PreviewPageId;
   onSelectPreviewPage: (page: PreviewPageId) => void;
+  isLiveProject?: boolean;
+  uiMessages?: UIMessage[];
+  chatStatus?: ChatStatus;
+  liveSnapshot?: AgentBridgeSnapshot | null;
+  sseConnectionState?: 'connecting' | 'connected' | 'reconnecting' | 'closed';
   liveTimelineState?: LiveBuildTimelineState | null;
   onRefreshLiveStatus?: () => void;
   onResumeLivePolling?: () => void;
@@ -41,6 +59,11 @@ export const WorkspaceConversation: React.FC<WorkspaceConversationProps> = ({
   onSelectPalette,
   activePreviewPage,
   onSelectPreviewPage,
+  isLiveProject = false,
+  uiMessages = [],
+  chatStatus = 'ready',
+  liveSnapshot = null,
+  sseConnectionState = 'closed',
   liveTimelineState = null,
   onRefreshLiveStatus,
   onResumeLivePolling,
@@ -57,9 +80,13 @@ export const WorkspaceConversation: React.FC<WorkspaceConversationProps> = ({
     contact: false,
   });
 
-  // Scroll to bottom only when a new message is appended
+  // Scroll to bottom only when a new message is appended in sample mode
   useEffect(() => {
-    if (messages.length > prevCountRef.current && scrollContainerRef.current) {
+    if (
+      !isLiveProject &&
+      messages.length > prevCountRef.current &&
+      scrollContainerRef.current
+    ) {
       const container = scrollContainerRef.current;
       container.scrollTo({
         top: container.scrollHeight,
@@ -67,7 +94,7 @@ export const WorkspaceConversation: React.FC<WorkspaceConversationProps> = ({
       });
     }
     prevCountRef.current = messages.length;
-  }, [messages.length, shouldReduceMotion]);
+  }, [isLiveProject, messages.length, shouldReduceMotion]);
 
   const currentPaletteIndex = Math.max(
     0,
@@ -84,6 +111,118 @@ export const WorkspaceConversation: React.FC<WorkspaceConversationProps> = ({
   const toggleNode = (id: string) => {
     setExpandedPages((prev) => ({ ...prev, [id]: !prev[id] }));
   };
+
+  const agentError = useMemo(() => {
+    const errText =
+      liveSnapshot?.failure ||
+      liveSnapshot?.errorMessage ||
+      liveTimelineState?.buildError ||
+      null;
+    return errText ? new Error(errText) : undefined;
+  }, [
+    liveSnapshot?.failure,
+    liveSnapshot?.errorMessage,
+    liveTimelineState?.buildError,
+  ]);
+
+  const showTimelineCard = Boolean(
+    liveTimelineState &&
+      (liveTimelineState.secretsNeeded.length > 0 ||
+        liveTimelineState.pollError ||
+        (liveTimelineState.retryInSeconds !== null &&
+          liveTimelineState.retryInSeconds > 0) ||
+        liveTimelineState.pollingTimedOut)
+  );
+
+  if (isLiveProject) {
+    const runActive = isTotalumRunActive(liveSnapshot?.state);
+    const stageLabel = formatTotalumStage(
+      liveSnapshot?.stage ?? liveTimelineState?.stage
+    );
+
+    return (
+      <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+        {/* Live Totalum Stage & Connection Header */}
+        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--color-divider)] bg-[var(--color-surface-subtle)] px-3.5 py-2">
+          <div className="flex min-w-0 items-center gap-2">
+            {runActive ? (
+              <>
+                <SpiralLoader size={14} />
+                <TextShimmer
+                  as="span"
+                  duration={1.4}
+                  className="truncate text-[12px] font-medium"
+                >
+                  {stageLabel}
+                </TextShimmer>
+              </>
+            ) : (
+              <span className="truncate text-[12px] font-medium text-[var(--color-text-secondary)]">
+                {stageLabel}
+              </span>
+            )}
+            {sseConnectionState === 'reconnecting' && (
+              <span className="rounded bg-[var(--color-warning-bg)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--color-warning)]">
+                Reconnecting
+              </span>
+            )}
+            {typeof liveSnapshot?.creditsSpent === 'number' && (
+              <span className="text-[11px] text-[var(--color-text-muted)] tabular-nums">
+                · {liveSnapshot.creditsSpent} credits
+              </span>
+            )}
+          </div>
+
+          <button
+            type="button"
+            onClick={() => onRefreshLiveStatus?.()}
+            title="Sync build status"
+            aria-label="Sync build status"
+            className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md border border-[var(--color-border)] bg-[var(--color-surface-elevated)] px-2 text-[11px] font-medium text-[var(--color-text-secondary)] transition-colors hover:border-[var(--color-accent)]/45 hover:text-[var(--color-text-primary)]"
+          >
+            <RefreshCw className="h-3 w-3" strokeWidth={1.85} />
+            <span>Sync</span>
+          </button>
+        </div>
+
+        {/* Official AgentChat Message Stream */}
+        <AgentChat
+          messages={uiMessages}
+          status={chatStatus}
+          error={agentError}
+          onSend={() => {
+            // Submission handled by locked WorkspaceComposer below
+          }}
+          onStop={() => {
+            // Totalum vcaas does not expose a cancel endpoint; no-op
+          }}
+          slots={{ InputBar: EmptyInputSlot }}
+          showCopyToolbar={true}
+          enableImagePreview={true}
+          className="min-h-0 flex-1 bg-transparent"
+          classNames={{
+            root: 'min-h-0 flex-1',
+            userMessage:
+              'rounded-2xl border border-[var(--color-border)] bg-[var(--color-surface-subtle)] text-[var(--color-text-primary)]',
+            inputBar: 'hidden',
+          }}
+        />
+
+        {/* Actionable Notices (Auth, Secrets, Rate Limit) */}
+        {showTimelineCard && liveTimelineState && (
+          <div className="shrink-0 border-t border-[var(--color-divider)] px-3 py-2.5 max-h-[220px] overflow-y-auto">
+            <TotalumBuildTimelineCard
+              state={liveTimelineState}
+              onRefreshStatus={() => onRefreshLiveStatus?.()}
+              onResumePolling={() => onResumeLivePolling?.()}
+              onNavigateLogin={onNavigateLogin}
+              onOpenSampleWorkspace={onOpenSampleWorkspace}
+            />
+          </div>
+        )}
+      </div>
+    );
+  }
 
   return (
     <div
@@ -137,9 +276,9 @@ export const WorkspaceConversation: React.FC<WorkspaceConversationProps> = ({
                     {msg.timestamp}
                   </span>
                 </div>
-                <p className="mt-1.5 text-[13.5px] leading-[1.6] text-[var(--color-text-secondary)]">
-                  {msg.content}
-                </p>
+                <div className="mt-1.5 text-[13.5px] leading-[1.6] text-[var(--color-text-secondary)]">
+                  <Markdown content={msg.content} />
+                </div>
                 {msg.isDemoResponse && (
                   <p className="mt-1.5 text-[11.5px] text-[var(--color-text-muted)]">
                     Demo assistant reply · Live AI generation is not connected
@@ -328,16 +467,6 @@ export const WorkspaceConversation: React.FC<WorkspaceConversationProps> = ({
           </motion.div>
         );
       })}
-
-      {liveTimelineState && (
-        <TotalumBuildTimelineCard
-          state={liveTimelineState}
-          onRefreshStatus={() => onRefreshLiveStatus?.()}
-          onResumePolling={() => onResumeLivePolling?.()}
-          onNavigateLogin={onNavigateLogin}
-          onOpenSampleWorkspace={onOpenSampleWorkspace}
-        />
-      )}
     </div>
   );
 };

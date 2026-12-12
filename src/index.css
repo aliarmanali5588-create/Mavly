@@ -272,5 +272,35 @@
 @import "../templates/template7/styles.css";
 @import "../templates/template8/styles.css";
 
+/* Official Agent Elements styles + Mavly Porcelain / Forest Green / Obsidian theme tokens */
+@import "./components/agent-elements/agent-ui.css";
+
+:root,
+[data-theme="light"],
+[data-theme="dark"] {
+  --an-border-radius: 14px;
+  --an-tool-border-radius: 10px;
+  --an-background: var(--color-surface);
+  --an-background-secondary: var(--color-surface-subtle);
+  --an-background-tertiary: var(--color-surface-elevated);
+  --an-foreground: var(--color-text-primary);
+  --an-foreground-muted: var(--color-text-secondary);
+  --an-foreground-subtle: var(--color-text-muted);
+  --an-border-color: var(--color-border);
+  --an-primary-color: var(--color-accent);
+  --an-user-message-bg: var(--color-surface-subtle);
+  --an-user-message-text: var(--color-text-primary);
+  --an-input-background: var(--color-surface-subtle);
+  --an-input-border-color: var(--color-border-strong);
+  --an-input-color: var(--color-text-primary);
+  --an-input-placeholder-color: var(--color-text-muted);
+  --an-send-button-bg: var(--color-accent);
+  --an-send-button-color: var(--color-accent-contrast);
+  --an-tool-background: var(--color-surface-elevated);
+  --an-tool-border-color: var(--color-border);
+  --an-tool-color: var(--color-text-primary);
+  --an-tool-color-muted: var(--color-text-muted);
+}
+
 
 

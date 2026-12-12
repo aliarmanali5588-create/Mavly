@@ -1,4 +1,15 @@
-import { Router, type NextFunction, type Request, type Response } from 'express';
+import express, { Router, type NextFunction, type Request, type Response } from 'express';
+import {
+  appendProjectEvent,
+  deleteOwnedAttachment,
+  diffAndRecordSnapshot,
+  fetchAndBuildAgentSnapshot,
+  getOwnedAttachments,
+  getProjectEventsSince,
+  getProjectSnapshot,
+  isTerminalAgentState,
+  storeAttachment,
+} from '../agentBridge.ts';
 import {
   computeOwnershipHmac,
   isServiceRoleKey,
@@ -1234,18 +1245,52 @@ export function createTotalumRouter(config: ServerConfig): Router {
         const client = req.supabaseAdmin!;
         const body = (req.body ?? {}) as Record<string, unknown>;
 
+        const requestedMode =
+          typeof body.mode === 'string' ? body.mode.trim().toLowerCase() : 'agent';
+        if (requestedMode !== 'agent') {
+          sendError(
+            res,
+            400,
+            'PLAN_MODE_UNAVAILABLE',
+            'Plan-only mode is not supported by the Totalum build engine. Use Agent mode to run prompts.'
+          );
+          return;
+        }
+
         const prompt =
           typeof body.prompt === 'string' ? body.prompt.trim() : '';
         if (!prompt) {
           sendError(res, 400, 'PROMPT_REQUIRED', 'Follow-up prompt is required.');
           return;
         }
-        if (prompt.length > 40000) {
+
+        const rawAttachmentIds = Array.isArray(body.attachmentIds)
+          ? body.attachmentIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+          : [];
+        const verifiedAttachments =
+          rawAttachmentIds.length > 0
+            ? getOwnedAttachments(projectId, user.id, rawAttachmentIds.slice(0, 5))
+            : [];
+
+        let effectivePrompt = prompt;
+        if (verifiedAttachments.length > 0) {
+          const attachmentContext = verifiedAttachments
+            .map((att) => {
+              const header = `[Attached file: ${att.fileName} (${att.mimeType}, ${att.size} bytes)]`;
+              return att.textPreview
+                ? `${header}\n\`\`\`\n${att.textPreview}\n\`\`\``
+                : header;
+            })
+            .join('\n\n');
+          effectivePrompt = `${prompt}\n\n${attachmentContext}`;
+        }
+
+        if (effectivePrompt.length > 40000) {
           sendError(
             res,
             400,
             'PROMPT_TOO_LONG',
-            'Prompt must be 40,000 characters or fewer.'
+            'Prompt (including text attachments) must be 40,000 characters or fewer.'
           );
           return;
         }
@@ -1259,7 +1304,7 @@ export function createTotalumRouter(config: ServerConfig): Router {
           `/projects/${encodeURIComponent(projectId)}/agent/start`,
           {
             method: 'POST',
-            body: { prompt, tier },
+            body: { prompt: effectivePrompt, tier },
             timeoutMs: 25000,
           }
         );
@@ -1271,11 +1316,18 @@ export function createTotalumRouter(config: ServerConfig): Router {
 
         const startedData = remoteRes.data ?? {};
         const runId = asString(startedData.runId);
+        const startedStatus = asString(startedData.status) ?? 'init';
 
         await updateOwnedProjectInDb(client, projectId, user.id, {
           default_tier: tier,
-          agent_status: asString(startedData.status) ?? 'init',
+          agent_status: startedStatus,
           last_build_error: null,
+        });
+
+        appendProjectEvent(projectId, 'status_change', runId, {
+          state: startedStatus,
+          stage: 'queued',
+          runId,
         });
 
         res.json({
@@ -1283,9 +1335,17 @@ export function createTotalumRouter(config: ServerConfig): Router {
           data: {
             ...startedData,
             projectId,
-            status: asString(startedData.status) ?? 'init',
+            status: startedStatus,
             ...(runId ? { runId } : {}),
             tier,
+            mode: 'agent',
+            attachments: verifiedAttachments.map((att) => ({
+              id: att.id,
+              fileName: att.fileName,
+              mimeType: att.mimeType,
+              size: att.size,
+              uploadedAt: att.uploadedAt,
+            })),
           },
         });
       } catch (err) {
@@ -1411,6 +1471,356 @@ export function createTotalumRouter(config: ServerConfig): Router {
           'Unable to check build progress. Please try again.'
         );
       }
+    }
+  );
+
+  // Fetch latest snapshot + persisted event history for workspace reconnect/reload
+  router.get(
+    '/projects/:projectId/agent/history',
+    requireOwnedProject,
+    async (req: AuthedRequest, res) => {
+      try {
+        const projectId = req.ownedProject!.project_id;
+        const afterSeqRaw = Number(req.query.afterSeq ?? 0);
+        const afterSeq =
+          Number.isInteger(afterSeqRaw) && afterSeqRaw > 0 ? afterSeqRaw : 0;
+
+        const result = await fetchAndBuildAgentSnapshot(
+          config,
+          projectId,
+          req.ownedProject!.preview_url
+        );
+
+        if (!result.ok || !result.snapshot) {
+          const cached = getProjectSnapshot(projectId);
+          if (cached) {
+            res.json({
+              errors: null,
+              data: {
+                snapshot: cached,
+                events: getProjectEventsSince(projectId, afterSeq),
+                stale: true,
+              },
+            });
+            return;
+          }
+          sendError(
+            res,
+            result.error?.status ?? 502,
+            result.error?.errorCode ?? 'AGENT_HISTORY_FAILED',
+            result.error?.errorMessage ?? 'Unable to load agent history.',
+            undefined,
+            result.error?.retryAfterSeconds
+          );
+          return;
+        }
+
+        diffAndRecordSnapshot(projectId, result.snapshot);
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({
+          errors: null,
+          data: {
+            snapshot: result.snapshot,
+            events: getProjectEventsSince(projectId, afterSeq),
+            stale: false,
+          },
+        });
+      } catch (err) {
+        console.error('[totalum] agent history failed:', {
+          error: err instanceof Error ? err.message : String(err),
+        });
+        sendError(
+          res,
+          500,
+          'AGENT_HISTORY_FAILED',
+          'Unable to load agent history.'
+        );
+      }
+    }
+  );
+
+  // Real-time Server-Sent Events (SSE) bridge polling Totalum every 11s while active
+  router.get(
+    '/projects/:projectId/agent/events',
+    requireOwnedProject,
+    async (req: AuthedRequest, res) => {
+      const projectId = req.ownedProject!.project_id;
+      const user = req.verifiedUser!;
+      const client = req.supabaseAdmin!;
+      const lastEventIdHeader = req.headers['last-event-id'];
+      const afterSeqRaw = Number(
+        (typeof lastEventIdHeader === 'string' ? lastEventIdHeader : undefined) ??
+          req.query.afterSeq ??
+          0
+      );
+      const afterSeq =
+        Number.isInteger(afterSeqRaw) && afterSeqRaw > 0 ? afterSeqRaw : 0;
+
+      res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('Connection', 'keep-alive');
+      res.setHeader('X-Accel-Buffering', 'no');
+      res.flushHeaders?.();
+
+      let closed = false;
+      let pollTimer: ReturnType<typeof setTimeout> | null = null;
+      let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+
+      const writeSse = (id: number | null, event: string, data: unknown) => {
+        if (closed || res.writableEnded) return;
+        if (id !== null) {
+          res.write(`id: ${id}\n`);
+        }
+        res.write(`event: ${event}\n`);
+        res.write(`data: ${JSON.stringify(data)}\n\n`);
+      };
+
+      const cleanup = () => {
+        if (closed) return;
+        closed = true;
+        if (pollTimer !== null) {
+          clearTimeout(pollTimer);
+          pollTimer = null;
+        }
+        if (heartbeatTimer !== null) {
+          clearInterval(heartbeatTimer);
+          heartbeatTimer = null;
+        }
+        if (!res.writableEnded) {
+          res.end();
+        }
+      };
+
+      req.on('close', cleanup);
+      res.on('close', cleanup);
+
+      heartbeatTimer = setInterval(() => {
+        if (closed || res.writableEnded) return;
+        res.write(': heartbeat\n\n');
+      }, 15000);
+
+      const syncDbState = async (
+        state: string,
+        errorMessage: string | null
+      ) => {
+        try {
+          const isFinished = isTerminalAgentState(state);
+          await updateOwnedProjectInDb(client, projectId, user.id, {
+            agent_status: state,
+            ...(errorMessage
+              ? { last_build_error: errorMessage }
+              : isFinished
+                ? { last_build_error: null }
+                : {}),
+          });
+        } catch {
+          // Non-fatal DB sync error during SSE stream
+        }
+      };
+
+      const pollOnce = async (isInitial: boolean) => {
+        if (closed) return;
+        const result = await fetchAndBuildAgentSnapshot(
+          config,
+          projectId,
+          req.ownedProject!.preview_url
+        );
+        if (closed) return;
+
+        if (!result.ok || !result.snapshot) {
+          const errInfo = result.error;
+          writeSse(null, 'error', {
+            errorCode: errInfo?.errorCode ?? 'AGENT_POLL_ERROR',
+            errorMessage:
+              errInfo?.errorMessage ?? 'Unable to reach Totalum agent status.',
+            retryAfterSeconds: errInfo?.retryAfterSeconds ?? null,
+          });
+          if (errInfo?.status === 401 || errInfo?.status === 403) {
+            cleanup();
+            return;
+          }
+          const delayMs =
+            errInfo?.retryAfterSeconds && errInfo.retryAfterSeconds > 0
+              ? errInfo.retryAfterSeconds * 1000
+              : 12000;
+          pollTimer = setTimeout(() => void pollOnce(false), delayMs);
+          return;
+        }
+
+        const snapshot = result.snapshot;
+        const emitted = diffAndRecordSnapshot(projectId, snapshot);
+
+        if (isInitial) {
+          if (afterSeq > 0) {
+            const missed = getProjectEventsSince(projectId, afterSeq);
+            for (const ev of missed) {
+              writeSse(ev.seq, ev.type, ev);
+            }
+          }
+          writeSse(
+            emitted[emitted.length - 1]?.seq ?? null,
+            'snapshot',
+            { snapshot }
+          );
+        } else {
+          for (const ev of emitted) {
+            writeSse(ev.seq, ev.type, ev);
+          }
+        }
+
+        await syncDbState(snapshot.state, snapshot.errorMessage);
+        if (closed) return;
+
+        if (isTerminalAgentState(snapshot.state)) {
+          // Keep stream open briefly or close cleanly after emitting terminal state
+          cleanup();
+          return;
+        }
+
+        pollTimer = setTimeout(() => void pollOnce(false), 11000);
+      };
+
+      void pollOnce(true);
+    }
+  );
+
+  const ALLOWED_ATTACHMENT_MIMES = new Set([
+    'image/png',
+    'image/jpeg',
+    'image/webp',
+    'image/gif',
+    'image/svg+xml',
+    'text/plain',
+    'text/markdown',
+    'text/csv',
+    'text/html',
+    'text/css',
+    'application/json',
+    'application/pdf',
+  ]);
+  const TEXT_ATTACHMENT_MIMES = new Set([
+    'text/plain',
+    'text/markdown',
+    'text/csv',
+    'text/html',
+    'text/css',
+    'application/json',
+    'image/svg+xml',
+  ]);
+  const MAX_ATTACHMENT_BYTES = 4 * 1024 * 1024;
+
+  // Upload a validated file attachment for a prompt
+  router.post(
+    '/projects/:projectId/attachments',
+    express.json({ limit: '6mb' }),
+    requireOwnedProject,
+    requireMutationAllowance,
+    async (req: AuthedRequest, res) => {
+      try {
+        const projectId = req.ownedProject!.project_id;
+        const user = req.verifiedUser!;
+        const body = (req.body ?? {}) as Record<string, unknown>;
+
+        const rawName =
+          typeof body.fileName === 'string' ? body.fileName.trim() : '';
+        const sanitizedName = rawName.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 160);
+        if (!sanitizedName || sanitizedName.startsWith('.')) {
+          sendError(res, 400, 'INVALID_FILE_NAME', 'A valid file name is required.');
+          return;
+        }
+
+        const mimeType =
+          typeof body.mimeType === 'string'
+            ? body.mimeType.trim().toLowerCase()
+            : '';
+        if (!ALLOWED_ATTACHMENT_MIMES.has(mimeType)) {
+          sendError(
+            res,
+            400,
+            'UNSUPPORTED_FILE_TYPE',
+            'Supported file types: PNG, JPG, WebP, GIF, SVG, TXT, MD, JSON, CSV, HTML, CSS, PDF.'
+          );
+          return;
+        }
+
+        const contentBase64 =
+          typeof body.contentBase64 === 'string'
+            ? body.contentBase64.replace(/^data:[^;]+;base64,/, '').trim()
+            : '';
+        if (!contentBase64) {
+          sendError(res, 400, 'EMPTY_FILE', 'File content is required.');
+          return;
+        }
+
+        const buffer = Buffer.from(contentBase64, 'base64');
+        if (buffer.length === 0 || buffer.length > MAX_ATTACHMENT_BYTES) {
+          sendError(
+            res,
+            400,
+            'FILE_TOO_LARGE',
+            'Attachment must be between 1 byte and 4 MB.'
+          );
+          return;
+        }
+
+        let textPreview: string | undefined;
+        if (TEXT_ATTACHMENT_MIMES.has(mimeType)) {
+          textPreview = buffer.toString('utf8').slice(0, 12000);
+        }
+
+        const saved = storeAttachment({
+          projectId,
+          ownerId: user.id,
+          fileName: sanitizedName,
+          mimeType,
+          size: buffer.length,
+          textPreview,
+        });
+
+        res.status(201).json({
+          errors: null,
+          data: {
+            id: saved.id,
+            fileName: saved.fileName,
+            mimeType: saved.mimeType,
+            size: saved.size,
+            uploadedAt: saved.uploadedAt,
+          },
+        });
+      } catch (err) {
+        console.error('[totalum] attachment upload failed:', {
+          error: err instanceof Error ? err.message : String(err),
+        });
+        sendError(
+          res,
+          500,
+          'ATTACHMENT_UPLOAD_FAILED',
+          'Unable to upload attachment. Please try again.'
+        );
+      }
+    }
+  );
+
+  // Remove a previously uploaded attachment
+  router.delete(
+    '/projects/:projectId/attachments/:attachmentId',
+    requireOwnedProject,
+    async (req: AuthedRequest, res) => {
+      const projectId = req.ownedProject!.project_id;
+      const user = req.verifiedUser!;
+      const attachmentId =
+        typeof req.params.attachmentId === 'string'
+          ? req.params.attachmentId
+          : '';
+      if (!attachmentId) {
+        sendError(res, 400, 'INVALID_ATTACHMENT_ID', 'Attachment ID is required.');
+        return;
+      }
+      const deleted = deleteOwnedAttachment(projectId, user.id, attachmentId);
+      res.json({
+        errors: null,
+        data: { deleted },
+      });
     }
   );
 
