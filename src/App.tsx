@@ -36,6 +36,7 @@ import {
   PROJECT_WORKSPACE_ROUTE,
 } from './components/workspace/workspaceData';
 import { AdminRouter } from './components/admin/AdminRouter';
+import { PlatformAnnouncementBanner } from './components/announcements/PlatformAnnouncementBanner';
 import { useAdaptiveFavicon } from './utils/adaptiveFavicon';
 import { ThemeProvider } from './context/ThemeContext';
 import { AuthProvider, useAuth } from './context/AuthContext';
@@ -574,6 +575,8 @@ function AppRoutes() {
         id="top"
         className="min-h-[100dvh] w-full bg-[var(--color-background)] text-[var(--color-text-primary)]"
       >
+        <PlatformAnnouncementBanner placement="homepage" />
+
         <Navbar
           activeSection={activeSection}
           onNavigateToSection={navigateToSection}

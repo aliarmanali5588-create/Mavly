@@ -1,10 +1,13 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { Search, X } from 'lucide-react';
 import { MavlyButton } from '../MavlyButton';
 import {
   ADMIN_MAVLY_PLANS,
-  type AdminDemoTransaction,
+  type AdminPaymentDetail,
+  type AdminPaymentFilters,
+  type AdminPaymentRefundRow,
+  type AdminPaymentTransaction,
   type MavlyPlanTier,
   type PaymentCurrency,
   type PaymentStatus,
@@ -12,10 +15,19 @@ import {
 
 const easeMinimal = [0.16, 1, 0.3, 1] as const;
 
-type TxDateRangeFilter = 'all' | '7d' | '30d' | '90d';
+type TxDateRangeFilter = AdminPaymentFilters['dateRange'];
 type PaidPlanTier = Exclude<MavlyPlanTier, 'Free'>;
 
-const PAID_PLANS = ADMIN_MAVLY_PLANS.filter((p) => p.isPaid);
+const PLAN_FILTER_OPTIONS: readonly {
+  value: PaidPlanTier | 'Credit pack';
+  label: string;
+}[] = [
+  ...ADMIN_MAVLY_PLANS.filter((plan) => plan.isPaid).map((plan) => ({
+    value: plan.name as PaidPlanTier,
+    label: plan.name,
+  })),
+  { value: 'Credit pack', label: 'Credit packs' },
+];
 
 function formatTxAmount(amount: number, currency: PaymentCurrency): string {
   if (currency === 'USD') {
@@ -46,26 +58,33 @@ const STATUS_STYLE_MAP: Record<PaymentStatus, string> = {
 };
 
 interface TransactionTableProps {
-  transactions: readonly AdminDemoTransaction[];
+  transactions: readonly AdminPaymentTransaction[];
+  filters: AdminPaymentFilters;
+  onFiltersChange: (next: AdminPaymentFilters) => void;
+  loading: boolean;
+  error: string | null;
+  onRetry: () => void;
+  onLoadDetail: (paymentId: string) => Promise<AdminPaymentDetail>;
 }
 
 export const TransactionTable: React.FC<TransactionTableProps> = ({
   transactions,
+  filters,
+  onFiltersChange,
+  loading,
+  error,
+  onRetry,
+  onLoadDetail,
 }) => {
   const shouldReduceMotion = useReducedMotion();
-  const [search, setSearch] = useState('');
-  const [currencyFilter, setCurrencyFilter] = useState<'all' | PaymentCurrency>(
-    'all'
-  );
-  const [statusFilter, setStatusFilter] = useState<'all' | PaymentStatus>(
-    'all'
-  );
-  const [planFilter, setPlanFilter] = useState<'all' | PaidPlanTier>('all');
-  const [dateRangeFilter, setDateRangeFilter] =
-    useState<TxDateRangeFilter>('all');
-  const [selectedTx, setSelectedTx] = useState<AdminDemoTransaction | null>(
+  const [selectedTx, setSelectedTx] = useState<AdminPaymentTransaction | null>(
     null
   );
+  const [refunds, setRefunds] = useState<AdminPaymentRefundRow[]>([]);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [detailError, setDetailError] = useState<string | null>(null);
+
+  const selectedTxId = selectedTx?.id ?? null;
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -77,58 +96,105 @@ export const TransactionTable: React.FC<TransactionTableProps> = ({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, []);
 
-  const filtered = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    const refMs = new Date('2026-12-08T00:00:00Z').getTime();
+  useEffect(() => {
+    if (!selectedTxId) {
+      setRefunds([]);
+      setDetailError(null);
+      setDetailLoading(false);
+      return;
+    }
 
-    return transactions.filter((tx) => {
-      if (
-        q &&
-        !tx.id.toLowerCase().includes(q) &&
-        !tx.userEmail.toLowerCase().includes(q)
-      ) {
-        return false;
-      }
-      if (currencyFilter !== 'all' && tx.currency !== currencyFilter) {
-        return false;
-      }
-      if (statusFilter !== 'all' && tx.status !== statusFilter) {
-        return false;
-      }
-      if (planFilter !== 'all' && tx.plan !== planFilter) {
-        return false;
-      }
-      if (dateRangeFilter !== 'all') {
-        const txMs = new Date(`${tx.paymentDate}T00:00:00Z`).getTime();
-        const diffDays = (refMs - txMs) / (1000 * 60 * 60 * 24);
-        if (dateRangeFilter === '7d' && diffDays > 7) return false;
-        if (dateRangeFilter === '30d' && diffDays > 30) return false;
-        if (dateRangeFilter === '90d' && diffDays > 90) return false;
-      }
-      return true;
-    });
-  }, [
-    transactions,
-    search,
-    currencyFilter,
-    statusFilter,
-    planFilter,
-    dateRangeFilter,
-  ]);
+    let cancelled = false;
+    setRefunds([]);
+    setDetailError(null);
+    setDetailLoading(true);
+
+    onLoadDetail(selectedTxId)
+      .then((detail) => {
+        if (!cancelled) setRefunds(detail.refunds);
+      })
+      .catch((err: unknown) => {
+        if (cancelled) return;
+        setDetailError(
+          err instanceof Error
+            ? err.message
+            : 'Refund details could not be loaded.'
+        );
+      })
+      .finally(() => {
+        if (!cancelled) setDetailLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedTxId, onLoadDetail]);
 
   const hasFilters =
-    search.trim() !== '' ||
-    currencyFilter !== 'all' ||
-    statusFilter !== 'all' ||
-    planFilter !== 'all' ||
-    dateRangeFilter !== 'all';
+    filters.search.trim() !== '' ||
+    filters.currency !== 'all' ||
+    filters.status !== 'all' ||
+    filters.plan !== 'all' ||
+    filters.dateRange !== 'all';
 
   const resetFilters = () => {
-    setSearch('');
-    setCurrencyFilter('all');
-    setStatusFilter('all');
-    setPlanFilter('all');
-    setDateRangeFilter('all');
+    onFiltersChange({
+      search: '',
+      currency: 'all',
+      status: 'all',
+      plan: 'all',
+      dateRange: 'all',
+    });
+  };
+
+  const renderEmptyState = () => {
+    if (error) {
+      return (
+        <div className="px-6 py-12 text-center">
+          <p className="text-[14.5px] font-medium text-[var(--color-text-primary)]">
+            Payments could not be loaded
+          </p>
+          <p className="mt-1 text-[13px] text-[var(--color-text-muted)]">
+            {error}
+          </p>
+          <div className="mt-4">
+            <MavlyButton variant="secondary" size="sm" onClick={onRetry}>
+              Retry
+            </MavlyButton>
+          </div>
+        </div>
+      );
+    }
+
+    if (loading) {
+      return (
+        <div className="px-6 py-12 text-center">
+          <p className="text-[13px] text-[var(--color-text-muted)]">
+            Loading payment records…
+          </p>
+        </div>
+      );
+    }
+
+    return (
+      <div className="px-6 py-12 text-center">
+        <p className="text-[14.5px] font-medium text-[var(--color-text-primary)]">
+          {hasFilters ? 'No matching transactions' : 'No payments recorded yet'}
+        </p>
+        <p className="mt-1 text-[13px] text-[var(--color-text-muted)]">
+          {hasFilters
+            ? 'Adjust search, currency, status, plan, or date filters to review recorded payments.'
+            : 'Verified payments appear here automatically once a checkout completes.'}
+        </p>
+        {hasFilters && (
+          <div className="mt-4">
+            <MavlyButton variant="secondary" size="sm" onClick={resetFilters}>
+              Clear filters
+            </MavlyButton>
+          </div>
+        )}
+      </div>
+    );
   };
 
   return (
@@ -146,8 +212,10 @@ export const TransactionTable: React.FC<TransactionTableProps> = ({
             />
             <input
               type="search"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
+              value={filters.search}
+              onChange={(e) =>
+                onFiltersChange({ ...filters, search: e.target.value })
+              }
               placeholder="Search transaction ID or email..."
               aria-label="Search transaction ID or email"
               className="h-9 w-full rounded-lg border border-[var(--color-border)] bg-[var(--color-surface-subtle)] pl-9 pr-3 text-[13px] text-[var(--color-text-primary)] placeholder:text-[var(--color-text-muted)] focus:border-[var(--color-accent)] focus:bg-[var(--color-surface)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)]/20"
@@ -157,9 +225,12 @@ export const TransactionTable: React.FC<TransactionTableProps> = ({
           <div className="flex flex-wrap items-center gap-2">
             <select
               aria-label="Filter by currency"
-              value={currencyFilter}
+              value={filters.currency}
               onChange={(e) =>
-                setCurrencyFilter(e.target.value as 'all' | PaymentCurrency)
+                onFiltersChange({
+                  ...filters,
+                  currency: e.target.value as 'all' | PaymentCurrency,
+                })
               }
               className="h-9 cursor-pointer rounded-lg border border-[var(--color-border)] bg-[var(--color-surface)] px-3 text-[12.5px] font-medium text-[var(--color-text-secondary)] focus:border-[var(--color-accent)] focus:outline-none"
             >
@@ -170,9 +241,12 @@ export const TransactionTable: React.FC<TransactionTableProps> = ({
 
             <select
               aria-label="Filter by payment status"
-              value={statusFilter}
+              value={filters.status}
               onChange={(e) =>
-                setStatusFilter(e.target.value as 'all' | PaymentStatus)
+                onFiltersChange({
+                  ...filters,
+                  status: e.target.value as 'all' | PaymentStatus,
+                })
               }
               className="h-9 cursor-pointer rounded-lg border border-[var(--color-border)] bg-[var(--color-surface)] px-3 text-[12.5px] font-medium text-[var(--color-text-secondary)] focus:border-[var(--color-accent)] focus:outline-none"
             >
@@ -185,25 +259,31 @@ export const TransactionTable: React.FC<TransactionTableProps> = ({
 
             <select
               aria-label="Filter by plan"
-              value={planFilter}
+              value={filters.plan}
               onChange={(e) =>
-                setPlanFilter(e.target.value as 'all' | PaidPlanTier)
+                onFiltersChange({
+                  ...filters,
+                  plan: e.target.value as AdminPaymentFilters['plan'],
+                })
               }
               className="h-9 cursor-pointer rounded-lg border border-[var(--color-border)] bg-[var(--color-surface)] px-3 text-[12.5px] font-medium text-[var(--color-text-secondary)] focus:border-[var(--color-accent)] focus:outline-none"
             >
               <option value="all">All Plans</option>
-              {PAID_PLANS.map((plan) => (
-                <option key={plan.id} value={plan.id}>
-                  {plan.name}
+              {PLAN_FILTER_OPTIONS.map((plan) => (
+                <option key={plan.value} value={plan.value}>
+                  {plan.label}
                 </option>
               ))}
             </select>
 
             <select
               aria-label="Filter by date range"
-              value={dateRangeFilter}
+              value={filters.dateRange}
               onChange={(e) =>
-                setDateRangeFilter(e.target.value as TxDateRangeFilter)
+                onFiltersChange({
+                  ...filters,
+                  dateRange: e.target.value as TxDateRangeFilter,
+                })
               }
               className="h-9 cursor-pointer rounded-lg border border-[var(--color-border)] bg-[var(--color-surface)] px-3 text-[12.5px] font-medium text-[var(--color-text-secondary)] focus:border-[var(--color-accent)] focus:outline-none"
             >
@@ -226,27 +306,8 @@ export const TransactionTable: React.FC<TransactionTableProps> = ({
         </div>
 
         {/* Transactions Table */}
-        {filtered.length === 0 ? (
-          <div className="px-6 py-12 text-center">
-            <p className="text-[14.5px] font-medium text-[var(--color-text-primary)]">
-              No matching demonstration transactions
-            </p>
-            <p className="mt-1 text-[13px] text-[var(--color-text-muted)]">
-              Adjust currency, status, plan, or date filters to view sample
-              transactions.
-            </p>
-            {hasFilters && (
-              <div className="mt-4">
-                <MavlyButton
-                  variant="secondary"
-                  size="sm"
-                  onClick={resetFilters}
-                >
-                  Clear filters
-                </MavlyButton>
-              </div>
-            )}
-          </div>
+        {transactions.length === 0 ? (
+          renderEmptyState()
         ) : (
           <div className="overflow-x-auto overscroll-x-contain">
             <table className="w-full min-w-[780px] border-collapse text-left">
@@ -276,18 +337,24 @@ export const TransactionTable: React.FC<TransactionTableProps> = ({
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--color-divider)] text-[13.5px]">
-                {filtered.map((tx) => (
+                {transactions.map((tx) => (
                   <tr
                     key={tx.id}
                     onClick={() => setSelectedTx(tx)}
                     className="cursor-pointer transition-colors duration-150 hover:bg-[var(--color-surface-hover)]"
                   >
                     <td className="px-4 py-3 font-mono text-[12.5px] font-medium text-[var(--color-text-primary)]">
-                      {tx.id}
+                      {tx.transactionId}
                     </td>
-                    <td className="px-4 py-3 text-[var(--color-text-secondary)]">{tx.userEmail}</td>
+                    <td className="px-4 py-3 text-[var(--color-text-secondary)]">
+                      {tx.userEmail ?? (
+                        <span className="text-[var(--color-text-muted)]">
+                          Unresolved — needs reconciliation
+                        </span>
+                      )}
+                    </td>
                     <td className="px-4 py-3 font-medium text-[var(--color-text-primary)]">
-                      {tx.plan}
+                      {tx.planLabel}
                     </td>
                     <td className="px-4 py-3 text-right font-semibold text-[var(--color-text-primary)] tabular-nums">
                       {formatTxAmount(tx.amount, tx.currency)}
@@ -343,7 +410,7 @@ export const TransactionTable: React.FC<TransactionTableProps> = ({
               <div className="flex items-start justify-between gap-3 border-b border-[var(--color-divider)] px-4 py-4 sm:px-6 sm:py-5">
                 <div>
                   <p className="font-mono text-[12px] text-[var(--color-text-muted)]">
-                    {selectedTx.id}
+                    {selectedTx.transactionId}
                   </p>
                   <h2
                     id="tx-detail-title"
@@ -368,27 +435,61 @@ export const TransactionTable: React.FC<TransactionTableProps> = ({
 
               <div className="flex-1 space-y-5 overflow-y-auto overscroll-y-contain p-4 sm:p-6">
                 <div className="rounded-lg border border-[var(--color-divider)] bg-[var(--color-surface-subtle)] px-3.5 py-2.5 text-[12px] leading-[1.45] text-[var(--color-text-muted)]">
-                  Read-only demonstration transaction record. No live Razorpay
-                  API, payment gateway, or refund processor is connected.
+                  Read-only payment record. Every status is verified by the Mavly
+                  backend before it appears here.
                 </div>
 
                 <dl className="space-y-3.5 rounded-xl border border-[var(--color-divider)] bg-[var(--color-surface)] p-4 text-[13px]">
                   <div className="flex flex-wrap items-center justify-between gap-2 sm:flex-nowrap sm:gap-3">
-                    <dt className="text-[var(--color-text-muted)]">Transaction ID</dt>
-                    <dd className="font-mono text-[12.5px] font-medium text-[var(--color-text-primary)]">
-                      {selectedTx.id}
+                    <dt className="text-[var(--color-text-muted)]">Provider</dt>
+                    <dd className="font-medium text-[var(--color-text-primary)]">
+                      {selectedTx.providerLabel}
                     </dd>
                   </div>
                   <div className="flex flex-wrap items-center justify-between gap-2 sm:flex-nowrap sm:gap-3">
+                    <dt className="text-[var(--color-text-muted)]">Transaction ID</dt>
+                    <dd className="font-mono text-[12.5px] font-medium text-[var(--color-text-primary)]">
+                      {selectedTx.transactionId}
+                    </dd>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-2 sm:flex-nowrap sm:gap-3">
+                    <dt className="text-[var(--color-text-muted)]">Payment ID</dt>
+                    <dd className="min-w-0 truncate font-mono text-[12px] font-medium text-[var(--color-text-primary)]">
+                      {selectedTx.providerPaymentId}
+                    </dd>
+                  </div>
+                  {selectedTx.providerOrderId && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 sm:flex-nowrap sm:gap-3">
+                      <dt className="text-[var(--color-text-muted)]">Order ID</dt>
+                      <dd className="min-w-0 truncate font-mono text-[12px] font-medium text-[var(--color-text-primary)]">
+                        {selectedTx.providerOrderId}
+                      </dd>
+                    </div>
+                  )}
+                  {selectedTx.providerInvoiceId && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 sm:flex-nowrap sm:gap-3">
+                      <dt className="text-[var(--color-text-muted)]">Invoice ID</dt>
+                      <dd className="min-w-0 truncate font-mono text-[12px] font-medium text-[var(--color-text-primary)]">
+                        {selectedTx.providerInvoiceId}
+                      </dd>
+                    </div>
+                  )}
+                  <div className="flex flex-wrap items-center justify-between gap-2 sm:flex-nowrap sm:gap-3">
                     <dt className="text-[var(--color-text-muted)]">Customer Email</dt>
                     <dd className="min-w-0 truncate font-medium text-[var(--color-text-primary)]">
-                      {selectedTx.userEmail}
+                      {selectedTx.userEmail ?? 'Unresolved'}
                     </dd>
                   </div>
                   <div className="flex items-center justify-between gap-3">
                     <dt className="text-[var(--color-text-muted)]">Plan</dt>
                     <dd className="font-medium text-[var(--color-text-primary)]">
-                      {selectedTx.plan}
+                      {selectedTx.planLabel}
+                    </dd>
+                  </div>
+                  <div className="flex items-center justify-between gap-3">
+                    <dt className="text-[var(--color-text-muted)]">Purchase Type</dt>
+                    <dd className="font-medium text-[var(--color-text-primary)]">
+                      {selectedTx.purchaseTypeLabel}
                     </dd>
                   </div>
                   <div className="flex items-center justify-between gap-3">
@@ -426,35 +527,87 @@ export const TransactionTable: React.FC<TransactionTableProps> = ({
                   </div>
                 </dl>
 
-                {selectedTx.status === 'Refunded' && selectedTx.refundInfo && (
+                {selectedTx.needsReconciliation && (
+                  <div className="rounded-xl border border-[var(--color-warning-border)] bg-[var(--color-warning-bg)] p-4 text-[12.5px] leading-[1.45] text-[var(--color-warning)]">
+                    This payment is not linked to a Mavly account yet and is
+                    flagged for reconciliation.
+                  </div>
+                )}
+
+                {selectedTx.refundInfo && (
                   <div className="rounded-xl border border-[var(--color-border)] bg-[var(--color-surface-subtle)] p-4">
                     <h3 className="text-[13.5px] font-semibold text-[var(--color-text-primary)]">
-                      Refund Information (Sample Record)
+                      Refund Information
                     </h3>
                     <dl className="mt-3 space-y-2 text-[12.5px]">
                       <div className="flex items-center justify-between gap-2">
-                        <dt className="text-[var(--color-text-muted)]">Refund Amount</dt>
+                        <dt className="text-[var(--color-text-muted)]">Refunded Amount</dt>
                         <dd className="font-semibold text-[var(--color-text-primary)] tabular-nums">
                           {formatTxAmount(
-                            selectedTx.refundInfo.refundAmount,
+                            selectedTx.refundInfo.amount,
                             selectedTx.currency
                           )}{' '}
                           ({selectedTx.currency})
                         </dd>
                       </div>
                       <div className="flex items-center justify-between gap-2">
-                        <dt className="text-[var(--color-text-muted)]">Refund Date</dt>
-                        <dd className="text-[var(--color-text-primary)] tabular-nums">
-                          {selectedTx.refundInfo.refundDate}
+                        <dt className="text-[var(--color-text-muted)]">Refund Status</dt>
+                        <dd className="text-[var(--color-text-primary)]">
+                          {selectedTx.refundInfo.statusLabel}
                         </dd>
                       </div>
-                      <div>
-                        <dt className="text-[var(--color-text-muted)]">Reason</dt>
-                        <dd className="mt-0.5 text-[var(--color-text-secondary)]">
-                          {selectedTx.refundInfo.reason}
+                      <div className="flex items-center justify-between gap-2">
+                        <dt className="text-[var(--color-text-muted)]">Refund Date</dt>
+                        <dd className="text-[var(--color-text-primary)] tabular-nums">
+                          {selectedTx.refundInfo.refundDate ?? 'Not recorded'}
                         </dd>
                       </div>
                     </dl>
+
+                    {detailLoading && (
+                      <p className="mt-3 text-[12px] text-[var(--color-text-muted)]">
+                        Loading refund records…
+                      </p>
+                    )}
+
+                    {!detailLoading && detailError && (
+                      <p className="mt-3 text-[12px] text-[var(--color-text-muted)]">
+                        {detailError}
+                      </p>
+                    )}
+
+                    {refunds.length > 0 && (
+                      <ul className="mt-3 space-y-2 border-t border-[var(--color-divider)] pt-3 text-[12px]">
+                        {refunds.map((refund) => (
+                          <li
+                            key={refund.id || refund.providerRefundId}
+                            className="space-y-1"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-mono text-[11.5px] text-[var(--color-text-secondary)]">
+                                {refund.providerRefundId || 'Refund'}
+                              </span>
+                              <span className="font-semibold text-[var(--color-text-primary)] tabular-nums">
+                                {formatTxAmount(refund.amount, refund.currency)}
+                              </span>
+                            </div>
+                            <div className="flex items-center justify-between gap-2 text-[var(--color-text-muted)]">
+                              <span>{refund.statusLabel}</span>
+                              <span className="tabular-nums">
+                                {refund.processedAt?.slice(0, 10) ??
+                                  refund.createdAt?.slice(0, 10) ??
+                                  'Date not recorded'}
+                              </span>
+                            </div>
+                            {refund.reason && (
+                              <p className="text-[var(--color-text-secondary)]">
+                                {refund.reason}
+                              </p>
+                            )}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
                   </div>
                 )}
               </div>

@@ -1,6 +1,12 @@
 import express, { type Express } from 'express';
 import { createAccountRouter } from './routes/accountRouter.ts';
+import { createAdminActivityLogsRouter } from './routes/adminActivityLogsRouter.ts';
+import { createAdminPaymentsRouter } from './routes/adminPaymentsRouter.ts';
 import { createAdminRouter } from './routes/adminRouter.ts';
+import {
+  createAdminPlatformAnnouncementsRouter,
+  createPlatformAnnouncementsRouter,
+} from './routes/platformAnnouncementsRouter.ts';
 import { createTotalumRouter } from './routes/totalumRouter.ts';
 import type { ServerConfig } from './config.ts';
 
@@ -24,6 +30,21 @@ export function createApiApp(config: ServerConfig): Express {
 
   app.use('/api/totalum', createTotalumRouter(config));
   app.use('/api/account', createAccountRouter(config));
+  app.use(
+    '/api/platform-announcements',
+    createPlatformAnnouncementsRouter(config)
+  );
+  // Mounted before the general admin router so /api/admin/payments/* resolves
+  // to the read-only payment ledger instead of the analytics router.
+  app.use('/api/admin/payments', createAdminPaymentsRouter(config));
+  app.use(
+    '/api/admin/platform-announcements',
+    createAdminPlatformAnnouncementsRouter(config)
+  );
+  app.use(
+    '/api/admin/activity-logs',
+    createAdminActivityLogsRouter(config)
+  );
   app.use('/api/admin', createAdminRouter(config));
 
   app.use('/api', (_req, res) => {

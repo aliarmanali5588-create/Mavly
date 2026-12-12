@@ -33,6 +33,7 @@ import {
 } from './DashboardSecondaryPages';
 import { TemplatesGalleryPage } from './templates/TemplatesGalleryPage';
 import { TemplatePreviewPage } from './templates/TemplatePreviewPage';
+import { PlatformAnnouncementBanner } from '../announcements/PlatformAnnouncementBanner';
 
 interface DashboardLayoutProps {
   activeRoute: DashboardRoute;
@@ -223,7 +224,10 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({
   }
 
   return (
-    <div className="flex min-h-[100dvh] w-full bg-[var(--color-background)] text-[var(--color-text-primary)]">
+    <div className="flex min-h-[100dvh] w-full flex-col bg-[var(--color-background)] text-[var(--color-text-primary)]">
+      <PlatformAnnouncementBanner placement="dashboard" />
+
+      <div className="flex min-h-0 w-full flex-1">
       <DashboardSidebar
         activeRoute={activeRoute}
         userProfile={userProfile}
@@ -360,6 +364,7 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({
 
           {activeRoute === '/dashboard/community' && <DashboardCommunityPage />}
         </main>
+      </div>
       </div>
     </div>
   );

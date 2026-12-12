@@ -7,21 +7,12 @@ import { AdminPaymentsPage } from './AdminPaymentsPage';
 import { AdminSidebar } from './AdminSidebar';
 import { AdminUsersPage } from './AdminUsersPage';
 import { BannerEditor } from './BannerEditor';
-import { GenerationHealthPanel } from './GenerationHealthPanel';
+import { recordAdminLogout } from './adminActivityApi';
 import { useAuth } from '../../context/AuthContext';
 import {
   ADMIN_ROUTES,
-  INITIAL_ADMIN_ACTIVITY_LOG,
-  INITIAL_GENERATION_HEALTH,
-  INITIAL_MAINTENANCE_BANNER,
-  formatAdminTimestampNow,
-  type AdminActivityActionType,
-  type AdminActivityLogEntry,
   type AdminDashboardRoute,
   type AdminSession,
-  type GenerationHealthSnapshot,
-  type MaintenanceBannerConfig,
-  type WorkerStatusState,
 } from './adminData';
 
 const easeMinimal = [0.16, 1, 0.3, 1] as const;
@@ -38,19 +29,10 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({
   onNavigate,
 }) => {
   const shouldReduceMotion = useReducedMotion();
-  const { signOut } = useAuth();
+  const { signOut, accessToken } = useAuth();
   const mainScrollRef = useRef<HTMLDivElement>(null);
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
-
-  const [banner, setBanner] = useState<MaintenanceBannerConfig | null>(
-    INITIAL_MAINTENANCE_BANNER
-  );
-  const [generationHealth, setGenerationHealth] =
-    useState<GenerationHealthSnapshot>(INITIAL_GENERATION_HEALTH);
-  const [activityLog, setActivityLog] = useState<AdminActivityLogEntry[]>(
-    INITIAL_ADMIN_ACTIVITY_LOG
-  );
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -66,127 +48,11 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({
     mainScrollRef.current?.scrollTo({ top: 0 });
   }, [activeRoute]);
 
-  const appendActivityLog = (
-    action: AdminActivityActionType,
-    target: string,
-    details: string,
-    previousValue?: string,
-    newValue?: string
-  ) => {
-    const { display, dateIso } = formatAdminTimestampNow();
-    const entry: AdminActivityLogEntry = {
-      id: `act_local_${Date.now()}`,
-      timestamp: display,
-      dateIso,
-      adminName: session.name,
-      action,
-      target,
-      details,
-      previousValue,
-      newValue,
-      origin: 'Local demo action',
-    };
-    setActivityLog((prev) => [entry, ...prev]);
-  };
-
-  const handleCreateBanner = (
-    next: Omit<MaintenanceBannerConfig, 'id' | 'lastEditedAt'>
-  ) => {
-    const { display } = formatAdminTimestampNow();
-    const created: MaintenanceBannerConfig = {
-      ...next,
-      id: `banner_local_${Date.now()}`,
-      lastEditedAt: display,
-    };
-    setBanner(created);
-    appendActivityLog(
-      'Banner Created',
-      created.heading,
-      `Created local ${created.type} banner targeting ${created.placement}.`,
-      'None',
-      `${created.type} · ${created.placement} · ${
-        created.isPublishedLocally ? 'Published (Local)' : 'Draft'
-      }`
-    );
-  };
-
-  const handleSaveBanner = (next: MaintenanceBannerConfig) => {
-    const { display } = formatAdminTimestampNow();
-    const prevSummary = banner
-      ? `${banner.heading} (${banner.type} · ${banner.placement})`
-      : 'None';
-    const updated: MaintenanceBannerConfig = {
-      ...next,
-      lastEditedAt: display,
-    };
-    setBanner(updated);
-    appendActivityLog(
-      'Banner Edited',
-      updated.heading,
-      `Updated local banner configuration for ${updated.placement}.`,
-      prevSummary,
-      `${updated.heading} (${updated.type} · ${updated.placement})`
-    );
-  };
-
-  const handleTogglePublishBanner = (nextPublished: boolean) => {
-    if (!banner) return;
-    const { display } = formatAdminTimestampNow();
-    const updated: MaintenanceBannerConfig = {
-      ...banner,
-      isPublishedLocally: nextPublished,
-      isActive: nextPublished ? true : banner.isActive,
-      lastEditedAt: display,
-    };
-    setBanner(updated);
-    appendActivityLog(
-      nextPublished ? 'Banner Published' : 'Banner Hidden',
-      updated.heading,
-      nextPublished
-        ? 'Published maintenance announcement in local demo preview only.'
-        : 'Hid maintenance announcement in local demo preview.',
-      banner.isPublishedLocally ? 'Published (Local)' : 'Hidden / Draft',
-      nextPublished ? 'Published (Local)' : 'Hidden'
-    );
-  };
-
-  const handleRemoveBanner = () => {
-    if (!banner) return;
-    const removedHeading = banner.heading;
-    setBanner(null);
-    appendActivityLog(
-      'Banner Removed',
-      removedHeading,
-      'Removed banner draft from local Platform Controls state.',
-      `${removedHeading} (${banner.type})`,
-      'Removed'
-    );
-  };
-
-  const handleRefreshGenerationHealth = () => {
-    const { display } = formatAdminTimestampNow();
-    setGenerationHealth((prev) => ({
-      ...prev,
-      completedJobs: prev.completedJobs + 1,
-      refreshedAt: `Local sample refreshed · ${display}`,
-    }));
-  };
-
-  const handleSetSampleWorkerState = (status: WorkerStatusState) => {
-    const { display } = formatAdminTimestampNow();
-    setGenerationHealth((prev) => ({
-      ...prev,
-      workerStatus: status,
-      lastHeartbeat:
-        status === 'Online'
-          ? `Simulated local heartbeat · ${display}`
-          : status === 'Offline'
-          ? 'Simulated offline worker state (Sample)'
-          : 'No live heartbeat — Demo / Sample data',
-    }));
-  };
-
   const handleSignOut = async () => {
+    if (accessToken) {
+      // Best-effort audit of the sign-out while the token is still valid.
+      await recordAdminLogout(accessToken);
+    }
     await signOut();
     onNavigate(ADMIN_ROUTES.auth);
   };
@@ -229,27 +95,9 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({
 
             {activeRoute === ADMIN_ROUTES.payments && <AdminPaymentsPage />}
 
-            {activeRoute === ADMIN_ROUTES.controls && (
-              <BannerEditor
-                banner={banner}
-                onCreateBanner={handleCreateBanner}
-                onSaveBanner={handleSaveBanner}
-                onTogglePublish={handleTogglePublishBanner}
-                onRemoveBanner={handleRemoveBanner}
-              />
-            )}
+            {activeRoute === ADMIN_ROUTES.controls && <BannerEditor />}
 
-            {activeRoute === ADMIN_ROUTES.generationHealth && (
-              <GenerationHealthPanel
-                health={generationHealth}
-                onRefreshSample={handleRefreshGenerationHealth}
-                onSetSampleWorkerState={handleSetSampleWorkerState}
-              />
-            )}
-
-            {activeRoute === ADMIN_ROUTES.activity && (
-              <ActivityLogTable entries={activityLog} />
-            )}
+            {activeRoute === ADMIN_ROUTES.activity && <ActivityLogTable />}
           </motion.div>
         </main>
       </div>

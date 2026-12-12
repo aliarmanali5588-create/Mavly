@@ -38,7 +38,7 @@ export const ConfirmationDialog: React.FC<ConfirmationDialogProps> = ({
   confirmLabel,
   cancelLabel = 'Cancel',
   tone = 'neutral',
-  demoNotice = 'Frontend demo action only — updates local UI state and records a local Activity Log entry.',
+  demoNotice = 'This action is recorded in the server-side administrative audit trail.',
   reasonField,
   confirmDisabled = false,
   busy = false,

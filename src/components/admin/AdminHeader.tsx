@@ -17,10 +17,6 @@ const ROUTE_META: Record<
     title: 'Platform Controls',
     breadcrumb: 'Platform Controls',
   },
-  [ADMIN_ROUTES.generationHealth]: {
-    title: 'Generation Health',
-    breadcrumb: 'Generation Health',
-  },
   [ADMIN_ROUTES.activity]: {
     title: 'Activity Log',
     breadcrumb: 'Activity Log',

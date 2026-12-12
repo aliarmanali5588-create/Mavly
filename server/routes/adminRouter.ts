@@ -7,6 +7,7 @@ import {
   sendAdminError,
   type AdminRequest,
 } from '../adminAuth.ts';
+import { recordAdminActivity } from '../audit/auditLogger.ts';
 
 /* -------------------------------------------------------------------------- */
 /* Report periods                                                             */
@@ -854,14 +855,50 @@ export function createAdminRouter(config: ServerConfig): Router {
 
   router.use(requireMavlyAdmin(config));
 
-  router.get('/session', (req: AdminRequest, res) => {
+  router.get('/session', async (req: AdminRequest, res) => {
+    // A verified sign-in is a real security event. The database deduplicates it
+    // for 30 minutes so a refresh or token re-check does not flood the log.
+    let auditRecorded = false;
+    if (req.mavlyAdminSupabase) {
+      auditRecorded = await recordAdminActivity(req.mavlyAdminSupabase, {
+        actionType: 'authentication',
+        actionLabel: 'Administrator Signed In',
+        targetType: 'session',
+        targetLabel: 'Mavly Admin console',
+        details: {
+          summary: 'Verified administrator opened the Mavly Admin console',
+          route: '/api/admin/session',
+        },
+        dedupeMinutes: 30,
+      });
+    }
+
     res.json({
       errors: null,
       data: {
         admin: req.mavlyAdmin,
         authorizedEmail: MAVLY_ADMIN_EMAIL,
+        auditRecorded,
       },
     });
+  });
+
+  router.post('/session/logout', async (req: AdminRequest, res) => {
+    let auditRecorded = false;
+    if (req.mavlyAdminSupabase) {
+      auditRecorded = await recordAdminActivity(req.mavlyAdminSupabase, {
+        actionType: 'authentication',
+        actionLabel: 'Administrator Signed Out',
+        targetType: 'session',
+        targetLabel: 'Mavly Admin console',
+        details: {
+          summary: 'Administrator ended the Mavly Admin session',
+          route: '/api/admin/session/logout',
+        },
+      });
+    }
+
+    res.json({ errors: null, data: { signedOut: true, auditRecorded } });
   });
 
   router.get('/overview', async (req: AdminRequest, res) => {

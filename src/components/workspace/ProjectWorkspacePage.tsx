@@ -26,6 +26,7 @@ import {
   type LivePreviewWorkerState,
 } from './WorkspacePreviewPane';
 import { WorkspaceStylePanel } from './WorkspaceStylePanel';
+import { PlatformAnnouncementBanner } from '../announcements/PlatformAnnouncementBanner';
 import type { LiveBuildTimelineState } from './TotalumBuildTimelineCard';
 import {
   COLOR_PALETTE_PRESETS,
@@ -786,6 +787,8 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
 
   return (
     <div className="flex h-[100dvh] w-full flex-col overflow-hidden bg-[var(--color-background)] text-[var(--color-text-primary)]">
+      <PlatformAnnouncementBanner placement="workspace" />
+
       {/* Global Workspace Header with Unified Preview Controls */}
       <WorkspaceHeader
         mode={mode}

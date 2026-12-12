@@ -1,6 +1,7 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import {
+  AlertCircle,
   AlertTriangle,
   Check,
   Eye,
@@ -8,15 +9,26 @@ import {
   Info,
   Megaphone,
   Plus,
+  ShieldAlert,
   Trash2,
   Wrench,
 } from 'lucide-react';
 import { MavlyButton } from '../MavlyButton';
 import { ConfirmationDialog } from './ConfirmationDialog';
+import { useAuth } from '../../context/AuthContext';
+import {
+  createAdminAnnouncement,
+  deactivateAdminAnnouncement,
+  deleteAdminAnnouncement,
+  fetchAdminAnnouncements,
+  publishAdminAnnouncement,
+  updateAdminAnnouncement,
+} from './adminAnnouncementsApi';
 import type {
+  AdminPlatformAnnouncement,
+  AnnouncementStatus,
   BannerPlacement,
   BannerType,
-  MaintenanceBannerConfig,
 } from './adminData';
 
 const easeMinimal = [0.16, 1, 0.3, 1] as const;
@@ -25,69 +37,157 @@ const BANNER_TYPES: readonly BannerType[] = [
   'Informational',
   'Warning',
   'Maintenance',
+  'Critical',
 ];
 
 const BANNER_PLACEMENTS: readonly BannerPlacement[] = [
-  'Public Homepage',
-  'User Dashboard',
   'Both',
+  'Homepage',
+  'Dashboard',
+  'Workspace',
 ];
 
-interface BannerEditorProps {
-  banner: MaintenanceBannerConfig | null;
-  onCreateBanner: (next: Omit<MaintenanceBannerConfig, 'id' | 'lastEditedAt'>) => void;
-  onSaveBanner: (next: MaintenanceBannerConfig) => void;
-  onTogglePublish: (nextPublished: boolean) => void;
-  onRemoveBanner: () => void;
-}
+const STATUS_CLASS_MAP: Record<AnnouncementStatus, string> = {
+  Active:
+    'border-[var(--color-accent)]/25 bg-[var(--color-accent-tint)] text-[var(--color-accent)]',
+  Scheduled:
+    'border-[var(--color-warning-border)] bg-[var(--color-warning-bg)] text-[var(--color-warning)]',
+  Expired:
+    'border-[var(--color-danger-border)] bg-[var(--color-danger-bg)] text-[var(--color-danger)]',
+  Draft:
+    'border-[var(--color-border)] bg-[var(--color-surface-subtle)] text-[var(--color-text-muted)]',
+  Inactive:
+    'border-[var(--color-border)] bg-[var(--color-surface-subtle)] text-[var(--color-text-muted)]',
+};
 
-const DEFAULT_DRAFT: Omit<MaintenanceBannerConfig, 'id' | 'lastEditedAt'> = {
+const DEFAULT_DRAFT = {
   heading: 'Scheduled Platform Notice',
   message:
     'Share concise updates with builders while keeping all workspace features available.',
-  type: 'Informational',
-  placement: 'Both',
-  startDate: '',
-  endDate: '',
+  type: 'Informational' as BannerType,
+  placement: 'Both' as BannerPlacement,
   isActive: true,
-  isPublishedLocally: false,
 };
 
-export const BannerEditor: React.FC<BannerEditorProps> = ({
-  banner,
-  onCreateBanner,
-  onSaveBanner,
-  onTogglePublish,
-  onRemoveBanner,
-}) => {
-  const shouldReduceMotion = useReducedMotion();
-  const [isCreating, setIsCreating] = useState(false);
-  const [confirmRemoveOpen, setConfirmRemoveOpen] = useState(false);
-  const [statusFeedback, setStatusFeedback] = useState<string | null>(null);
+/** Stored UTC timestamp -> the date value the existing date input expects. */
+function toDateInput(value: string | null): string {
+  return value ? value.slice(0, 10) : '';
+}
 
-  const [heading, setHeading] = useState(banner?.heading ?? DEFAULT_DRAFT.heading);
-  const [message, setMessage] = useState(banner?.message ?? DEFAULT_DRAFT.message);
-  const [type, setType] = useState<BannerType>(banner?.type ?? DEFAULT_DRAFT.type);
+/** A chosen start day covers that whole UTC day. */
+function toStartIso(date: string): string | null {
+  return date ? `${date}T00:00:00.000Z` : null;
+}
+
+/** A chosen end day stays displayed until the end of that UTC day. */
+function toEndIso(date: string): string | null {
+  return date ? `${date}T23:59:59.999Z` : null;
+}
+
+function formatUpdatedLabel(value: string | null): string {
+  if (!value) return 'Not recorded';
+  const parsed = new Date(value);
+  if (!Number.isFinite(parsed.getTime())) return 'Not recorded';
+  return new Intl.DateTimeFormat('en-US', {
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+  }).format(parsed);
+}
+
+function describeError(error: unknown): string {
+  if (error instanceof Error && error.message) return error.message;
+  return 'The announcement could not be saved.';
+}
+
+export const BannerEditor: React.FC = () => {
+  const shouldReduceMotion = useReducedMotion();
+  const { accessToken } = useAuth();
+
+  const [announcement, setAnnouncement] =
+    useState<AdminPlatformAnnouncement | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [isCreating, setIsCreating] = useState(false);
+  const [busy, setBusy] = useState<
+    'save' | 'publish' | 'deactivate' | 'delete' | null
+  >(null);
+  const [confirmRemoveOpen, setConfirmRemoveOpen] = useState(false);
+  const [feedback, setFeedback] = useState<{
+    tone: 'success' | 'error';
+    text: string;
+  } | null>(null);
+
+  const [heading, setHeading] = useState(DEFAULT_DRAFT.heading);
+  const [message, setMessage] = useState(DEFAULT_DRAFT.message);
+  const [type, setType] = useState<BannerType>(DEFAULT_DRAFT.type);
   const [placement, setPlacement] = useState<BannerPlacement>(
-    banner?.placement ?? DEFAULT_DRAFT.placement
+    DEFAULT_DRAFT.placement
   );
-  const [startDate, setStartDate] = useState(banner?.startDate ?? '');
-  const [endDate, setEndDate] = useState(banner?.endDate ?? '');
-  const [isActive, setIsActive] = useState(banner?.isActive ?? false);
+  const [startDate, setStartDate] = useState('');
+  const [endDate, setEndDate] = useState('');
+  const [isActive, setIsActive] = useState(false);
+
+  const seedForm = useCallback((record: AdminPlatformAnnouncement | null) => {
+    if (!record) {
+      setHeading(DEFAULT_DRAFT.heading);
+      setMessage(DEFAULT_DRAFT.message);
+      setType(DEFAULT_DRAFT.type);
+      setPlacement(DEFAULT_DRAFT.placement);
+      setStartDate('');
+      setEndDate('');
+      setIsActive(true);
+      return;
+    }
+
+    setHeading(record.heading);
+    setMessage(record.message);
+    setType(record.type);
+    setPlacement(record.placement);
+    setStartDate(toDateInput(record.startsAt));
+    setEndDate(toDateInput(record.endsAt));
+    setIsActive(record.isActive);
+  }, []);
+
+  const loadAnnouncements = useCallback(async () => {
+    if (!accessToken) {
+      setLoading(false);
+      setLoadError('Your admin session has expired. Sign in again.');
+      return;
+    }
+
+    setLoading(true);
+    try {
+      const list = await fetchAdminAnnouncements(accessToken);
+      const current = list[0] ?? null;
+      setAnnouncement(current);
+      seedForm(current);
+      setIsCreating(false);
+      setLoadError(null);
+    } catch (err) {
+      setLoadError(describeError(err));
+    } finally {
+      setLoading(false);
+    }
+  }, [accessToken, seedForm]);
 
   useEffect(() => {
-    if (!banner) return;
-    setHeading(banner.heading);
-    setMessage(banner.message);
-    setType(banner.type);
-    setPlacement(banner.placement);
-    setStartDate(banner.startDate);
-    setEndDate(banner.endDate);
-    setIsActive(banner.isActive);
-    setIsCreating(false);
-  }, [banner]);
+    void loadAnnouncements();
+  }, [loadAnnouncements]);
 
-  const showEditor = banner !== null || isCreating;
+  const showEditor = !loading && (announcement !== null || isCreating);
+
+  const isDirty =
+    announcement !== null &&
+    (heading !== announcement.heading ||
+      message !== announcement.message ||
+      type !== announcement.type ||
+      placement !== announcement.placement ||
+      startDate !== toDateInput(announcement.startsAt) ||
+      endDate !== toDateInput(announcement.endsAt) ||
+      isActive !== announcement.isActive);
 
   const previewToneClasses =
     type === 'Warning'
@@ -97,6 +197,14 @@ export const BannerEditor: React.FC<BannerEditorProps> = ({
           iconWrap:
             'border-[var(--color-warning-border)] bg-[var(--color-surface)] text-[var(--color-warning)]',
           badge: 'text-[var(--color-warning)]',
+        }
+      : type === 'Critical'
+      ? {
+          container:
+            'border-[var(--color-danger-border)] bg-[var(--color-danger-bg)] text-[var(--color-text-primary)]',
+          iconWrap:
+            'border-[var(--color-danger-border)] bg-[var(--color-surface)] text-[var(--color-danger)]',
+          badge: 'text-[var(--color-danger)]',
         }
       : type === 'Maintenance'
       ? {
@@ -115,44 +223,161 @@ export const BannerEditor: React.FC<BannerEditorProps> = ({
         };
 
   const PreviewIcon =
-    type === 'Warning' ? AlertTriangle : type === 'Maintenance' ? Wrench : Info;
+    type === 'Warning'
+      ? AlertTriangle
+      : type === 'Critical'
+      ? ShieldAlert
+      : type === 'Maintenance'
+      ? Wrench
+      : Info;
 
-  const handleFormSubmit = (e: React.FormEvent) => {
+  const handleFormSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const cleanHeading = heading.trim() || 'Platform Announcement';
-    const cleanMessage = message.trim() || 'Announcement details.';
+    if (busy) return;
 
-    if (!banner) {
-      onCreateBanner({
-        heading: cleanHeading,
-        message: cleanMessage,
-        type,
-        placement,
-        startDate,
-        endDate,
-        isActive,
-        isPublishedLocally: isActive,
+    const cleanHeading = heading.trim();
+    const cleanMessage = message.trim();
+    if (!cleanHeading || !cleanMessage) {
+      setFeedback({
+        tone: 'error',
+        text: 'A banner heading and message are required.',
       });
-      setIsCreating(false);
-      setStatusFeedback(
-        'Demo banner created locally. No production banner has been deployed.'
-      );
       return;
     }
 
-    onSaveBanner({
-      ...banner,
+    if (startDate && endDate && endDate < startDate) {
+      setFeedback({
+        tone: 'error',
+        text: 'End date must be after the start date.',
+      });
+      return;
+    }
+
+    if (!accessToken) {
+      setFeedback({
+        tone: 'error',
+        text: 'Your admin session has expired. Sign in again.',
+      });
+      return;
+    }
+
+    setBusy('save');
+    setFeedback(null);
+
+    const input = {
       heading: cleanHeading,
       message: cleanMessage,
       type,
       placement,
-      startDate,
-      endDate,
+      startsAt: toStartIso(startDate),
+      endsAt: toEndIso(endDate),
       isActive,
-    });
-    setStatusFeedback(
-      'Demo changes saved locally. Frontend prototype does not publish to production.'
-    );
+      expectedRevision: announcement?.revision ?? null,
+    };
+
+    try {
+      const saved = announcement
+        ? await updateAdminAnnouncement(accessToken, announcement.id, input)
+        : await createAdminAnnouncement(accessToken, input);
+
+      setAnnouncement(saved);
+      seedForm(saved);
+      setIsCreating(false);
+      setFeedback({
+        tone: 'success',
+        text: announcement
+          ? 'Changes saved to Supabase.'
+          : 'Announcement saved as a draft. Publish it when you are ready.',
+      });
+    } catch (err) {
+      setFeedback({ tone: 'error', text: describeError(err) });
+      // A concurrent edit means the local copy is stale; reload authoritative
+      // state so the next save is based on the newest revision.
+      if (err instanceof Error && /another session/i.test(err.message)) {
+        void loadAnnouncements();
+      }
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handlePublish = async () => {
+    if (!announcement || !accessToken || busy) return;
+
+    if (isDirty) {
+      setFeedback({
+        tone: 'error',
+        text: 'Save your changes before publishing.',
+      });
+      return;
+    }
+
+    setBusy('publish');
+    setFeedback(null);
+    try {
+      const published = await publishAdminAnnouncement(
+        accessToken,
+        announcement.id
+      );
+      setAnnouncement(published);
+      seedForm(published);
+      setFeedback({
+        tone: 'success',
+        text:
+          published.status === 'Scheduled'
+            ? 'Announcement published. It will appear automatically when its start date is reached.'
+            : 'Announcement published. It is now live on the selected surfaces.',
+      });
+    } catch (err) {
+      setFeedback({ tone: 'error', text: describeError(err) });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleDeactivate = async () => {
+    if (!announcement || !accessToken || busy) return;
+
+    setBusy('deactivate');
+    setFeedback(null);
+    try {
+      const deactivated = await deactivateAdminAnnouncement(
+        accessToken,
+        announcement.id
+      );
+      setAnnouncement(deactivated);
+      seedForm(deactivated);
+      setFeedback({
+        tone: 'success',
+        text: 'Banner hidden. It disappears from Homepage, Dashboard and Workspace immediately.',
+      });
+    } catch (err) {
+      setFeedback({ tone: 'error', text: describeError(err) });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleRemove = async () => {
+    if (!announcement || !accessToken || busy) return;
+
+    setBusy('delete');
+    setFeedback(null);
+    try {
+      await deleteAdminAnnouncement(accessToken, announcement.id);
+      setAnnouncement(null);
+      seedForm(null);
+      setIsCreating(false);
+      setConfirmRemoveOpen(false);
+      setFeedback({
+        tone: 'success',
+        text: 'Announcement removed from every surface.',
+      });
+    } catch (err) {
+      setFeedback({ tone: 'error', text: describeError(err) });
+    } finally {
+      setBusy(null);
+    }
   };
 
   return (
@@ -167,34 +392,43 @@ export const BannerEditor: React.FC<BannerEditorProps> = ({
         </p>
       </div>
 
-      {/* Explicit Prototype & Scope Distinction Notice */}
+      {/* Scope Distinction Notice */}
       <div className="rounded-xl border border-[var(--color-accent)]/25 bg-[var(--color-accent-tint-soft)] px-4 py-3 text-[12.5px] leading-[1.5] text-[var(--color-text-secondary)]">
         <span className="font-semibold text-[var(--color-text-primary)]">
-          Announcement Banner Prototype Only:
+          Global Announcement Banner:
         </span>{' '}
-        This controls illustrative notice banners only and does{' '}
+        Published banners appear on the Mavly Homepage, Dashboard and Workspace.
+        This controls notices only and does{' '}
         <span className="font-medium text-[var(--color-text-primary)]">not</span> disable Mavly
-        services, enable platform maintenance downtime, or publish banners to
-        production.
+        services, enable platform maintenance downtime, or interrupt active
+        workspaces.
       </div>
 
       <AnimatePresence>
-        {statusFeedback && (
+        {feedback && (
           <motion.div
             role="status"
             initial={shouldReduceMotion ? false : { opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={shouldReduceMotion ? undefined : { opacity: 0 }}
             transition={{ duration: 0.18, ease: easeMinimal }}
-            className="flex items-center justify-between gap-3 rounded-xl border border-[var(--color-accent)]/30 bg-[var(--color-surface-elevated)] px-4 py-2.5 text-[12.5px] text-[var(--color-text-primary)]"
+            className={`flex items-center justify-between gap-3 rounded-xl border px-4 py-2.5 text-[12.5px] ${
+              feedback.tone === 'error'
+                ? 'border-[var(--color-danger-border)] bg-[var(--color-danger-bg)] text-[var(--color-danger)]'
+                : 'border-[var(--color-accent)]/30 bg-[var(--color-surface-elevated)] text-[var(--color-text-primary)]'
+            }`}
           >
             <span className="flex items-center gap-2">
-              <Check className="h-4 w-4 text-[var(--color-accent)]" />
-              <span>{statusFeedback}</span>
+              {feedback.tone === 'error' ? (
+                <AlertCircle className="h-4 w-4 shrink-0" />
+              ) : (
+                <Check className="h-4 w-4 text-[var(--color-accent)]" />
+              )}
+              <span>{feedback.text}</span>
             </span>
             <button
               type="button"
-              onClick={() => setStatusFeedback(null)}
+              onClick={() => setFeedback(null)}
               className="cursor-pointer text-[12px] font-medium text-[var(--color-text-muted)] hover:text-[var(--color-text-primary)]"
             >
               Dismiss
@@ -203,12 +437,36 @@ export const BannerEditor: React.FC<BannerEditorProps> = ({
         )}
       </AnimatePresence>
 
-      {/* B. Banner Overview Card or Empty State */}
+      {/* Banner Overview Card or Empty State */}
       <section
-        aria-label="Current maintenance banner overview"
+        aria-label="Current platform announcement overview"
         className="rounded-xl border border-[var(--color-border)] bg-[var(--color-surface)] p-4 sm:p-6"
       >
-        {!banner ? (
+        {loading ? (
+          <div className="flex items-center justify-center py-6">
+            <p className="text-[13px] text-[var(--color-text-muted)]">
+              Loading announcement…
+            </p>
+          </div>
+        ) : loadError ? (
+          <div className="flex flex-col items-center justify-center py-6 text-center">
+            <p className="text-[14.5px] font-medium text-[var(--color-text-primary)]">
+              Announcements could not be loaded
+            </p>
+            <p className="mt-1 max-w-[520px] text-[13px] leading-[1.55] text-[var(--color-text-muted)]">
+              {loadError}
+            </p>
+            <div className="mt-4">
+              <MavlyButton
+                variant="secondary"
+                size="sm"
+                onClick={() => void loadAnnouncements()}
+              >
+                Retry
+              </MavlyButton>
+            </div>
+          </div>
+        ) : !announcement ? (
           <div className="flex flex-col items-center justify-center py-6 text-center">
             <span className="flex h-11 w-11 items-center justify-center rounded-xl border border-[var(--color-border)] bg-[var(--color-surface-subtle)] text-[var(--color-accent)]">
               <Megaphone className="h-5 w-5" strokeWidth={1.75} />
@@ -217,8 +475,8 @@ export const BannerEditor: React.FC<BannerEditorProps> = ({
               No active announcement banner
             </h3>
             <p className="mt-1 max-w-[440px] text-[13px] leading-[1.55] text-[var(--color-text-muted)]">
-              Create a local demonstration banner to preview how informational,
-              warning, or maintenance announcements appear across Mavly.
+              Create an announcement to notify users across the homepage,
+              dashboard, or workspace.
             </p>
             {!isCreating && (
               <div className="mt-4">
@@ -226,13 +484,7 @@ export const BannerEditor: React.FC<BannerEditorProps> = ({
                   variant="primary"
                   size="sm"
                   onClick={() => {
-                    setHeading(DEFAULT_DRAFT.heading);
-                    setMessage(DEFAULT_DRAFT.message);
-                    setType(DEFAULT_DRAFT.type);
-                    setPlacement(DEFAULT_DRAFT.placement);
-                    setStartDate('');
-                    setEndDate('');
-                    setIsActive(true);
+                    seedForm(null);
                     setIsCreating(true);
                   }}
                 >
@@ -251,63 +503,52 @@ export const BannerEditor: React.FC<BannerEditorProps> = ({
                 </span>
                 <span
                   className={`inline-flex items-center rounded-md border px-2 py-0.5 text-[11.5px] font-medium ${
-                    banner.isPublishedLocally && banner.isActive
-                      ? 'border-[var(--color-accent)]/25 bg-[var(--color-accent-tint)] text-[var(--color-accent)]'
-                      : 'border-[var(--color-border)] bg-[var(--color-surface-subtle)] text-[var(--color-text-muted)]'
+                    STATUS_CLASS_MAP[announcement.status]
                   }`}
                 >
-                  {banner.isPublishedLocally && banner.isActive
-                    ? 'Published (Local Demo)'
-                    : banner.isActive
-                    ? 'Active Draft'
-                    : 'Hidden / Inactive'}
+                  {announcement.status}
                 </span>
               </div>
 
               <h3 className="mt-2 truncate text-[16px] font-semibold text-[var(--color-text-primary)]">
-                {banner.heading}
+                {announcement.heading}
               </h3>
               <p className="mt-1 text-[12px] text-[var(--color-text-muted)]">
-                {banner.type} · {banner.placement} · Last local edit:{' '}
-                <span className="tabular-nums">{banner.lastEditedAt}</span>
+                {announcement.type} · {announcement.placement} · Last updated:{' '}
+                <span className="tabular-nums">
+                  {formatUpdatedLabel(announcement.updatedAt)}
+                </span>
               </p>
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
-              {banner.isPublishedLocally ? (
+              {announcement.publishedAt && announcement.isActive ? (
                 <MavlyButton
                   variant="secondary"
                   size="sm"
-                  onClick={() => {
-                    onTogglePublish(false);
-                    setStatusFeedback(
-                      'Banner hidden in local demo state. No production sites affected.'
-                    );
-                  }}
+                  disabled={busy !== null}
+                  onClick={() => void handleDeactivate()}
                 >
                   <EyeOff className="h-3.5 w-3.5" />
-                  <span>Hide Banner</span>
+                  <span>{busy === 'deactivate' ? 'Hiding…' : 'Hide Banner'}</span>
                 </MavlyButton>
               ) : (
                 <MavlyButton
                   variant="primary"
                   size="sm"
-                  onClick={() => {
-                    onTogglePublish(true);
-                    setStatusFeedback(
-                      'Banner marked published in local demo preview only.'
-                    );
-                  }}
+                  disabled={busy !== null}
+                  onClick={() => void handlePublish()}
                 >
                   <Eye className="h-3.5 w-3.5" />
-                  <span>Publish Banner</span>
+                  <span>{busy === 'publish' ? 'Publishing…' : 'Publish Banner'}</span>
                 </MavlyButton>
               )}
 
               <button
                 type="button"
                 onClick={() => setConfirmRemoveOpen(true)}
-                className="inline-flex h-[36px] cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--color-danger-border)] bg-[var(--color-surface)] px-3 text-[13px] font-medium text-[var(--color-danger)] transition-colors duration-150 hover:border-[var(--color-danger)] hover:bg-[var(--color-danger-bg)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-danger)]/30"
+                disabled={busy !== null}
+                className="inline-flex h-[36px] cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--color-danger-border)] bg-[var(--color-surface)] px-3 text-[13px] font-medium text-[var(--color-danger)] transition-colors duration-150 hover:border-[var(--color-danger)] hover:bg-[var(--color-danger-bg)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-danger)]/30 disabled:cursor-not-allowed disabled:opacity-60"
               >
                 <Trash2 className="h-3.5 w-3.5" />
                 <span>Remove Banner</span>
@@ -317,7 +558,7 @@ export const BannerEditor: React.FC<BannerEditorProps> = ({
         )}
       </section>
 
-      {/* C & D. Editor + Live Banner Preview */}
+      {/* Editor + Live Banner Preview */}
       {showEditor && (
         <div className="grid grid-cols-1 gap-6 xl:grid-cols-[1.15fr_1fr]">
           {/* Banner Editor Form */}
@@ -327,11 +568,10 @@ export const BannerEditor: React.FC<BannerEditorProps> = ({
           >
             <div className="border-b border-[var(--color-divider)] pb-3.5">
               <h3 className="text-[15.5px] font-semibold text-[var(--color-text-primary)]">
-                {banner ? 'Edit Banner' : 'Create New Banner'}
+                {announcement ? 'Edit Banner' : 'Create New Banner'}
               </h3>
               <p className="mt-0.5 text-[12px] text-[var(--color-text-muted)]">
-                Changes preview live on the right and save strictly to local
-                state.
+                Changes preview live on the right and save to Supabase.
               </p>
             </div>
 
@@ -346,6 +586,7 @@ export const BannerEditor: React.FC<BannerEditorProps> = ({
                 id="banner-heading-input"
                 type="text"
                 required
+                maxLength={160}
                 value={heading}
                 onChange={(e) => setHeading(e.target.value)}
                 className="mt-1.5 h-9 w-full rounded-lg border border-[var(--color-border)] bg-[var(--color-surface)] px-3 text-[13.5px] text-[var(--color-text-primary)] focus:border-[var(--color-accent)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)]/20"
@@ -363,6 +604,7 @@ export const BannerEditor: React.FC<BannerEditorProps> = ({
                 id="banner-message-input"
                 rows={3}
                 required
+                maxLength={2000}
                 value={message}
                 onChange={(e) => setMessage(e.target.value)}
                 className="mt-1.5 w-full rounded-lg border border-[var(--color-border)] bg-[var(--color-surface)] px-3 py-2 text-[13.5px] leading-[1.5] text-[var(--color-text-primary)] focus:border-[var(--color-accent)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)]/20"
@@ -456,7 +698,7 @@ export const BannerEditor: React.FC<BannerEditorProps> = ({
                   Banner Active State
                 </p>
                 <p className="text-[11.5px] text-[var(--color-text-muted)]">
-                  Toggle whether the banner is marked active locally.
+                  Toggle whether this announcement may display globally.
                 </p>
               </div>
               <button
@@ -481,23 +723,38 @@ export const BannerEditor: React.FC<BannerEditorProps> = ({
             </div>
 
             <div className="flex flex-wrap items-center justify-end gap-2 border-t border-[var(--color-divider)] pt-4">
-              {!banner && (
+              {!announcement && (
                 <MavlyButton
                   type="button"
                   variant="secondary"
                   size="sm"
-                  onClick={() => setIsCreating(false)}
+                  disabled={busy !== null}
+                  onClick={() => {
+                    setIsCreating(false);
+                    seedForm(null);
+                  }}
                 >
                   Cancel
                 </MavlyButton>
               )}
-              <MavlyButton type="submit" variant="primary" size="sm">
-                <span>{banner ? 'Save Changes' : 'Create Banner'}</span>
+              <MavlyButton
+                type="submit"
+                variant="primary"
+                size="sm"
+                disabled={busy !== null}
+              >
+                <span>
+                  {busy === 'save'
+                    ? 'Saving…'
+                    : announcement
+                    ? 'Save Changes'
+                    : 'Create Banner'}
+                </span>
               </MavlyButton>
             </div>
           </form>
 
-          {/* D. Live Banner Preview */}
+          {/* Live Banner Preview */}
           <section
             aria-label="Live banner preview"
             className="flex flex-col justify-between rounded-xl border border-[var(--color-border)] bg-[var(--color-surface)] p-4 sm:p-6"
@@ -510,6 +767,7 @@ export const BannerEditor: React.FC<BannerEditorProps> = ({
                   </h3>
                   <p className="mt-0.5 text-[12px] text-[var(--color-text-muted)]">
                     Updates immediately · Target: {placement}
+                    {isDirty ? ' · Unsaved changes' : ''}
                   </p>
                 </div>
                 <span className="text-[11.5px] font-medium text-[var(--color-accent)]">
@@ -547,6 +805,11 @@ export const BannerEditor: React.FC<BannerEditorProps> = ({
                             · Currently inactive
                           </span>
                         )}
+                        {isActive && announcement?.status === 'Scheduled' && (
+                          <span className="text-[11px] text-[var(--color-text-muted)]">
+                            · Scheduled
+                          </span>
+                        )}
                       </div>
                       <p className="mt-1 text-[14px] font-semibold leading-[1.3] text-[var(--color-text-primary)]">
                         {heading.trim() || 'Banner Heading'}
@@ -568,8 +831,9 @@ export const BannerEditor: React.FC<BannerEditorProps> = ({
             </div>
 
             <p className="mt-4 text-[12px] leading-[1.5] text-[var(--color-text-muted)]">
-              Frontend prototype preview only. Public homepage and user
-              dashboard surfaces are not modified in this mode.
+              This preview shows the saved announcement. Published changes reach
+              Homepage, Dashboard, and Workspace automatically and cannot be made
+              public before publishing.
             </p>
           </section>
         </div>
@@ -577,17 +841,17 @@ export const BannerEditor: React.FC<BannerEditorProps> = ({
 
       <ConfirmationDialog
         open={confirmRemoveOpen}
-        title="Remove Maintenance Banner?"
-        description="This removes the current banner draft from the local Platform Controls panel and records the removal in the local Activity Log."
+        title="Remove Announcement Banner?"
+        description="This permanently deletes the announcement from the global platform table. It disappears from Homepage, Dashboard and Workspace for every user."
         confirmLabel="Remove Banner"
         tone="danger"
-        demoNotice="Frontend demo action only — removes only the local banner draft."
-        onCancel={() => setConfirmRemoveOpen(false)}
-        onConfirm={() => {
+        demoNotice="This removes the saved announcement, not local UI state."
+        busy={busy === 'delete'}
+        onCancel={() => {
+          if (busy === 'delete') return;
           setConfirmRemoveOpen(false);
-          onRemoveBanner();
-          setStatusFeedback('Banner removed from local demo controls.');
         }}
+        onConfirm={() => void handleRemove()}
       />
     </div>
   );

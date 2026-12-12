@@ -1,101 +1,354 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
-import { ClipboardList, Search, X } from 'lucide-react';
+import { ClipboardList, RefreshCw, Search, X } from 'lucide-react';
 import { MavlyButton } from '../MavlyButton';
-import type {
-  AdminActivityActionType,
-  AdminActivityLogEntry,
-} from './adminData';
+import { useAuth } from '../../context/AuthContext';
+import { supabase } from '../../lib/supabaseClient';
+import { AdminApiError } from './adminAnalyticsApi';
+import {
+  ACTIVITY_ACTION_LABELS,
+  fetchAdminActivityFilters,
+  fetchAdminActivityLog,
+  fetchAdminActivityLogs,
+  type ActivityActionType,
+  type AdminActivityAdminOption,
+  type AdminActivityEntry,
+  type AdminActivityFilterOption,
+} from './adminActivityApi';
 
 const easeMinimal = [0.16, 1, 0.3, 1] as const;
+const PAGE_SIZE = 25;
 
-const ACTION_TYPES: readonly AdminActivityActionType[] = [
-  'Plan Change',
-  'Account Suspension',
-  'Account Reactivation',
-  'Banner Created',
-  'Banner Edited',
-  'Banner Published',
-  'Banner Hidden',
-  'Banner Removed',
-];
+const FALLBACK_ACTION_TYPES: AdminActivityFilterOption[] = (
+  Object.keys(ACTIVITY_ACTION_LABELS) as ActivityActionType[]
+).map((value) => ({
+  value,
+  label: ACTIVITY_ACTION_LABELS[value],
+  count: 0,
+}));
 
-type ActivityDateFilter = 'all' | '7d' | '30d';
+type ActivityDateFilter = 'all' | 'today' | '7d' | '30d';
 
-interface ActivityLogTableProps {
-  entries: readonly AdminActivityLogEntry[];
+const DATE_FILTER_LABELS: Record<ActivityDateFilter, string> = {
+  all: 'All Dates',
+  today: 'Today',
+  '7d': 'Last 7 Days',
+  '30d': 'Last 30 Days',
+};
+
+function formatTimestamp(iso: string): string {
+  const date = new Date(iso);
+  if (!Number.isFinite(date.getTime())) return '—';
+  return new Intl.DateTimeFormat(undefined, {
+    year: 'numeric',
+    month: 'short',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  }).format(date);
 }
 
-export const ActivityLogTable: React.FC<ActivityLogTableProps> = ({
-  entries,
-}) => {
+function humanizeKey(key: string): string {
+  return key
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/[_-]+/g, ' ')
+    .replace(/^\w/, (char) => char.toUpperCase());
+}
+
+function formatDetailValue(value: unknown): string {
+  if (value === null || value === undefined) return '—';
+  if (typeof value === 'string') return value.trim() || '—';
+  if (typeof value === 'number' || typeof value === 'boolean') {
+    return String(value);
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => formatDetailValue(item)).join(', ');
+  }
+  if (typeof value === 'object') {
+    try {
+      return JSON.stringify(value);
+    } catch {
+      return '—';
+    }
+  }
+  return String(value);
+}
+
+function summarizeDetails(details: Record<string, unknown>): string {
+  const summary = details.summary;
+  if (typeof summary === 'string' && summary.trim()) return summary.trim();
+
+  const parts = Object.entries(details)
+    .filter(([, value]) => value !== null && value !== undefined)
+    .map(([key, value]) => `${humanizeKey(key)}: ${formatDetailValue(value)}`);
+
+  return parts.length > 0 ? parts.slice(0, 4).join(' · ') : '—';
+}
+
+/**
+ * Resolves a date preset to UTC instants. The start is local midnight converted
+ * to UTC; `to` is exclusive. Display always formats back to local time.
+ */
+function resolveDateRange(filter: ActivityDateFilter): {
+  from: string | null;
+  to: string | null;
+} {
+  const now = new Date();
+  if (filter === 'all') return { from: null, to: null };
+
+  const startOfToday = new Date(
+    now.getFullYear(),
+    now.getMonth(),
+    now.getDate()
+  );
+
+  if (filter === 'today') {
+    const tomorrow = new Date(startOfToday);
+    tomorrow.setDate(tomorrow.getDate() + 1);
+    return {
+      from: startOfToday.toISOString(),
+      to: tomorrow.toISOString(),
+    };
+  }
+
+  const days = filter === '7d' ? 7 : 30;
+  const start = new Date(startOfToday);
+  start.setDate(start.getDate() - (days - 1));
+
+  return { from: start.toISOString(), to: null };
+}
+
+export const ActivityLogTable: React.FC = () => {
   const shouldReduceMotion = useReducedMotion();
+  const { accessToken } = useAuth();
+
+  const [searchInput, setSearchInput] = useState('');
   const [search, setSearch] = useState('');
-  const [actionFilter, setActionFilter] = useState<
-    'all' | AdminActivityActionType
-  >('all');
+  const [actionFilter, setActionFilter] = useState<'all' | ActivityActionType>(
+    'all'
+  );
   const [adminFilter, setAdminFilter] = useState<'all' | string>('all');
   const [dateFilter, setDateFilter] = useState<ActivityDateFilter>('all');
+  const [offset, setOffset] = useState(0);
+
+  const [entries, setEntries] = useState<AdminActivityEntry[]>([]);
+  const [total, setTotal] = useState(0);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [reloadKey, setReloadKey] = useState(0);
+
+  const [actionOptions, setActionOptions] =
+    useState<AdminActivityFilterOption[]>(FALLBACK_ACTION_TYPES);
+  const [adminOptions, setAdminOptions] = useState<AdminActivityAdminOption[]>(
+    []
+  );
+  const [filtersKey, setFiltersKey] = useState(0);
+
   const [selectedEntry, setSelectedEntry] =
-    useState<AdminActivityLogEntry | null>(null);
+    useState<AdminActivityEntry | null>(null);
+  const [detailLoading, setDetailLoading] = useState(false);
 
   useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        setSelectedEntry(null);
-      }
+    const timeout = window.setTimeout(() => {
+      setSearch(searchInput.trim());
+      setOffset(0);
+    }, 300);
+    return () => window.clearTimeout(timeout);
+  }, [searchInput]);
+
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setSelectedEntry(null);
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, []);
 
-  const adminNames = useMemo(
-    () => Array.from(new Set(entries.map((entry) => entry.adminName))),
-    [entries]
-  );
+  // Filters are derived from real rows, so the dropdowns only ever list
+  // categories and administrators that actually produced audit records.
+  useEffect(() => {
+    if (!accessToken) return;
+    const controller = new AbortController();
 
-  const filtered = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    const refMs = new Date('2026-12-08T00:00:00Z').getTime();
+    fetchAdminActivityFilters(accessToken, controller.signal)
+      .then((filters) => {
+        setActionOptions(
+          filters.actionTypes.length > 0
+            ? filters.actionTypes
+            : FALLBACK_ACTION_TYPES
+        );
+        setAdminOptions(filters.admins);
+      })
+      .catch((err: unknown) => {
+        if (err instanceof DOMException && err.name === 'AbortError') return;
+        // Keep the static category list; the table error state below reports
+        // an unavailable audit source.
+      });
 
-    return entries.filter((entry) => {
-      if (
-        q &&
-        !entry.action.toLowerCase().includes(q) &&
-        !entry.target.toLowerCase().includes(q) &&
-        !entry.details.toLowerCase().includes(q) &&
-        !entry.adminName.toLowerCase().includes(q)
-      ) {
-        return false;
-      }
-      if (actionFilter !== 'all' && entry.action !== actionFilter) {
-        return false;
-      }
-      if (adminFilter !== 'all' && entry.adminName !== adminFilter) {
-        return false;
-      }
-      if (dateFilter !== 'all') {
-        const entryMs = new Date(`${entry.dateIso}T00:00:00Z`).getTime();
-        const diffDays = (refMs - entryMs) / (1000 * 60 * 60 * 24);
-        if (dateFilter === '7d' && diffDays > 7) return false;
-        if (dateFilter === '30d' && diffDays > 30) return false;
-      }
-      return true;
-    });
-  }, [entries, search, actionFilter, adminFilter, dateFilter]);
+    return () => controller.abort();
+  }, [accessToken, filtersKey]);
+
+  useEffect(() => {
+    if (!accessToken) {
+      setEntries([]);
+      setTotal(0);
+      setLoading(false);
+      setError('Your administrator session could not be verified.');
+      return;
+    }
+
+    const controller = new AbortController();
+    const range = resolveDateRange(dateFilter);
+    setLoading(true);
+
+    fetchAdminActivityLogs(
+      accessToken,
+      {
+        search: search || null,
+        actionType: actionFilter === 'all' ? null : actionFilter,
+        adminId: adminFilter === 'all' ? null : adminFilter,
+        from: range.from,
+        to: range.to,
+        limit: PAGE_SIZE,
+        offset,
+        sort: 'desc',
+      },
+      controller.signal
+    )
+      .then((result) => {
+        setEntries(result.entries);
+        setTotal(result.total);
+        setError(null);
+      })
+      .catch((err: unknown) => {
+        if (err instanceof DOMException && err.name === 'AbortError') return;
+        setEntries([]);
+        setTotal(0);
+        setError(
+          err instanceof AdminApiError
+            ? err.message
+            : 'The activity log could not be loaded.'
+        );
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoading(false);
+      });
+
+    return () => controller.abort();
+  }, [accessToken, search, actionFilter, adminFilter, dateFilter, offset, reloadKey]);
+
+  // If rows shrink below the current page (for example a filter race), never
+  // strand the table on an empty page.
+  useEffect(() => {
+    if (loading) return;
+    if (total === 0 && offset !== 0) {
+      setOffset(0);
+      return;
+    }
+    if (total > 0 && offset >= total) {
+      setOffset(Math.floor((total - 1) / PAGE_SIZE) * PAGE_SIZE);
+    }
+  }, [loading, total, offset]);
+
+  // Live inserts. Page 1 refreshes in place; deeper pages stay stable and pick
+  // up new rows when the administrator navigates. Reconnection and browser
+  // focus also trigger a refetch as a fallback for a dropped socket.
+  useEffect(() => {
+    if (!accessToken) return;
+    const client = supabase;
+    if (!client) return;
+
+    const channel = client
+      .channel('admin-activity-log')
+      .on(
+        'postgres_changes',
+        {
+          event: 'INSERT',
+          schema: 'public',
+          table: 'admin_activity_logs',
+        },
+        () => {
+          setFiltersKey((key) => key + 1);
+          if (offset === 0) setReloadKey((key) => key + 1);
+        }
+      )
+      .subscribe((status) => {
+        if (status === 'SUBSCRIBED' || status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+          if (offset === 0) setReloadKey((key) => key + 1);
+        }
+      });
+
+    return () => {
+      void client.removeChannel(channel);
+    };
+  }, [accessToken, offset]);
+
+  useEffect(() => {
+    const refresh = () => {
+      setReloadKey((key) => key + 1);
+    };
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') refresh();
+    };
+
+    const interval = window.setInterval(refresh, 60_000);
+    window.addEventListener('online', refresh);
+    window.addEventListener('focus', refresh);
+    document.addEventListener('visibilitychange', handleVisibility);
+
+    return () => {
+      window.clearInterval(interval);
+      window.removeEventListener('online', refresh);
+      window.removeEventListener('focus', refresh);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, []);
 
   const hasFilters =
-    search.trim() !== '' ||
+    search !== '' ||
     actionFilter !== 'all' ||
     adminFilter !== 'all' ||
     dateFilter !== 'all';
 
   const resetFilters = () => {
+    setSearchInput('');
     setSearch('');
     setActionFilter('all');
     setAdminFilter('all');
     setDateFilter('all');
+    setOffset(0);
   };
+
+  const openEntry = (entry: AdminActivityEntry) => {
+    setSelectedEntry(entry);
+    if (!accessToken) return;
+
+    setDetailLoading(true);
+    fetchAdminActivityLog(accessToken, entry.id)
+      .then((full) => setSelectedEntry(full))
+      .catch(() => {
+        // The row itself is already an authoritative record; keep it visible.
+      })
+      .finally(() => setDetailLoading(false));
+  };
+
+  const categoryLabel = useMemo(() => {
+    if (!selectedEntry) return '';
+    return ACTIVITY_ACTION_LABELS[selectedEntry.actionType];
+  }, [selectedEntry]);
+
+  const detailsEntries = useMemo(() => {
+    if (!selectedEntry) return [];
+    return Object.entries(selectedEntry.details).filter(
+      ([key, value]) => key !== 'summary' && value !== null && value !== undefined
+    );
+  }, [selectedEntry]);
+
+  const currentPage = Math.floor(offset / PAGE_SIZE) + 1;
+  const pageCount = Math.max(1, Math.ceil(total / PAGE_SIZE));
+  const canGoBack = offset > 0 && !loading;
+  const canGoForward = offset + PAGE_SIZE < total && !loading;
 
   return (
     <div className="space-y-6">
@@ -104,18 +357,18 @@ export const ActivityLogTable: React.FC<ActivityLogTableProps> = ({
           Admin Activity Log
         </h2>
         <p className="mt-1 text-[13.5px] text-[var(--color-text-secondary)]">
-          Local frontend record of administrative demo actions across Users and
-          Platform Controls.
+          Persistent server-side audit trail of administrative actions across
+          Users, Payments and Platform Controls.
         </p>
       </div>
 
       <div className="rounded-xl border border-[var(--color-border)] bg-[var(--color-surface)] px-4 py-3 text-[12.5px] text-[var(--color-text-secondary)]">
         <span className="font-semibold text-[var(--color-text-primary)]">
-          Local Demonstration Log:
+          Server Audit Log:
         </span>{' '}
-        Changes performed in Users or Platform Controls automatically append
-        entries here during your session. This is not a permanent or
-        tamper-proof server audit system.
+        Every entry is written by the Mavly backend and stored in Supabase.
+        Records are append-only, timestamps are shown in your local timezone,
+        and new activity appears here in real time.
       </div>
 
       <section
@@ -131,8 +384,8 @@ export const ActivityLogTable: React.FC<ActivityLogTableProps> = ({
             />
             <input
               type="search"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
+              value={searchInput}
+              onChange={(event) => setSearchInput(event.target.value)}
               placeholder="Search action, target, or details..."
               aria-label="Search activity log"
               className="h-9 w-full rounded-lg border border-[var(--color-border)] bg-[var(--color-surface-subtle)] pl-9 pr-3 text-[13px] text-[var(--color-text-primary)] placeholder:text-[var(--color-text-muted)] focus:border-[var(--color-accent)] focus:bg-[var(--color-surface)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)]/20"
@@ -143,17 +396,16 @@ export const ActivityLogTable: React.FC<ActivityLogTableProps> = ({
             <select
               aria-label="Filter by action type"
               value={actionFilter}
-              onChange={(e) =>
-                setActionFilter(
-                  e.target.value as 'all' | AdminActivityActionType
-                )
-              }
+              onChange={(event) => {
+                setActionFilter(event.target.value as 'all' | ActivityActionType);
+                setOffset(0);
+              }}
               className="h-9 cursor-pointer rounded-lg border border-[var(--color-border)] bg-[var(--color-surface)] px-3 text-[12.5px] font-medium text-[var(--color-text-secondary)] focus:border-[var(--color-accent)] focus:outline-none"
             >
               <option value="all">All Action Types</option>
-              {ACTION_TYPES.map((type) => (
-                <option key={type} value={type}>
-                  {type}
+              {actionOptions.map((option) => (
+                <option key={option.value} value={option.value}>
+                  {option.label}
                 </option>
               ))}
             </select>
@@ -161,13 +413,16 @@ export const ActivityLogTable: React.FC<ActivityLogTableProps> = ({
             <select
               aria-label="Filter by admin"
               value={adminFilter}
-              onChange={(e) => setAdminFilter(e.target.value)}
+              onChange={(event) => {
+                setAdminFilter(event.target.value);
+                setOffset(0);
+              }}
               className="h-9 cursor-pointer rounded-lg border border-[var(--color-border)] bg-[var(--color-surface)] px-3 text-[12.5px] font-medium text-[var(--color-text-secondary)] focus:border-[var(--color-accent)] focus:outline-none"
             >
               <option value="all">All Admins</option>
-              {adminNames.map((name) => (
-                <option key={name} value={name}>
-                  {name}
+              {adminOptions.map((admin) => (
+                <option key={admin.id} value={admin.id}>
+                  {admin.email ? `${admin.name} (${admin.email})` : admin.name}
                 </option>
               ))}
             </select>
@@ -175,14 +430,19 @@ export const ActivityLogTable: React.FC<ActivityLogTableProps> = ({
             <select
               aria-label="Filter by date range"
               value={dateFilter}
-              onChange={(e) =>
-                setDateFilter(e.target.value as ActivityDateFilter)
-              }
+              onChange={(event) => {
+                setDateFilter(event.target.value as ActivityDateFilter);
+                setOffset(0);
+              }}
               className="h-9 cursor-pointer rounded-lg border border-[var(--color-border)] bg-[var(--color-surface)] px-3 text-[12.5px] font-medium text-[var(--color-text-secondary)] focus:border-[var(--color-accent)] focus:outline-none"
             >
-              <option value="all">All Dates</option>
-              <option value="7d">Last 7 Days</option>
-              <option value="30d">Last 30 Days</option>
+              {(Object.keys(DATE_FILTER_LABELS) as ActivityDateFilter[]).map(
+                (value) => (
+                  <option key={value} value={value}>
+                    {DATE_FILTER_LABELS[value]}
+                  </option>
+                )
+              )}
             </select>
 
             {hasFilters && (
@@ -198,15 +458,44 @@ export const ActivityLogTable: React.FC<ActivityLogTableProps> = ({
         </div>
 
         {/* Activity Table */}
-        {filtered.length === 0 ? (
+        {error ? (
+          <div className="px-6 py-12 text-center">
+            <p className="text-[14.5px] font-medium text-[var(--color-text-primary)]">
+              Activity log unavailable
+            </p>
+            <p className="mx-auto mt-1 max-w-[560px] text-[13px] text-[var(--color-text-muted)]">
+              {error}
+            </p>
+            <div className="mt-4">
+              <MavlyButton
+                variant="secondary"
+                size="sm"
+                onClick={() => setReloadKey((key) => key + 1)}
+              >
+                <RefreshCw className="mr-1.5 h-3.5 w-3.5" strokeWidth={1.85} />
+                Retry
+              </MavlyButton>
+            </div>
+          </div>
+        ) : loading && entries.length === 0 ? (
+          <div className="px-6 py-12 text-center">
+            <p className="text-[14.5px] font-medium text-[var(--color-text-primary)]">
+              Loading activity…
+            </p>
+            <p className="mt-1 text-[13px] text-[var(--color-text-muted)]">
+              Reading the server-side audit trail.
+            </p>
+          </div>
+        ) : entries.length === 0 ? (
           <div className="px-6 py-12 text-center">
             <ClipboardList className="mx-auto h-6 w-6 text-[var(--color-text-muted)]" />
             <p className="mt-2.5 text-[14.5px] font-medium text-[var(--color-text-primary)]">
               No matching activity entries
             </p>
             <p className="mt-1 text-[13px] text-[var(--color-text-muted)]">
-              Try clearing your filters or perform a demo plan or banner action
-              to generate a new entry.
+              {hasFilters
+                ? 'Try clearing your filters or widening the date range.'
+                : 'No administrative activity has been recorded yet.'}
             </p>
             {hasFilters && (
               <div className="mt-4">
@@ -243,39 +532,69 @@ export const ActivityLogTable: React.FC<ActivityLogTableProps> = ({
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--color-divider)] text-[13px]">
-                {filtered.map((entry) => (
+                {entries.map((entry) => (
                   <tr
                     key={entry.id}
-                    onClick={() => setSelectedEntry(entry)}
+                    onClick={() => openEntry(entry)}
                     className="cursor-pointer transition-colors duration-150 hover:bg-[var(--color-surface-hover)]"
                   >
                     <td className="px-4 py-3 whitespace-nowrap text-[var(--color-text-muted)] tabular-nums">
-                      {entry.timestamp}
+                      {formatTimestamp(entry.createdAt)}
                     </td>
                     <td className="px-4 py-3 font-medium text-[var(--color-text-primary)]">
                       {entry.adminName}
                     </td>
                     <td className="px-4 py-3">
-                      <span
-                        className={`inline-flex items-center rounded-md border px-2 py-0.5 text-[11.5px] font-medium ${
-                          entry.origin === 'Local demo action'
-                            ? 'border-[var(--color-accent)]/30 bg-[var(--color-accent-tint)] text-[var(--color-accent)]'
-                            : 'border-[var(--color-border)] bg-[var(--color-surface-subtle)] text-[var(--color-text-secondary)]'
-                        }`}
-                      >
-                        {entry.action}
+                      <span className="inline-flex items-center rounded-md border border-[var(--color-border)] bg-[var(--color-surface-subtle)] px-2 py-0.5 text-[11.5px] font-medium text-[var(--color-text-secondary)]">
+                        {entry.actionLabel}
                       </span>
                     </td>
                     <td className="max-w-[220px] truncate px-4 py-3 font-medium text-[var(--color-text-primary)]">
-                      {entry.target}
+                      {entry.targetLabel ?? entry.targetId ?? '—'}
                     </td>
                     <td className="px-4 py-3 text-[var(--color-text-secondary)]">
-                      {entry.details}
+                      {summarizeDetails(entry.details)}
                     </td>
                   </tr>
                 ))}
               </tbody>
             </table>
+          </div>
+        )}
+
+        {!error && (
+          <div className="flex flex-col gap-3 border-t border-[var(--color-divider)] px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
+            <p className="text-[12px] text-[var(--color-text-muted)] tabular-nums">
+              {total === 0
+                ? 'No activity entries'
+                : `Showing ${offset + 1}–${Math.min(
+                    offset + entries.length,
+                    total
+                  )} of ${total}`}
+            </p>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() =>
+                  setOffset((value) => Math.max(0, value - PAGE_SIZE))
+                }
+                disabled={!canGoBack}
+                className="inline-flex h-8 cursor-pointer items-center rounded-lg border border-[var(--color-border)] bg-[var(--color-surface)] px-2.5 text-[12px] font-medium text-[var(--color-text-secondary)] transition-colors hover:border-[var(--color-accent)] hover:text-[var(--color-text-primary)] disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:border-[var(--color-border)] disabled:hover:text-[var(--color-text-secondary)]"
+              >
+                Previous
+              </button>
+              <span className="text-[12px] text-[var(--color-text-muted)] tabular-nums">
+                Page {currentPage} of {pageCount}
+              </span>
+              <button
+                type="button"
+                onClick={() => setOffset((value) => value + PAGE_SIZE)}
+                disabled={!canGoForward}
+                className="inline-flex h-8 cursor-pointer items-center rounded-lg border border-[var(--color-border)] bg-[var(--color-surface)] px-2.5 text-[12px] font-medium text-[var(--color-text-secondary)] transition-colors hover:border-[var(--color-accent)] hover:text-[var(--color-text-primary)] disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:border-[var(--color-border)] disabled:hover:text-[var(--color-text-secondary)]"
+              >
+                Next
+              </button>
+            </div>
           </div>
         )}
       </section>
@@ -308,13 +627,13 @@ export const ActivityLogTable: React.FC<ActivityLogTableProps> = ({
               <div className="flex items-start justify-between gap-3 border-b border-[var(--color-divider)] px-4 py-4 sm:px-6 sm:py-5">
                 <div>
                   <span className="text-[11px] font-medium uppercase tracking-[0.06em] text-[var(--color-accent)]">
-                    {selectedEntry.origin}
+                    {categoryLabel}
                   </span>
                   <h3
                     id="activity-detail-title"
                     className="mt-1 text-[17px] font-semibold text-[var(--color-text-primary)]"
                   >
-                    {selectedEntry.action}
+                    {selectedEntry.actionLabel}
                   </h3>
                 </div>
 
@@ -331,11 +650,11 @@ export const ActivityLogTable: React.FC<ActivityLogTableProps> = ({
               <div className="flex-1 space-y-5 overflow-y-auto overscroll-y-contain p-4 sm:p-6">
                 <div className="rounded-lg border border-[var(--color-accent)]/25 bg-[var(--color-accent-tint-soft)] px-3.5 py-2.5 text-[12px] text-[var(--color-text-secondary)]">
                   <span className="font-semibold text-[var(--color-text-primary)]">
-                    Demo Mode Indicator:
+                    Server Audit Record:
                   </span>{' '}
-                  {selectedEntry.origin === 'Local demo action'
-                    ? 'Recorded during your current frontend session. Not stored on a server.'
-                    : 'Pre-populated illustrative sample log record.'}
+                  {detailLoading
+                    ? 'Loading the complete record from Supabase…'
+                    : 'Stored in Supabase by verified backend code. This record cannot be edited or deleted from the console.'}
                 </div>
 
                 <dl className="space-y-4 rounded-xl border border-[var(--color-divider)] bg-[var(--color-surface)] p-4 text-[13px]">
@@ -344,51 +663,54 @@ export const ActivityLogTable: React.FC<ActivityLogTableProps> = ({
                       Action Performed
                     </dt>
                     <dd className="mt-0.5 font-semibold text-[var(--color-text-primary)]">
-                      {selectedEntry.action}
+                      {selectedEntry.actionLabel}
                     </dd>
                   </div>
                   <div>
                     <dt className="text-[11.5px] text-[var(--color-text-muted)]">
-                      Target User or Banner
+                      Target User or Resource
                     </dt>
                     <dd className="mt-0.5 font-medium text-[var(--color-text-primary)]">
-                      {selectedEntry.target}
+                      {selectedEntry.targetLabel ??
+                        selectedEntry.targetId ??
+                        '—'}
                     </dd>
                   </div>
                   <div>
-                    <dt className="text-[11.5px] text-[var(--color-text-muted)]">Admin</dt>
+                    <dt className="text-[11.5px] text-[var(--color-text-muted)]">
+                      Admin
+                    </dt>
                     <dd className="mt-0.5 text-[var(--color-text-secondary)]">
                       {selectedEntry.adminName}
+                      {selectedEntry.adminEmail
+                        ? ` · ${selectedEntry.adminEmail}`
+                        : ''}
                     </dd>
                   </div>
                   <div>
-                    <dt className="text-[11.5px] text-[var(--color-text-muted)]">Timestamp</dt>
+                    <dt className="text-[11.5px] text-[var(--color-text-muted)]">
+                      Timestamp
+                    </dt>
                     <dd className="mt-0.5 text-[var(--color-text-secondary)] tabular-nums">
-                      {selectedEntry.timestamp}
+                      {formatTimestamp(selectedEntry.createdAt)}
                     </dd>
                   </div>
-                  {selectedEntry.previousValue !== undefined && (
-                    <div>
+                  {detailsEntries.map(([key, value]) => (
+                    <div key={key}>
                       <dt className="text-[11.5px] text-[var(--color-text-muted)]">
-                        Previous Value
+                        {humanizeKey(key)}
                       </dt>
-                      <dd className="mt-0.5 rounded-md border border-[var(--color-divider)] bg-[var(--color-surface-subtle)] px-2.5 py-1.5 text-[12.5px] text-[var(--color-text-secondary)]">
-                        {selectedEntry.previousValue}
+                      <dd className="mt-0.5 break-words rounded-md border border-[var(--color-divider)] bg-[var(--color-surface-subtle)] px-2.5 py-1.5 text-[12.5px] text-[var(--color-text-secondary)]">
+                        {formatDetailValue(value)}
                       </dd>
                     </div>
-                  )}
-                  {selectedEntry.newValue !== undefined && (
-                    <div>
-                      <dt className="text-[11.5px] text-[var(--color-text-muted)]">New Value</dt>
-                      <dd className="mt-0.5 rounded-md border border-[var(--color-accent)]/25 bg-[var(--color-accent-tint-soft)] px-2.5 py-1.5 text-[12.5px] font-medium text-[var(--color-text-primary)]">
-                        {selectedEntry.newValue}
-                      </dd>
-                    </div>
-                  )}
+                  ))}
                   <div>
-                    <dt className="text-[11.5px] text-[var(--color-text-muted)]">Summary</dt>
+                    <dt className="text-[11.5px] text-[var(--color-text-muted)]">
+                      Summary
+                    </dt>
                     <dd className="mt-0.5 text-[var(--color-text-secondary)]">
-                      {selectedEntry.details}
+                      {summarizeDetails(selectedEntry.details)}
                     </dd>
                   </div>
                 </dl>

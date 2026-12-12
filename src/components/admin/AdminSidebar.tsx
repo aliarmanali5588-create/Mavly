@@ -1,7 +1,6 @@
 import React from 'react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import {
-  Activity,
   ChevronLeft,
   ChevronRight,
   ClipboardList,
@@ -28,11 +27,6 @@ export const ADMIN_NAV_ITEMS: readonly {
     route: ADMIN_ROUTES.controls,
     label: 'Platform Controls',
     icon: SlidersHorizontal,
-  },
-  {
-    route: ADMIN_ROUTES.generationHealth,
-    label: 'Generation Health',
-    icon: Activity,
   },
   { route: ADMIN_ROUTES.activity, label: 'Activity Log', icon: ClipboardList },
 ];
@@ -230,8 +224,8 @@ export const AdminSidebar: React.FC<AdminSidebarProps> = ({
             </button>
           ) : (
             <div className="rounded-lg border border-[var(--color-divider)] bg-[var(--color-surface-subtle)] px-3 py-2.5 text-[11.5px] leading-[1.45] text-[var(--color-text-muted)]">
-              <p className="font-medium text-[var(--color-text-primary)]">Local Prototype</p>
-              <p className="mt-0.5">All records shown are sample data.</p>
+              <p className="font-medium text-[var(--color-text-primary)]">Admin Console</p>
+              <p className="mt-0.5">All records shown are live platform data.</p>
             </div>
           )}
         </div>

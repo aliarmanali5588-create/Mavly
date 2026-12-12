@@ -5,6 +5,7 @@ import {
   getSupabaseAuthClient,
   getSupabaseUserClient,
 } from './supabaseAdmin.ts';
+import { recordAdminSecurityEvent } from './audit/auditLogger.ts';
 
 /**
  * The single authorized Mavly administrator. This constant is intentionally
@@ -147,8 +148,32 @@ export function requireMavlyAdmin(config: ServerConfig) {
       }
 
       const user = data.user;
+      const userClient = getSupabaseUserClient(config, accessToken);
+      if (!userClient) {
+        sendAdminError(
+          res,
+          503,
+          'SUPABASE_UNCONFIGURED',
+          'Server database access is not configured.'
+        );
+        return;
+      }
+
+      // Denied attempts are audit-logged for the caller's own verified
+      // identity. A logging failure never grants access: it is logged and the
+      // request is still denied.
+      const auditDenial = async (reason: string): Promise<void> => {
+        await recordAdminSecurityEvent(userClient, {
+          route: req.originalUrl,
+          method: req.method,
+          reason,
+          actionLabel: 'Unauthorized Admin Access Attempt',
+        });
+      };
+
       const email = user.email?.trim().toLowerCase() ?? '';
       if (!email) {
+        await auditDenial('The authenticated account has no email address.');
         sendAdminError(
           res,
           403,
@@ -161,6 +186,7 @@ export function requireMavlyAdmin(config: ServerConfig) {
       const emailConfirmedAt =
         user.email_confirmed_at ?? user.confirmed_at ?? null;
       if (!emailConfirmedAt) {
+        await auditDenial('The authenticated account email is not confirmed.');
         sendAdminError(
           res,
           403,
@@ -176,22 +202,14 @@ export function requireMavlyAdmin(config: ServerConfig) {
           route: req.originalUrl,
           method: req.method,
         });
+        await auditDenial(
+          'The account email is not on the Mavly administrator allowlist.'
+        );
         sendAdminError(
           res,
           403,
           'ADMIN_ACCESS_DENIED',
           'This account is not authorized to access Mavly Admin.'
-        );
-        return;
-      }
-
-      const userClient = getSupabaseUserClient(config, accessToken);
-      if (!userClient) {
-        sendAdminError(
-          res,
-          503,
-          'SUPABASE_UNCONFIGURED',
-          'Server database access is not configured.'
         );
         return;
       }
@@ -208,6 +226,9 @@ export function requireMavlyAdmin(config: ServerConfig) {
           userId: user.id,
           route: req.originalUrl,
         });
+        await auditDenial(
+          'The account is not present in the Mavly admin allowlist.'
+        );
         sendAdminError(
           res,
           403,

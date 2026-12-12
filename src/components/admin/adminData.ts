@@ -4,7 +4,6 @@ export const ADMIN_ROUTES = {
   users: '/adminsh/dashboard/users',
   payments: '/adminsh/dashboard/payments',
   controls: '/adminsh/dashboard/controls',
-  generationHealth: '/adminsh/dashboard/generation-health',
   activity: '/adminsh/dashboard/activity',
 } as const;
 
@@ -237,389 +236,139 @@ export interface AdminUserFilters {
 }
 
 /* -------------------------------------------------------------------------- */
-/* Payments & Transactions Sample Data                                        */
+/* Payments & Transactions (verified backend records)                         */
 /* -------------------------------------------------------------------------- */
+
+/**
+ * UI status buckets. They mirror public.mavly_payment_ui_status(): only a
+ * verified captured payment is Succeeded, an authorized payment stays Pending,
+ * and a payment with a verified refund is Refunded.
+ *
+ * Dodo Payments is Mavly's planned provider. No provider is called from the
+ * browser; the Payments page only renders records the backend has verified.
+ */
 export type PaymentStatus = 'Succeeded' | 'Pending' | 'Failed' | 'Refunded';
 export type PaymentCurrency = 'USD' | 'INR';
+export type PaymentPlanFilter =
+  | 'Starter'
+  | 'Pro'
+  | 'Agency'
+  | 'Custom'
+  | 'Credit pack';
 
-export interface AdminDemoTransaction {
-  id: string;
-  userEmail: string;
-  plan: Exclude<MavlyPlanTier, 'Free'>;
+export interface AdminPaymentRefundInfo {
   amount: number;
+  amountMinor: number;
+  status: string | null;
+  statusLabel: string;
+  refundDate: string | null;
+}
+
+export interface AdminPaymentTransaction {
+  id: string;
+  /** Real provider reference (or stored transaction reference). */
+  transactionId: string;
+  provider: string;
+  providerLabel: string;
+  providerIntegrated: boolean;
+  providerPaymentId: string;
+  providerOrderId: string | null;
+  providerInvoiceId: string | null;
+  userEmail: string | null;
+  /** True when the payment is not linked to a Mavly account yet. */
+  needsReconciliation: boolean;
+  planLabel: string;
+  purchaseTypeLabel: string;
+  amount: number;
+  amountMinor: number;
   currency: PaymentCurrency;
   paymentDate: string; // YYYY-MM-DD
   status: PaymentStatus;
-  paymentMethod?: string;
-  refundInfo?: {
-    refundDate: string;
-    reason: string;
-    refundAmount: number;
-  };
+  providerStatus: string;
+  paymentMethod: string | null;
+  refundInfo: AdminPaymentRefundInfo | null;
 }
 
-export const INITIAL_ADMIN_TRANSACTIONS: readonly AdminDemoTransaction[] = [
-  {
-    id: 'TXN-DEMO-9048',
-    userEmail: 'dbrooks@northbridge-example.test',
-    plan: 'Agency',
-    amount: 566.4,
-    currency: 'USD',
-    paymentDate: '2026-12-08',
-    status: 'Succeeded',
-    paymentMethod: 'Card ending 4242 (Sample)',
-  },
-  {
-    id: 'TXN-DEMO-9045',
-    userEmail: 'ananya.rao@studio-example.test',
-    plan: 'Pro',
-    amount: 2499,
-    currency: 'INR',
-    paymentDate: '2026-12-07',
-    status: 'Succeeded',
-    paymentMethod: 'UPI (Sample)',
-  },
-  {
-    id: 'TXN-DEMO-9041',
-    userEmail: 'kavya.nair@botanical-example.test',
-    plan: 'Starter',
-    amount: 999,
-    currency: 'INR',
-    paymentDate: '2026-12-06',
-    status: 'Pending',
-    paymentMethod: 'NetBanking (Sample)',
-  },
-  {
-    id: 'TXN-DEMO-9038',
-    userEmail: 'hannah@nordiccraft-example.test',
-    plan: 'Pro',
-    amount: 29,
-    currency: 'USD',
-    paymentDate: '2026-12-05',
-    status: 'Refunded',
-    paymentMethod: 'Card ending 1881 (Sample)',
-    refundInfo: {
-      refundDate: '2026-12-06',
-      reason: 'Sample duplicate billing request demonstration',
-      refundAmount: 29,
-    },
-  },
-  {
-    id: 'TXN-DEMO-9033',
-    userEmail: 'vikram@meridian-example.test',
-    plan: 'Agency',
-    amount: 4999,
-    currency: 'INR',
-    paymentDate: '2026-12-04',
-    status: 'Succeeded',
-    paymentMethod: 'Card ending 9021 (Sample)',
-  },
-  {
-    id: 'TXN-DEMO-9029',
-    userEmail: 'rohan.k@atelier-example.test',
-    plan: 'Starter',
-    amount: 12,
-    currency: 'USD',
-    paymentDate: '2026-12-01',
-    status: 'Failed',
-    paymentMethod: 'Card ending 0044 (Sample)',
-  },
-  {
-    id: 'TXN-DEMO-9024',
-    userEmail: 'priya@verve-example.test',
-    plan: 'Custom',
-    amount: 1490,
-    currency: 'USD',
-    paymentDate: '2026-11-24',
-    status: 'Succeeded',
-    paymentMethod: 'Invoice transfer (Sample)',
-  },
-  {
-    id: 'TXN-DEMO-9019',
-    userEmail: 'arjun.patel@craft-example.test',
-    plan: 'Pro',
-    amount: 2499,
-    currency: 'INR',
-    paymentDate: '2026-11-18',
-    status: 'Refunded',
-    paymentMethod: 'UPI (Sample)',
-    refundInfo: {
-      refundDate: '2026-11-19',
-      reason: 'Sample 7-day plan cancellation demonstration',
-      refundAmount: 2499,
-    },
-  },
-  {
-    id: 'TXN-DEMO-9014',
-    userEmail: 'elena.v@monograph-example.test',
-    plan: 'Pro',
-    amount: 278.4,
-    currency: 'USD',
-    paymentDate: '2026-11-12',
-    status: 'Succeeded',
-  },
-  {
-    id: 'TXN-DEMO-9009',
-    userEmail: 'siddharth@studio-example.test',
-    plan: 'Starter',
-    amount: 999,
-    currency: 'INR',
-    paymentDate: '2026-10-29',
-    status: 'Failed',
-  },
-];
+export interface AdminPaymentsSummary {
+  successful: number;
+  pending: number;
+  failed: number;
+  refunds: number;
+  total: number;
+}
+
+export interface AdminPaymentFilters {
+  search: string;
+  currency: 'all' | PaymentCurrency;
+  status: 'all' | PaymentStatus;
+  plan: 'all' | PaymentPlanFilter;
+  dateRange: 'all' | '7d' | '30d' | '90d';
+}
+
+export interface AdminPaymentRefundRow {
+  id: string;
+  providerRefundId: string;
+  amount: number;
+  amountMinor: number;
+  currency: PaymentCurrency;
+  statusLabel: string;
+  reason: string | null;
+  processedAt: string | null;
+  createdAt: string | null;
+}
+
+export interface AdminPaymentDetail {
+  payment: AdminPaymentTransaction;
+  refunds: AdminPaymentRefundRow[];
+}
 
 /* -------------------------------------------------------------------------- */
-/* Platform Controls — Maintenance Banner                                     */
+/* Platform Controls — Global Announcements (Supabase-backed)                 */
 /* -------------------------------------------------------------------------- */
-export type BannerType = 'Informational' | 'Warning' | 'Maintenance';
-export type BannerPlacement = 'Public Homepage' | 'User Dashboard' | 'Both';
+export type BannerType =
+  | 'Informational'
+  | 'Warning'
+  | 'Maintenance'
+  | 'Critical';
+export type BannerPlacement =
+  | 'Both'
+  | 'Homepage'
+  | 'Dashboard'
+  | 'Workspace';
+export type AnnouncementStatus =
+  | 'Draft'
+  | 'Scheduled'
+  | 'Active'
+  | 'Inactive'
+  | 'Expired';
 
-export interface MaintenanceBannerConfig {
+/**
+ * Authoritative announcement record returned by /api/admin/platform-announcements.
+ * `status` is computed by the database, never by the browser.
+ */
+export interface AdminPlatformAnnouncement {
   id: string;
   heading: string;
   message: string;
   type: BannerType;
   placement: BannerPlacement;
-  startDate: string;
-  endDate: string;
+  startsAt: string | null;
+  endsAt: string | null;
   isActive: boolean;
-  isPublishedLocally: boolean;
-  lastEditedAt: string;
+  publishedAt: string | null;
+  status: AnnouncementStatus;
+  revision: number;
+  createdAt: string | null;
+  updatedAt: string | null;
 }
 
-export const INITIAL_MAINTENANCE_BANNER: MaintenanceBannerConfig = {
-  id: 'banner-demo-01',
-  heading: 'Scheduled Build Queue Maintenance (Preview Example)',
-  message:
-    'Website previews remain available while sample announcement banner controls are tested in local demo mode.',
-  type: 'Informational',
-  placement: 'Both',
-  startDate: '2026-12-10',
-  endDate: '2026-12-11',
-  isActive: false,
-  isPublishedLocally: false,
-  lastEditedAt: 'Sample default · Dec 8, 2026',
-};
-
-/* -------------------------------------------------------------------------- */
-/* Generation Health Sample Data                                              */
-/* -------------------------------------------------------------------------- */
-export type WorkerStatusState = 'Unknown' | 'Online' | 'Offline';
-export type GenerationHealthPeriod = '24h' | '7d' | '30d';
-
-export interface GenerationHealthSnapshot {
-  workerStatus: WorkerStatusState;
-  lastHeartbeat: string;
-  workerMode: string;
-  queueStatus: string;
-  pendingJobs: number;
-  runningJobs: number;
-  completedJobs: number;
-  failedJobs: number;
-  refreshedAt: string;
-}
-
-export interface GenerationPerformancePeriod {
-  id: GenerationHealthPeriod;
-  label: string;
-  successful: number;
-  failed: number;
-  successRate: string;
-  points: { label: string; successful: number; failed: number }[];
-}
-
-export interface GenerationErrorRecord {
-  runId: string;
-  errorCode: string;
-  summary: string;
-  timestamp: string;
-  status: 'Logged (Sample)' | 'Retried (Sample)' | 'Resolved (Sample)';
-}
-
-export const INITIAL_GENERATION_HEALTH: GenerationHealthSnapshot = {
-  workerStatus: 'Unknown',
-  lastHeartbeat: 'No live heartbeat — Demo / Sample data',
-  workerMode: 'Illustrative local simulation',
-  queueStatus: 'Sample queue preview (not connected)',
-  pendingJobs: 3,
-  runningJobs: 1,
-  completedJobs: 418,
-  failedJobs: 9,
-  refreshedAt: 'Sample snapshot · Dec 8, 2026',
-};
-
-export const GENERATION_PERFORMANCE_PERIODS: Record<
-  GenerationHealthPeriod,
-  GenerationPerformancePeriod
-> = {
-  '24h': {
-    id: '24h',
-    label: 'Last 24 Hours',
-    successful: 142,
-    failed: 4,
-    successRate: '97.3%',
-    points: [
-      { label: '00:00', successful: 18, failed: 1 },
-      { label: '04:00', successful: 14, failed: 0 },
-      { label: '08:00', successful: 26, failed: 1 },
-      { label: '12:00', successful: 34, failed: 1 },
-      { label: '16:00', successful: 29, failed: 1 },
-      { label: '20:00', successful: 21, failed: 0 },
-    ],
-  },
-  '7d': {
-    id: '7d',
-    label: 'Last 7 Days',
-    successful: 964,
-    failed: 23,
-    successRate: '97.7%',
-    points: [
-      { label: 'Dec 2', successful: 122, failed: 3 },
-      { label: 'Dec 3', successful: 138, failed: 4 },
-      { label: 'Dec 4', successful: 129, failed: 2 },
-      { label: 'Dec 5', successful: 151, failed: 5 },
-      { label: 'Dec 6', successful: 134, failed: 3 },
-      { label: 'Dec 7', successful: 148, failed: 4 },
-      { label: 'Dec 8', successful: 142, failed: 2 },
-    ],
-  },
-  '30d': {
-    id: '30d',
-    label: 'Last 30 Days',
-    successful: 4120,
-    failed: 94,
-    successRate: '97.8%',
-    points: [
-      { label: 'Nov 10', successful: 540, failed: 14 },
-      { label: 'Nov 15', successful: 612, failed: 16 },
-      { label: 'Nov 20', successful: 588, failed: 11 },
-      { label: 'Nov 25', successful: 694, failed: 15 },
-      { label: 'Nov 30', successful: 742, failed: 18 },
-      { label: 'Dec 8', successful: 944, failed: 20 },
-    ],
-  },
-};
-
-export const SAMPLE_GENERATION_ERRORS: readonly GenerationErrorRecord[] = [
-  {
-    runId: 'run_demo_8842',
-    errorCode: 'SYNTAX_TIMEOUT_SAMPLE',
-    summary: 'Sample prompt synthesis exceeded illustrative layout budget.',
-    timestamp: '2026-12-08 11:42 UTC (Sample)',
-    status: 'Retried (Sample)',
-  },
-  {
-    runId: 'run_demo_8839',
-    errorCode: 'ASSET_FETCH_SAMPLE',
-    summary: 'Illustrative media placeholder validation interrupted.',
-    timestamp: '2026-12-08 09:15 UTC (Sample)',
-    status: 'Resolved (Sample)',
-  },
-  {
-    runId: 'run_demo_8831',
-    errorCode: 'TOKEN_LIMIT_SAMPLE',
-    summary: 'Sample multi-page architecture exceeded demo context limit.',
-    timestamp: '2026-12-07 19:08 UTC (Sample)',
-    status: 'Logged (Sample)',
-  },
-  {
-    runId: 'run_demo_8820',
-    errorCode: 'WORKER_HALT_SAMPLE',
-    summary: 'Simulated worker restart interrupted draft compilation.',
-    timestamp: '2026-12-07 14:27 UTC (Sample)',
-    status: 'Resolved (Sample)',
-  },
-];
-
-/* -------------------------------------------------------------------------- */
-/* Admin Activity Log                                                         */
-/* -------------------------------------------------------------------------- */
-export type AdminActivityActionType =
-  | 'Plan Change'
-  | 'Account Suspension'
-  | 'Account Reactivation'
-  | 'Banner Created'
-  | 'Banner Edited'
-  | 'Banner Published'
-  | 'Banner Hidden'
-  | 'Banner Removed';
-
-export interface AdminActivityLogEntry {
-  id: string;
-  timestamp: string;
-  dateIso: string; // YYYY-MM-DD
-  adminName: string;
-  action: AdminActivityActionType;
-  target: string;
-  details: string;
-  previousValue?: string;
-  newValue?: string;
-  origin: 'Sample record' | 'Local demo action';
-}
-
-export const INITIAL_ADMIN_ACTIVITY_LOG: AdminActivityLogEntry[] = [
-  {
-    id: 'act_sample_04',
-    timestamp: '2026-12-07 16:20 UTC',
-    dateIso: '2026-12-07',
-    adminName: 'Arjun Mehta (Demo)',
-    action: 'Plan Change',
-    target: 'Ananya Rao (ananya.rao@studio-example.test)',
-    details: 'Sample upgrade from Starter to Pro tier.',
-    previousValue: 'Starter',
-    newValue: 'Pro',
-    origin: 'Sample record',
-  },
-  {
-    id: 'act_sample_03',
-    timestamp: '2026-12-06 11:05 UTC',
-    dateIso: '2026-12-06',
-    adminName: 'Arjun Mehta (Demo)',
-    action: 'Account Suspension',
-    target: 'Hannah Lindqvist (hannah@nordiccraft-example.test)',
-    details: 'Marked account suspended in local demonstration dataset.',
-    previousValue: 'Active',
-    newValue: 'Suspended',
-    origin: 'Sample record',
-  },
-  {
-    id: 'act_sample_02',
-    timestamp: '2026-12-04 14:48 UTC',
-    dateIso: '2026-12-04',
-    adminName: 'Maya Sen (Sample Admin)',
-    action: 'Banner Edited',
-    target: 'Scheduled Build Queue Maintenance (Preview Example)',
-    details: 'Updated announcement message and set initial inactive state.',
-    previousValue: 'Draft message v1',
-    newValue: 'Informational · Both · Inactive',
-    origin: 'Sample record',
-  },
-  {
-    id: 'act_sample_01',
-    timestamp: '2026-11-29 09:30 UTC',
-    dateIso: '2026-11-29',
-    adminName: 'Maya Sen (Sample Admin)',
-    action: 'Account Reactivation',
-    target: 'Vikram Deshmukh (vikram@meridian-example.test)',
-    details: 'Restored active account status in sample dataset.',
-    previousValue: 'Suspended',
-    newValue: 'Active',
-    origin: 'Sample record',
-  },
-];
-
-export function formatAdminTimestampNow(): {
-  display: string;
-  dateIso: string;
-} {
-  const now = new Date();
-  const pad = (n: number) => String(n).padStart(2, '0');
-  const dateIso = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(
-    now.getDate()
-  )}`;
-  const display = `${dateIso} ${pad(now.getHours())}:${pad(
-    now.getMinutes()
-  )} Local`;
-  return { display, dateIso };
+export interface AdminAnnouncementInput {
+  heading: string;
+  message: string;
+  type: BannerType;
+  placement: BannerPlacement;
+  startsAt: string | null;
+  endsAt: string | null;
+  isActive: boolean;
+  expectedRevision?: number | null;
 }

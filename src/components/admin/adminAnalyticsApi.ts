@@ -103,7 +103,7 @@ export class AdminApiError extends Error {
 }
 
 export interface AdminRequestOptions {
-  method?: 'GET' | 'POST';
+  method?: 'GET' | 'POST' | 'PATCH' | 'DELETE';
   body?: unknown;
   signal?: AbortSignal;
 }
