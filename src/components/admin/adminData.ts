@@ -4,6 +4,7 @@ export const ADMIN_ROUTES = {
   users: '/adminsh/dashboard/users',
   payments: '/adminsh/dashboard/payments',
   controls: '/adminsh/dashboard/controls',
+  security: '/adminsh/dashboard/security',
   activity: '/adminsh/dashboard/activity',
 } as const;
 

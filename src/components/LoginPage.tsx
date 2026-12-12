@@ -6,6 +6,10 @@ import { useAuth, type OAuthProviderOption } from '../context/AuthContext';
 import { readNextFromLocation } from '../lib/authOAuth';
 import { MavlyButton } from './MavlyButton';
 import { MavlyLogo } from './MavlyLogo';
+import {
+  precheckDeviceEligibility,
+  releaseDeviceSignupReservation,
+} from '../lib/deviceFingerprint';
 
 const easeMinimal = [0.16, 1, 0.3, 1] as const;
 
@@ -137,9 +141,23 @@ export const LoginPage: React.FC<LoginPageProps> = ({
     }
 
     try {
+      const precheck = await precheckDeviceEligibility({
+        authProvider: provider,
+      });
+      if (!precheck.allowed && precheck.errorCode === 'RATE_LIMITED') {
+        oauthInFlightRef.current = false;
+        setAuthError(
+          precheck.errorMessage ??
+            'Too many sign-in attempts. Please try again later.'
+        );
+        setPendingProvider(null);
+        return;
+      }
+
       const { error } = await signInWithOAuth(provider, { next: nextPath });
 
       if (error) {
+        void releaseDeviceSignupReservation();
         oauthInFlightRef.current = false;
         setAuthError(error);
         setPendingProvider(null);
@@ -154,6 +172,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({
         pendingTimerRef.current = null;
       }, 15000);
     } catch {
+      void releaseDeviceSignupReservation();
       oauthInFlightRef.current = false;
       setAuthError(
         'We could not start sign-in. Check your connection and try again.'

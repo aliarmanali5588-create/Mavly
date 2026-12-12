@@ -34,6 +34,7 @@ export interface ServerConfig {
   supabaseUrl: string;
   supabaseAnonKey: string;
   supabaseServiceRoleKey: string;
+  supabaseAuthHookSecret: string;
 }
 
 let envLoaded = false;
@@ -123,6 +124,8 @@ export function assertServerConfig(): ServerConfig {
     '';
   const supabaseServiceRoleKey =
     process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() ?? '';
+  const supabaseAuthHookSecret =
+    process.env.SUPABASE_AUTH_HOOK_SECRET?.trim() ?? '';
 
   // A publishable/anon key is not an admin client. The server still verifies
   // sessions and writes through the user's JWT, so RLS stays in charge; warn
@@ -143,6 +146,7 @@ export function assertServerConfig(): ServerConfig {
     supabaseUrl,
     supabaseAnonKey,
     supabaseServiceRoleKey,
+    supabaseAuthHookSecret,
   };
 }
 

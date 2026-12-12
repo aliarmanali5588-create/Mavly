@@ -17,6 +17,10 @@ const ROUTE_META: Record<
     title: 'Platform Controls',
     breadcrumb: 'Platform Controls',
   },
+  [ADMIN_ROUTES.security]: {
+    title: 'Device Security',
+    breadcrumb: 'Device Security',
+  },
   [ADMIN_ROUTES.activity]: {
     title: 'Activity Log',
     breadcrumb: 'Activity Log',

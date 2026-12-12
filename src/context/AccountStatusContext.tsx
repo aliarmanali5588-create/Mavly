@@ -8,6 +8,7 @@ import React, {
 } from 'react';
 import { useAuth } from './AuthContext';
 import { supabase } from '../lib/supabaseClient';
+import { recordDeviceSession } from '../lib/deviceFingerprint';
 
 export type AccountAccessStatus =
   | 'loading'
@@ -56,6 +57,7 @@ export const AccountStatusProvider: React.FC<{ children: React.ReactNode }> = ({
   const { user, accessToken, status: authStatus } = useAuth();
   const [snapshot, setSnapshot] =
     useState<AccountStatusSnapshot>(INITIAL_SNAPSHOT);
+  const recordedUserRef = useRef<string | null>(null);
   const userRef = useRef(user);
   const accessTokenRef = useRef(accessToken);
   userRef.current = user;
@@ -119,6 +121,7 @@ export const AccountStatusProvider: React.FC<{ children: React.ReactNode }> = ({
 
   useEffect(() => {
     if (authStatus === 'loading') {
+      recordedUserRef.current = null;
       setSnapshot((previous) =>
         previous.status === 'suspended' ? previous : INITIAL_SNAPSHOT
       );
@@ -126,6 +129,7 @@ export const AccountStatusProvider: React.FC<{ children: React.ReactNode }> = ({
     }
 
     if (authStatus !== 'authenticated' || !user || !accessToken) {
+      recordedUserRef.current = null;
       setSnapshot({
         status: 'unknown',
         reason: null,
@@ -136,6 +140,28 @@ export const AccountStatusProvider: React.FC<{ children: React.ReactNode }> = ({
     }
 
     void refresh();
+    if (recordedUserRef.current !== user.id) {
+      recordedUserRef.current = user.id;
+      const provider =
+        typeof user.app_metadata?.provider === 'string'
+          ? user.app_metadata.provider
+          : 'session';
+      void recordDeviceSession({ accessToken, authProvider: provider })
+        .then((result) => {
+          if (!result.allowed) {
+            console.warn(
+              '[device-security] existing login activity was not recorded:',
+              result.errorCode ?? result.errorMessage
+            );
+          }
+        })
+        .catch((error: unknown) => {
+          console.warn(
+            '[device-security] existing login activity could not be recorded:',
+            error
+          );
+        });
+    }
   }, [authStatus, user, accessToken, refresh]);
 
   useEffect(() => {

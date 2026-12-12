@@ -14,6 +14,7 @@ const DASHBOARD_ROUTES_LIST: readonly AdminDashboardRoute[] = [
   ADMIN_ROUTES.users,
   ADMIN_ROUTES.payments,
   ADMIN_ROUTES.controls,
+  ADMIN_ROUTES.security,
   ADMIN_ROUTES.activity,
 ];
 

@@ -4,6 +4,7 @@ import { ActivityLogTable } from './ActivityLogTable';
 import { AdminHeader } from './AdminHeader';
 import { AdminOverviewPage } from './AdminOverviewPage';
 import { AdminPaymentsPage } from './AdminPaymentsPage';
+import { AdminDeviceSecurityPage } from './AdminDeviceSecurityPage';
 import { AdminSidebar } from './AdminSidebar';
 import { AdminUsersPage } from './AdminUsersPage';
 import { BannerEditor } from './BannerEditor';
@@ -96,6 +97,10 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({
             {activeRoute === ADMIN_ROUTES.payments && <AdminPaymentsPage />}
 
             {activeRoute === ADMIN_ROUTES.controls && <BannerEditor />}
+
+            {activeRoute === ADMIN_ROUTES.security && (
+              <AdminDeviceSecurityPage />
+            )}
 
             {activeRoute === ADMIN_ROUTES.activity && <ActivityLogTable />}
           </motion.div>

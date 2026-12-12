@@ -1,8 +1,12 @@
-import express, { type Express } from 'express';
+import express, { type Express, type Request } from 'express';
 import { createAccountRouter } from './routes/accountRouter.ts';
 import { createAdminActivityLogsRouter } from './routes/adminActivityLogsRouter.ts';
 import { createAdminPaymentsRouter } from './routes/adminPaymentsRouter.ts';
 import { createAdminRouter } from './routes/adminRouter.ts';
+import {
+  createAdminDeviceSecurityRouter,
+  createDeviceSecurityRouter,
+} from './routes/deviceSecurityRouter.ts';
 import {
   createAdminPlatformAnnouncementsRouter,
   createPlatformAnnouncementsRouter,
@@ -19,7 +23,19 @@ import type { ServerConfig } from './config.ts';
 export function createApiApp(config: ServerConfig): Express {
   const app = express();
   app.set('trust proxy', 1);
-  app.use(express.json({ limit: '512kb' }));
+  app.use(
+    express.json({
+      limit: '512kb',
+      verify: (req, _res, body) => {
+        if (
+          req.url?.split('?')[0] ===
+          '/api/security/auth/before-user-created'
+        ) {
+          (req as Request & { rawBody?: Buffer }).rawBody = Buffer.from(body);
+        }
+      },
+    })
+  );
 
   app.get('/api/health', (_req, res) => {
     res.json({
@@ -30,6 +46,8 @@ export function createApiApp(config: ServerConfig): Express {
 
   app.use('/api/totalum', createTotalumRouter(config));
   app.use('/api/account', createAccountRouter(config));
+  app.use('/api/security', createDeviceSecurityRouter(config));
+  app.use('/api/admin/security', createAdminDeviceSecurityRouter(config));
   app.use(
     '/api/platform-announcements',
     createPlatformAnnouncementsRouter(config)
