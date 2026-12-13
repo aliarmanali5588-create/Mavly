@@ -27,6 +27,7 @@ import {
   mapSnapshotToChatStatus,
 } from './totalumMessageAdapter';
 import { WorkspaceComposer } from './WorkspaceComposer';
+import { TotalumWaitingExperience } from './TotalumWaitingExperience';
 import { WorkspaceConversation } from './WorkspaceConversation';
 import { WorkspaceDashboardPane } from './WorkspaceDashboardPane';
 import {
@@ -1040,7 +1041,15 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
         >
           <div className="flex min-h-0 w-full flex-1 flex-col">
             {leftView === 'conversation' ? (
-              <WorkspaceConversation
+              <div className="flex min-h-0 w-full flex-1 flex-col">
+                {/* Additive waiting surface: only while a real run is queued,
+                    provisioning or starting. Hands over to AgentChat below
+                    as soon as real activity exists. */}
+                <TotalumWaitingExperience
+                  snapshot={liveSnapshot}
+                  isSubmitting={isSendingPrompt}
+                />
+                <WorkspaceConversation
                 messages={messages}
                 selectedPalette={selectedPalette}
                 onSelectPalette={setSelectedPalette}
@@ -1066,8 +1075,9 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
                   void syncLiveProjectData({ probePreview: true });
                 }}
                 onNavigateLogin={() => onNavigate('/login')}
-                onOpenSampleWorkspace={() => onNavigate('/projectworkspace')}
-              />
+                  onOpenSampleWorkspace={() => onNavigate('/projectworkspace')}
+                />
+              </div>
             ) : (
               <WorkspaceStylePanel
                 subScreen={styleSubScreen}
