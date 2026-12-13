@@ -25,6 +25,7 @@ import {
   getOwnedProjectFromDb,
   insertOwnedProjectToDb,
   listOwnedProjectsFromDb,
+  reconcileOwnedProjectFromRemoteDb,
   updateOwnedProjectInDb,
   verifySupabaseRequestUser,
   SupabaseProjectWriteError,
@@ -764,12 +765,75 @@ export function createTotalumRouter(config: ServerConfig): Router {
         return;
       }
 
-      const owned = await getOwnedProjectFromDb(
+      let owned = await getOwnedProjectFromDb(
         client,
         projectId,
         user.id,
         config.hmacSecret
       );
+
+      // The ownership row can be missing while the project itself is real: a
+      // launch whose insert never landed, or a project that predates the
+      // mapping. Totalum is the source of truth for the project, so confirm it
+      // there and backfill the row instead of rejecting a project the user
+      // genuinely owns. The row is still written with the verified owner id, so
+      // RLS and the ownership check are unchanged.
+      if (!owned) {
+        try {
+          const remoteRes = await callTotalumApi<Record<string, unknown>>(
+            config,
+            `/projects/${encodeURIComponent(projectId)}`,
+            { method: 'GET', timeoutMs: 15000 }
+          );
+
+          if (remoteRes.ok && remoteRes.data) {
+            owned = await reconcileOwnedProjectFromRemoteDb(client, {
+              projectId,
+              ownerId: user.id,
+              ownerEmail: user.email,
+              remote: remoteRes.data,
+              hmacSecret: config.hmacSecret,
+            });
+            if (owned) {
+              console.warn('[totalum] backfilled missing ownership row', {
+                projectId,
+                ownerId: user.id,
+              });
+            }
+          } else if (remoteRes.status === 404) {
+            // Totalum has no such project either: the id genuinely is unknown.
+            sendError(
+              res,
+              404,
+              'PROJECT_NOT_FOUND',
+              'Project not found or you do not have access to it.'
+            );
+            return;
+          } else {
+            console.error(
+              '[totalum] ownership backfill lookup failed:',
+              {
+                projectId,
+                status: remoteRes.status,
+                error: remoteRes.error?.errorMessage ?? null,
+              }
+            );
+          }
+        } catch (reconcileErr) {
+          // A storage fault must not be reported as "not your project".
+          console.error('[totalum] ownership backfill failed:', {
+            projectId,
+            error:
+              reconcileErr instanceof Error
+                ? reconcileErr.message
+                : String(reconcileErr),
+          });
+          if (sendProjectWriteFailure(res, reconcileErr, 'project ownership backfill failed')) {
+            return;
+          }
+        }
+      }
+
       if (!owned) {
         sendError(
           res,
@@ -1272,6 +1336,24 @@ export function createTotalumRouter(config: ServerConfig): Router {
         } else {
           throw insertErr;
         }
+      }
+
+      // The launch already succeeded in Totalum. Never report success for a
+      // project that was not persisted for this owner: the workspace would
+      // navigate to an id its very next request cannot resolve, which is
+      // exactly the "Project not found" dead end this guards against.
+      if (!savedRow) {
+        console.error('[totalum] launch persisted no owned row', {
+          projectId: authorativeProjectId,
+          ownerId: user.id,
+        });
+        sendError(
+          res,
+          503,
+          'PROJECT_NOT_PERSISTED',
+          'The project was created but could not be saved to your account. Please retry.'
+        );
+        return;
       }
 
       const mergedSnapshot = projectSnapshot

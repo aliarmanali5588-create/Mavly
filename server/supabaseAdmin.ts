@@ -1,7 +1,10 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import type { Request } from 'express';
 import {
+  computeOwnershipHmac,
+  DEFAULT_CONSERVATIVE_CREDIT_LIMITS,
   isServiceRoleKey,
+  sanitizeExternalHttpsUrl,
   verifyOwnershipHmac,
   type AgentTier,
   type CreditLimits,
@@ -67,6 +70,37 @@ interface PostgrestLikeError {
   message?: string;
   details?: string | null;
   hint?: string | null;
+}
+
+/**
+ * Totalum's `productionProjectUrl` is a bare host while other URL fields carry
+ * the scheme. Accept both, then apply the https/private-host guard.
+ */
+function normalizeRemoteUrl(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  if (/^https?:\/\//i.test(trimmed)) return sanitizeExternalHttpsUrl(trimmed);
+  return sanitizeExternalHttpsUrl(`https://${trimmed.replace(/^\/+/, '')}`);
+}
+
+function normalizeRemotePreviewUrl(
+  remote: Record<string, unknown>
+): string | null {
+  const preview =
+    remote.preview && typeof remote.preview === 'object'
+      ? (remote.preview as Record<string, unknown>)
+      : null;
+  return (
+    normalizeRemoteUrl(remote.temporalDevelopmentProjectUrl) ??
+    normalizeRemoteUrl(preview?.url)
+  );
+}
+
+function normalizeRemoteProductionUrl(
+  remote: Record<string, unknown>
+): string | null {
+  return normalizeRemoteUrl(remote.productionProjectUrl);
 }
 
 function clientOptions(accessToken?: string) {
@@ -356,7 +390,14 @@ export async function listOwnedProjectsFromDb(
     .order('updated_at', { ascending: false });
 
   if (error) {
-    throw new Error(`Supabase project list failed: ${error.message}`);
+    // A missing table used to look exactly like "this user owns nothing", so
+    // every project answered PROJECT_NOT_FOUND. Surface the database fault
+    // instead of reporting an empty account.
+    throw new Error(
+      `Supabase project list failed: ${error.message ?? 'unknown error'}${
+        error.code ? ` (${error.code})` : ''
+      }`
+    );
   }
 
   const rows = (data ?? []) as TotalumProjectRecord[];
@@ -405,6 +446,88 @@ export async function getOwnedProjectFromDb(
   }
 
   return row;
+}
+
+/**
+ * Durable backfill for a project that exists in Totalum but has no
+ * `totalum_projects` row yet.
+ *
+ * Why this exists: Totalum is the source of truth for the project itself, while
+ * `totalum_projects` is Mavly's ownership mapping. When that row is missing —
+ * a launch whose insert never landed, or a project created before the mapping
+ * existed — every read answered PROJECT_NOT_FOUND for a project the user
+ * really owned, and the workspace stayed on "Building your application...".
+ *
+ * This runs only after `getOwnedProjectFromDb` found nothing, and it never
+ * invents ownership:
+ *   * the project id must already be the one in the requested URL;
+ *   * the remote project must exist and belong to the caller's Totalum account;
+ *   * the row is written with owner_id from the verified JWT, never from the
+ *     request, so RLS still decides whether the insert is allowed;
+ *   * the HMAC is computed over that same verified owner id.
+ */
+export async function reconcileOwnedProjectFromRemoteDb(
+  client: SupabaseClient,
+  input: {
+    projectId: string;
+    ownerId: string;
+    ownerEmail: string;
+    remote: Record<string, unknown>;
+    hmacSecret: string;
+  }
+): Promise<TotalumProjectRecord | null> {
+  const label =
+    typeof input.remote.label === 'string' && input.remote.label.trim()
+      ? input.remote.label.trim().slice(0, 80)
+      : input.projectId;
+  const description =
+    typeof input.remote.description === 'string' && input.remote.description.trim()
+      ? input.remote.description.trim().slice(0, 500)
+      : null;
+
+  const ownershipHmac = computeOwnershipHmac(
+    input.projectId,
+    input.ownerId,
+    input.hmacSecret
+  );
+
+  try {
+    return await insertOwnedProjectToDb(client, {
+      project_id: input.projectId,
+      // The URL id is authoritative here; nothing was "requested" instead.
+      requested_project_id: null,
+      owner_id: input.ownerId,
+      owner_email: input.ownerEmail,
+      ownership_hmac: ownershipHmac,
+      label,
+      description,
+      default_tier: 'auto',
+      credit_limits: { ...DEFAULT_CONSERVATIVE_CREDIT_LIMITS },
+      agent_status:
+        typeof input.remote.agentProcessStatus === 'string'
+          ? input.remote.agentProcessStatus
+          : 'queued',
+      preview_url: normalizeRemotePreviewUrl(input.remote),
+      production_url: normalizeRemoteProductionUrl(input.remote),
+      deployment_status: 'not_deployed',
+      last_build_error: null,
+    });
+  } catch (insertErr) {
+    // A concurrent request won the insert: resolve to the stored row, but only
+    // when it is owned by this caller and its HMAC verifies.
+    if (
+      insertErr instanceof SupabaseProjectWriteError &&
+      insertErr.dbCode === '23505'
+    ) {
+      return getOwnedProjectFromDb(
+        client,
+        input.projectId,
+        input.ownerId,
+        input.hmacSecret
+      );
+    }
+    throw insertErr;
+  }
 }
 
 export async function insertOwnedProjectToDb(

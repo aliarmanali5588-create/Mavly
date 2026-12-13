@@ -11,6 +11,7 @@
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
     "test:device-security": "tsx --test server/deviceSecurity.test.ts",
+    "test:project-persistence": "tsx --test server/projectPersistence.test.ts",
     "test:credit-engine": "tsx --test scripts/credit-engine.test.ts",
     "test:entitlements": "tsx --test scripts/entitlements.test.ts",
     "test:referrals": "tsx --test scripts/referrals.test.ts",
