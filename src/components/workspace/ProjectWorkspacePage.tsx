@@ -336,17 +336,27 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
         const needsAuth =
           err instanceof TotalumApiClientError &&
           (err.status === 401 || err.status === 403);
+        // A 404 is terminal: the project id does not resolve for this owner.
+        // Leaving the timeline on its `queued` default is what produced the
+        // perpetual "Building your application..." screen, so mark it failed
+        // and say so plainly instead.
+        const isMissing =
+          err instanceof TotalumApiClientError &&
+          (err.status === 404 || err.errorCode === 'PROJECT_NOT_FOUND');
         const msg =
           err instanceof Error
             ? err.message
             : 'Unable to sync build status.';
         setTimelineState((prev) => ({
           ...prev,
+          ...(isMissing
+            ? { status: 'error', stage: 'error', message: msg }
+            : {}),
           isPolling: false,
           pollError: msg,
           needsAuth,
         }));
-        if (needsAuth) {
+        if (needsAuth || isMissing) {
           setLivePreviewState('error');
           setLivePreviewError(msg);
         }

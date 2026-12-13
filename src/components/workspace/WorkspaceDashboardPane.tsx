@@ -14,7 +14,13 @@ import { ConnectorsPanel } from './panels/ConnectorsPanel';
 import { DatabasePanel } from './panels/DatabasePanel';
 import { DomainsPanel } from './panels/DomainsPanel';
 import { SiteSettingsPanel } from './panels/SiteSettingsPanel';
+import { useEntitlements } from '../../hooks/useEntitlements';
 import type { TotalumProjectSummary } from '../../services/totalumApi';
+import type { MavlyFeatureId } from '../../services/entitlementsApi';
+import {
+  blockedFeatureForTab,
+  REQUIRED_PLAN_LABEL,
+} from './workspaceEntitlements';
 import type { WorkspaceDashboardTab } from './workspaceData';
 
 const easeSlide = [0.4, 0, 0.2, 1] as const;
@@ -35,11 +41,13 @@ const DASHBOARD_NAV_ITEMS: readonly {
   id: WorkspaceDashboardTab;
   label: string;
   icon: React.ComponentType<{ className?: string; strokeWidth?: number }>;
+  /** Pro-gated sections stay visible with an upgrade notice, never hidden. */
+  requiresFeature?: MavlyFeatureId;
 }[] = [
-  { id: 'database', label: 'Database', icon: Database },
+  { id: 'database', label: 'Database', icon: Database, requiresFeature: 'explorer.database' },
   { id: 'domains', label: 'Domains', icon: Globe },
   { id: 'analytics', label: 'Analytics', icon: ChartNoAxesColumn },
-  { id: 'code', label: 'Code', icon: Code2 },
+  { id: 'code', label: 'Code', icon: Code2, requiresFeature: 'explorer.code' },
   { id: 'connectors', label: 'Connectors', icon: Plug },
   { id: 'settings', label: 'Site Settings', icon: Settings },
 ];
@@ -56,6 +64,16 @@ export const WorkspaceDashboardPane: React.FC<WorkspaceDashboardPaneProps> = ({
   agentRunning,
 }) => {
   const shouldReduceMotion = useReducedMotion();
+  const { entitlements } = useEntitlements();
+
+  // A restricted section renders an upgrade notice instead of calling a
+  // Pro-only endpoint. The server still enforces the same restriction, so this
+  // only changes what the user sees, never what they may do.
+  const activeItem = DASHBOARD_NAV_ITEMS.find((item) => item.id === activeTab);
+  const blockedFeature = blockedFeatureForTab(activeTab, entitlements);
+  const requiredPlan = blockedFeature
+    ? REQUIRED_PLAN_LABEL[blockedFeature]
+    : null;
 
   return (
     <div className="flex min-h-0 flex-1 flex-col bg-[var(--color-background)] md:flex-row">
@@ -122,6 +140,28 @@ export const WorkspaceDashboardPane: React.FC<WorkspaceDashboardPaneProps> = ({
           animate={{ opacity: 1 }}
           transition={{ duration: 0.2, ease: easeSlide }}
         >
+          {blockedFeature ? (
+            <section
+              role="alert"
+              className="rounded-2xl border border-[var(--color-border)] bg-[var(--color-surface-elevated)] px-5 py-10 text-center"
+            >
+              <p className="text-[15px] font-semibold text-[var(--color-text-primary)]">
+                {activeItem?.label} is a {requiredPlan} feature
+              </p>
+              <p className="mx-auto mt-1.5 max-w-[46ch] text-[13px] leading-[1.55] text-[var(--color-text-muted)]">
+                Your current plan does not include {activeItem?.label}. Your
+                project, preview and generation keep working normally.
+              </p>
+              <button
+                type="button"
+                onClick={() => onSelectTab('domains')}
+                className="mt-4 inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--color-border)] bg-[var(--color-surface)] px-3 text-[12.5px] font-medium text-[var(--color-text-primary)] transition-colors hover:border-[var(--color-accent)]"
+              >
+                Back to included features
+              </button>
+            </section>
+          ) : (
+            <>
           {activeTab === 'database' && (
             <DatabasePanel accessToken={accessToken} projectId={projectId} />
           )}
@@ -158,6 +198,8 @@ export const WorkspaceDashboardPane: React.FC<WorkspaceDashboardPaneProps> = ({
               project={project}
               onRefreshProject={onRefreshProject}
             />
+          )}
+            </>
           )}
         </motion.div>
       </div>
