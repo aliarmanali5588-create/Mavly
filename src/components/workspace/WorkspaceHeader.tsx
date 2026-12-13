@@ -30,6 +30,7 @@ import {
   MavlyCreditEmblem,
 } from '../credits/MavlyCreditWidget';
 import { useCreditBalance } from '../../hooks/useCreditBalance';
+import { useEntitlements } from '../../hooks/useEntitlements';
 import { formatCredits } from '../../services/creditsApi';
 import {
   ILLUSTRATIVE_PREVIEW_URL,
@@ -105,6 +106,7 @@ export const WorkspaceHeader: React.FC<WorkspaceHeaderProps> = ({
   const { theme, toggleTheme } = useTheme();
   const { summary: creditSummary, error: creditError } =
     useCreditBalance();
+  const { entitlements } = useEntitlements();
   const creditsLive = Boolean(creditSummary);
   const creditRemaining = creditSummary
     ? Number(creditSummary.totalAvailableCredits)
@@ -605,7 +607,11 @@ export const WorkspaceHeader: React.FC<WorkspaceHeaderProps> = ({
                       formatCredits(creditSummary?.periodUsedCredits ?? 0)
                     )}
                     total={Number(formatCredits(creditTotal))}
-                    planName={creditSummary?.planName ?? 'No plan'}
+                    planName={
+                      entitlements?.planName ??
+                      creditSummary?.planName ??
+                      'No plan'
+                    }
                     note={
                       creditSummary
                         ? creditSummary.pendingSettlement

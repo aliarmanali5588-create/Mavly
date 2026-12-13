@@ -27,6 +27,7 @@ import {
 import { ProfileDropdown } from './ProfileDropdown';
 import { useTheme } from '../../context/ThemeContext';
 import { useCreditBalance } from '../../hooks/useCreditBalance';
+import { useEntitlements } from '../../hooks/useEntitlements';
 import { formatCredits } from '../../services/creditsApi';
 import type { TotalumProjectSummary } from '../../services/totalumApi';
 
@@ -99,6 +100,7 @@ export const DashboardSidebar: React.FC<DashboardSidebarProps> = ({
   const { theme } = useTheme();
   const shouldReduceMotion = useReducedMotion();
   const { summary: creditSummary, error: creditError } = useCreditBalance();
+  const { entitlements } = useEntitlements();
   const [profileOpen, setProfileOpen] = useState(false);
 
   const creditIsLive = Boolean(creditSummary);
@@ -408,7 +410,9 @@ export const DashboardSidebar: React.FC<DashboardSidebarProps> = ({
               remaining={Number(formatCredits(creditRemaining))}
               used={Number(formatCredits(creditUsed))}
               total={Number(formatCredits(creditTotal))}
-              planName={creditSummary?.planName ?? 'No plan'}
+              planName={
+                entitlements?.planName ?? creditSummary?.planName ?? 'No plan'
+              }
               note={creditNote}
               isLive={creditIsLive}
               pending={creditSummary?.pendingSettlement ?? false}

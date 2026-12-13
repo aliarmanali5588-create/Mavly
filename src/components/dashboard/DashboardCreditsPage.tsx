@@ -5,6 +5,7 @@ import { MavlyButton } from '../MavlyButton';
 import { MavlyCreditEmblem } from '../credits/MavlyCreditWidget';
 import { useAuth } from '../../context/AuthContext';
 import { useCreditBalance } from '../../hooks/useCreditBalance';
+import { useEntitlements } from '../../hooks/useEntitlements';
 import {
   fetchCreditTransactions,
   formatCredits,
@@ -57,6 +58,7 @@ export const DashboardCreditsPage: React.FC<DashboardCreditsPageProps> = ({
   const [page, setPage] = useState(1);
   const { accessToken, status } = useAuth();
   const { summary, loading, error, refresh } = useCreditBalance();
+  const { entitlements } = useEntitlements();
   const [transactions, setTransactions] = useState<CreditLedgerTransaction[]>(
     []
   );
@@ -155,8 +157,10 @@ export const DashboardCreditsPage: React.FC<DashboardCreditsPageProps> = ({
     [historyRows, currentPage]
   );
 
-  const planLabel = summary?.planName ?? 'No plan';
-  const statusLabel = summary?.subscriptionStatus ?? 'none';
+  const planLabel =
+    entitlements?.planName ?? summary?.planName ?? 'No plan';
+  const statusLabel =
+    entitlements?.subscriptionStatus ?? summary?.subscriptionStatus ?? 'none';
   const renewalLabel = summary?.currentPeriodEnd
     ? formatDate(summary.currentPeriodEnd)
     : null;

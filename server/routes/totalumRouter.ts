@@ -39,6 +39,11 @@ import {
 import { readAccountStatus } from '../accountStatus.ts';
 import { getCreditEngine } from '../credits/creditEngine.ts';
 import {
+  checkLimit,
+  requireEntitlement,
+  type EntitledRequest,
+} from '../entitlements/guards.ts';
+import {
   abortFixedAction,
   beginFixedAction,
   completeFixedAction,
@@ -917,7 +922,10 @@ export function createTotalumRouter(config: ServerConfig): Router {
   });
 
   // Launch a new Totalum project bound to the authenticated user's Supabase ID & email
-  router.post('/projects/launch', async (req: AuthedRequest, res) => {
+  router.post(
+    '/projects/launch',
+    requireEntitlement('website.generate'),
+    async (req: AuthedRequest, res) => {
     try {
       const user = req.verifiedUser!;
       const client = req.supabaseAdmin!;
@@ -975,6 +983,63 @@ export function createTotalumRouter(config: ServerConfig): Router {
         typeof body.operationId === 'string' && body.operationId.trim()
           ? body.operationId.trim().slice(0, 120)
           : randomUUID();
+
+      // Enforce the configured project limit before credits are reserved.
+      // An unconfigured limit is not enforced and is reported in the
+      // entitlement endpoint; the server never invents a quota.
+      try {
+        const limit = await checkLimit(
+          req as EntitledRequest,
+          'projects',
+          0
+        );
+        if (!limit.ok) {
+          sendError(res, 503, limit.code, limit.message);
+          return;
+        }
+        if (limit.limit !== null) {
+          // The database re-checks under an advisory lock so two simultaneous
+          // launches cannot both take the last slot.
+          const enforced = await client.rpc('enforce_project_limit', {
+            p_user_id: user.id,
+            p_limit: limit.limit,
+          });
+          if (enforced.error) {
+            throw new Error(enforced.error.message);
+          }
+          const outcome = enforced.data as {
+            ok?: boolean;
+            code?: string;
+            limit?: number;
+          } | null;
+          if (!outcome || outcome.ok !== true) {
+            sendError(
+              res,
+              403,
+              outcome?.code === 'LIMIT_REACHED'
+                ? 'LIMIT_REACHED'
+                : 'PROJECT_LIMIT_CHECK_FAILED',
+              'Your plan project limit has been reached.',
+              { limit: outcome?.limit ?? limit.limit }
+            );
+            return;
+          }
+        }
+      } catch (limitError) {
+        console.error('[totalum] project limit check failed:', {
+          error:
+            limitError instanceof Error
+              ? limitError.message
+              : String(limitError),
+        });
+        sendError(
+          res,
+          503,
+          'ENTITLEMENT_UNAVAILABLE',
+          'Your project limit could not be verified. Please try again.'
+        );
+        return;
+      }
 
       // The launch starts the first generation run, so it is billable. The
       // reservation is keyed by the client operation id, which makes a retried
@@ -1377,6 +1442,7 @@ export function createTotalumRouter(config: ServerConfig): Router {
   router.post(
     '/projects/:projectId/agent/start',
     requireOwnedProject,
+    requireEntitlement('website.generate'),
     async (req: AuthedRequest, res) => {
       try {
         const projectId = req.ownedProject!.project_id;
@@ -1977,6 +2043,7 @@ export function createTotalumRouter(config: ServerConfig): Router {
     '/projects/:projectId/attachments',
     express.json({ limit: '6mb' }),
     requireOwnedProject,
+    requireEntitlement('website.generate'),
     requireMutationAllowance,
     async (req: AuthedRequest, res) => {
       try {
@@ -2091,6 +2158,7 @@ export function createTotalumRouter(config: ServerConfig): Router {
   router.get(
     '/projects/:projectId/preview-status',
     requireOwnedProject,
+    requireEntitlement('website.preview'),
     async (req: AuthedRequest, res) => {
       try {
         const row = req.ownedProject!;
@@ -2123,6 +2191,7 @@ export function createTotalumRouter(config: ServerConfig): Router {
   router.post(
     '/projects/:projectId/deployments/deploy',
     requireOwnedProject,
+    requireEntitlement('website.publish'),
     async (req: AuthedRequest, res) => {
       try {
         const projectId = req.ownedProject!.project_id;
@@ -2343,6 +2412,7 @@ export function createTotalumRouter(config: ServerConfig): Router {
   router.get(
     '/projects/:projectId/database/schema',
     requireOwnedProject,
+    requireEntitlement('explorer.database'),
     requireV2Project,
     async (req: AuthedRequest, res) => {
       try {
@@ -2373,6 +2443,7 @@ export function createTotalumRouter(config: ServerConfig): Router {
   router.post(
     '/projects/:projectId/database/rows',
     requireOwnedProject,
+    requireEntitlement('explorer.database'),
     requireV2Project,
     async (req: AuthedRequest, res) => {
       try {
@@ -2407,6 +2478,7 @@ export function createTotalumRouter(config: ServerConfig): Router {
   router.post(
     '/projects/:projectId/database/records',
     requireOwnedProject,
+    requireEntitlement('explorer.database'),
     requireV2Project,
     requireMutationAllowance,
     async (req: AuthedRequest, res) => {
@@ -2443,6 +2515,7 @@ export function createTotalumRouter(config: ServerConfig): Router {
   router.patch(
     '/projects/:projectId/database/records/:recordId',
     requireOwnedProject,
+    requireEntitlement('explorer.database'),
     requireV2Project,
     requireMutationAllowance,
     async (req: AuthedRequest, res) => {
@@ -2484,6 +2557,7 @@ export function createTotalumRouter(config: ServerConfig): Router {
   router.delete(
     '/projects/:projectId/database/records/:recordId',
     requireOwnedProject,
+    requireEntitlement('explorer.database'),
     requireV2Project,
     requireMutationAllowance,
     async (req: AuthedRequest, res) => {
@@ -2522,6 +2596,7 @@ export function createTotalumRouter(config: ServerConfig): Router {
   router.get(
     '/projects/:projectId/domain',
     requireOwnedProject,
+    requireEntitlement('domain.custom'),
     requireV2Project,
     async (req: AuthedRequest, res) => {
       try {
@@ -2547,6 +2622,7 @@ export function createTotalumRouter(config: ServerConfig): Router {
   router.put(
     '/projects/:projectId/domain',
     requireOwnedProject,
+    requireEntitlement('domain.custom'),
     requireV2Project,
     requireMutationAllowance,
     async (req: AuthedRequest, res) => {
@@ -2754,6 +2830,7 @@ export function createTotalumRouter(config: ServerConfig): Router {
   router.get(
     '/projects/:projectId/files/tree',
     requireOwnedProject,
+    requireEntitlement('explorer.code'),
     requireV2Project,
     async (req: AuthedRequest, res) => {
       try {
@@ -2823,6 +2900,7 @@ export function createTotalumRouter(config: ServerConfig): Router {
   router.get(
     '/projects/:projectId/files/content',
     requireOwnedProject,
+    requireEntitlement('explorer.code'),
     requireV2Project,
     readFileContent
   );
@@ -2831,6 +2909,7 @@ export function createTotalumRouter(config: ServerConfig): Router {
   router.get(
     '/projects/:projectId/files/read',
     requireOwnedProject,
+    requireEntitlement('explorer.code'),
     requireV2Project,
     readFileContent
   );
@@ -2838,6 +2917,7 @@ export function createTotalumRouter(config: ServerConfig): Router {
   router.get(
     '/projects/:projectId/source-code/download',
     requireOwnedProject,
+    requireEntitlement('source_code.export'),
     requireV2Project,
     requireMutationAllowance,
     async (req: AuthedRequest, res) => {
