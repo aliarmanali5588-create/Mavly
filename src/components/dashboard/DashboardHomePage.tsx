@@ -339,8 +339,6 @@ export const DashboardHomePage: React.FC<DashboardHomePageProps> = ({
                 }}
                 canSubmit={canSubmit}
                 submitLabel="Build website"
-                tier={selectedTier}
-                onChangeTier={setSelectedTier}
                 isSubmitting={isLaunching}
               />
             </form>

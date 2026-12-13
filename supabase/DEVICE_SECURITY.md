@@ -9,6 +9,7 @@ applied when a new Auth user is created.
 
 1. Apply `migrations/009_device_security.sql` after
    `003_admin_allowlist.sql`, then apply `migrations/010_ip_intelligence.sql`.
+   Do not run migration 010 by itself: it extends tables created by 009.
 2. Configure the server with a stable `HMAC_SECRET`, the Supabase project URL
    and anon key, a valid server-only `SUPABASE_SERVICE_ROLE_KEY`, and an
    `IPINFO_TOKEN` for IPinfo's Privacy Detection API.

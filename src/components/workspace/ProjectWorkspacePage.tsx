@@ -1085,8 +1085,6 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
             {/* Persistent Bottom AI Composer */}
             <WorkspaceComposer
               onSendMessage={handleSendMessage}
-              tier={isLiveProject ? selectedTier : undefined}
-              onChangeTier={isLiveProject ? setSelectedTier : undefined}
               isSending={isLiveProject ? isSendingPrompt : false}
               submitError={isLiveProject ? composerError : null}
               onDismissError={() => setComposerError(null)}

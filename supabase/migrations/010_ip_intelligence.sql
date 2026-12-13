@@ -3,6 +3,17 @@
 
 begin;
 
+do $$
+begin
+    if to_regclass('public.mavly_signup_reservations') is null
+       or to_regclass('public.mavly_devices') is null
+       or to_regclass('public.mavly_signup_attempts') is null then
+        raise exception
+            'Migration prerequisite missing: apply supabase/migrations/009_device_security.sql before 010_ip_intelligence.sql';
+    end if;
+end;
+$$;
+
 alter table public.mavly_signup_reservations
     add column if not exists ip_intel_provider text,
     add column if not exists ip_intel_status text not null default 'unverified'

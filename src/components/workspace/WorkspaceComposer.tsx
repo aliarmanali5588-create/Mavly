@@ -1,18 +1,11 @@
 import React, { useRef, useState } from 'react';
 import { ArrowUp, Loader2, X } from 'lucide-react';
-import { IconCode, IconMap } from '@tabler/icons-react';
 import { FixedComposerTextarea } from '../ComposerControls';
 import { AttachmentButton } from '../agent-elements/input/attachment-button';
 import {
-  ModeSelector,
-  type ModeOption,
-} from '../agent-elements/input/mode-selector';
-import {
-  AGENT_TIER_OPTIONS,
   deleteTotalumAttachment,
   uploadTotalumAttachment,
   type AgentMode,
-  type AgentTier,
   type UploadedAttachment,
 } from '../../services/totalumApi';
 
@@ -31,22 +24,6 @@ const ALLOWED_MIME_TYPES = new Set([
   'application/json',
   'application/pdf',
 ]);
-
-const WORKSPACE_MODES: ModeOption[] = [
-  {
-    id: 'agent',
-    label: 'Agent',
-    icon: IconCode,
-    description: 'Build and edit project files',
-  },
-  {
-    id: 'plan',
-    label: 'Plan',
-    icon: IconMap,
-    description: 'Unavailable (Totalum executes builds directly)',
-    disabled: true,
-  },
-];
 
 function inferMimeType(file: File): string {
   if (file.type && ALLOWED_MIME_TYPES.has(file.type.toLowerCase())) {
@@ -97,8 +74,6 @@ interface WorkspaceComposerProps {
     attachments?: UploadedAttachment[],
     mode?: AgentMode
   ) => void;
-  tier?: AgentTier;
-  onChangeTier?: (tier: AgentTier) => void;
   isSending?: boolean;
   submitError?: string | null;
   onDismissError?: () => void;
@@ -109,8 +84,6 @@ interface WorkspaceComposerProps {
 
 export const WorkspaceComposer: React.FC<WorkspaceComposerProps> = ({
   onSendMessage,
-  tier,
-  onChangeTier,
   isSending = false,
   submitError = null,
   onDismissError,
@@ -119,7 +92,7 @@ export const WorkspaceComposer: React.FC<WorkspaceComposerProps> = ({
   accessToken = null,
 }) => {
   const [text, setText] = useState('');
-  const [agentMode, setAgentMode] = useState<AgentMode>('agent');
+  const agentMode: AgentMode = 'agent';
   const [uploadedAttachments, setUploadedAttachments] = useState<
     UploadedAttachment[]
   >([]);
@@ -365,39 +338,6 @@ export const WorkspaceComposer: React.FC<WorkspaceComposerProps> = ({
               />
             </span>
 
-            <ModeSelector
-              modes={WORKSPACE_MODES}
-              value={agentMode}
-              onChange={(next) => {
-                if (next === 'agent') setAgentMode('agent');
-              }}
-              className="h-7 rounded-lg border border-[var(--color-border)] bg-[var(--color-surface-elevated)] px-2 text-[11.5px] text-[var(--color-text-primary)] hover:bg-[var(--color-surface-hover)]"
-            />
-
-            {tier && onChangeTier && (
-              <label className="inline-flex h-7 items-center gap-1 rounded-lg border border-[var(--color-border)] bg-[var(--color-surface-elevated)] px-2 text-[11.5px] font-medium text-[var(--color-text-primary)]">
-                <span className="text-[10.5px] text-[var(--color-text-muted)]">
-                  Tier:
-                </span>
-                <select
-                  value={tier}
-                  onChange={(e) => onChangeTier(e.target.value as AgentTier)}
-                  aria-label="Select agent tier"
-                  disabled={isSending}
-                  className="cursor-pointer bg-transparent text-[11.5px] font-medium text-[var(--color-text-primary)] focus:outline-none"
-                >
-                  {AGENT_TIER_OPTIONS.map((opt) => (
-                    <option
-                      key={opt.id}
-                      value={opt.id}
-                      className="bg-[var(--color-surface-elevated)] text-[var(--color-text-primary)]"
-                    >
-                      {opt.shortLabel}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            )}
           </div>
 
           <div className="flex items-center gap-2">
