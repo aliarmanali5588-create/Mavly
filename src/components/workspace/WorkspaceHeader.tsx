@@ -29,7 +29,8 @@ import {
   MavlyCreditCard,
   MavlyCreditEmblem,
 } from '../credits/MavlyCreditWidget';
-import { DEMO_CREDITS_SAMPLE } from '../dashboard/dashboardData';
+import { useCreditBalance } from '../../hooks/useCreditBalance';
+import { formatCredits } from '../../services/creditsApi';
 import {
   ILLUSTRATIVE_PREVIEW_URL,
   PREVIEW_PAGES,
@@ -102,6 +103,15 @@ export const WorkspaceHeader: React.FC<WorkspaceHeaderProps> = ({
 }) => {
   const shouldReduceMotion = useReducedMotion();
   const { theme, toggleTheme } = useTheme();
+  const { summary: creditSummary, error: creditError } =
+    useCreditBalance();
+  const creditsLive = Boolean(creditSummary);
+  const creditRemaining = creditSummary
+    ? Number(creditSummary.totalAvailableCredits)
+    : 0;
+  const creditTotal = creditSummary
+    ? Number(creditSummary.periodAllocatedCredits)
+    : 0;
   const [creditsOpen, setCreditsOpen] = useState(false);
   const [shareOpen, setShareOpen] = useState(false);
   const [publishOpen, setPublishOpen] = useState(false);
@@ -538,8 +548,18 @@ export const WorkspaceHeader: React.FC<WorkspaceHeaderProps> = ({
               type="button"
               aria-expanded={creditsOpen}
               aria-haspopup="dialog"
-              aria-label={`Credits: ${DEMO_CREDITS_SAMPLE.remaining} of ${DEMO_CREDITS_SAMPLE.total} sample balance`}
-              title={`Credits: ${DEMO_CREDITS_SAMPLE.remaining}/${DEMO_CREDITS_SAMPLE.total} (${DEMO_CREDITS_SAMPLE.planName})`}
+              aria-label={
+                creditsLive
+                  ? `Credits: ${creditRemaining} of ${creditTotal} available`
+                  : 'Credits: balance is loading'
+              }
+              title={
+                creditsLive
+                  ? `Credits: ${creditRemaining}/${creditTotal} (${creditSummary?.planName ?? 'No plan'})`
+                  : creditError
+                    ? 'Credits: balance unavailable'
+                    : 'Credits: loading'
+              }
               onClick={() => {
                 const next = !creditsOpen;
                 closeAllMenus();
@@ -553,10 +573,10 @@ export const WorkspaceHeader: React.FC<WorkspaceHeaderProps> = ({
             >
               <MavlyCreditEmblem sizeClassName="h-[17px] w-[17px] sm:h-[18px] sm:w-[18px]" decorative />
               <span className="tabular-nums font-semibold">
-                {DEMO_CREDITS_SAMPLE.remaining}
+                {creditsLive ? formatCredits(creditRemaining) : '—'}
               </span>
               <span className="hidden text-[11.5px] font-normal text-[var(--color-text-muted)] tabular-nums xl:inline">
-                / {DEMO_CREDITS_SAMPLE.total}
+                / {creditsLive ? formatCredits(creditTotal) : '—'}
               </span>
               <ChevronDown
                 className={`h-3 w-3 shrink-0 text-[var(--color-text-muted)] transition-transform duration-150 ${
@@ -579,6 +599,35 @@ export const WorkspaceHeader: React.FC<WorkspaceHeaderProps> = ({
                 >
                   <MavlyCreditCard
                     variant="popover"
+                    isLive={creditsLive}
+                    remaining={Number(formatCredits(creditRemaining))}
+                    used={Number(
+                      formatCredits(creditSummary?.periodUsedCredits ?? 0)
+                    )}
+                    total={Number(formatCredits(creditTotal))}
+                    planName={creditSummary?.planName ?? 'No plan'}
+                    note={
+                      creditSummary
+                        ? creditSummary.pendingSettlement
+                          ? 'Settlement pending confirmation'
+                          : creditSummary.latestUsage
+                            ? `Last use ${formatCredits(creditSummary.latestUsage.mavlyCredits)} credits`
+                            : 'Verified balance'
+                        : creditError
+                          ? 'Balance unavailable'
+                          : 'Loading balance'
+                    }
+                    pending={creditSummary?.pendingSettlement ?? false}
+                    subscriptionCredits={Number(
+                      formatCredits(
+                        creditSummary?.availableSubscriptionCredits ?? 0
+                      )
+                    )}
+                    purchasedCredits={Number(
+                      formatCredits(
+                        creditSummary?.availablePurchasedCredits ?? 0
+                      )
+                    )}
                     onOpenCredits={() => {
                       setCreditsOpen(false);
                       onNavigateExternal('/dashboard/credits');

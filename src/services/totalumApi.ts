@@ -711,6 +711,14 @@ export function subscribeTotalumAgentEvents(
 
           if (eventName === 'snapshot' && parsed.snapshot) {
             options.onSnapshot(parsed.snapshot as AgentBridgeSnapshot);
+          } else if (eventName === 'credit') {
+            // Same SSE connection, separate credit event. Notify the credit
+            // widget without opening a second stream.
+            if (typeof window !== 'undefined') {
+              window.dispatchEvent(
+                new CustomEvent('mavly:credits-updated', { detail: parsed })
+              );
+            }
           } else if (eventName === 'error') {
             options.onError?.({
               errorCode:

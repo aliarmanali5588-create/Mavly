@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import assert from 'node:assert/strict';
 import { createApiApp } from '../server/app.ts';
 import { resolveDodoConfig, type ServerConfig } from '../server/config.ts';
+import { resolveCreditEngineSettings } from '../server/credits/config.ts';
 
 /**
  * End-to-end billing route tests against a stubbed Dodo API.
@@ -42,6 +43,7 @@ const config: ServerConfig = {
   supabaseAuthHookSecret: '',
   ipInfoToken: '',
   dodo,
+  credits: resolveCreditEngineSettings({} as NodeJS.ProcessEnv),
 };
 
 /** Minimal fetch stub: every Supabase call fails as unauthenticated. */

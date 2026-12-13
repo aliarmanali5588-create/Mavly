@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import test from 'node:test';
 import { createApiApp } from './app.ts';
 import type { ServerConfig } from './config.ts';
+import { resolveCreditEngineSettings } from './credits/config.ts';
 import {
   assessRiskSignals,
   hmacHash,
@@ -173,6 +174,7 @@ test('the Supabase auth hook endpoint rejects unsigned requests before RPC acces
       successUrl: 'http://localhost:3000/dashboard/settings/billing?payment=success',
       cancelUrl: 'http://localhost:3000/dashboard/pricing?payment=cancelled',
     },
+    credits: resolveCreditEngineSettings({} as NodeJS.ProcessEnv),
   };
   const server = createApiApp(serverConfig).listen(0);
   await new Promise<void>((resolve) => server.once('listening', resolve));

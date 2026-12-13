@@ -13,6 +13,10 @@ import {
   MAVLY_CREDIT_PACK_IDS,
   type MavlyCreditPackId,
 } from './payments/creditPacks.ts';
+import {
+  resolveCreditEngineSettings,
+  type CreditEngineSettings,
+} from './credits/config.ts';
 
 export const VALID_AGENT_TIERS = [
   'auto',
@@ -50,6 +54,9 @@ export interface ServerConfig {
 
   /** Dodo Payments server-side credentials. Never sent to the browser. */
   dodo: DodoPaymentsConfig;
+
+  /** Credit engine settings and safety gates. Server-side only. */
+  credits: CreditEngineSettings;
 }
 
 export type DodoEnvironment = 'test_mode' | 'live_mode';
@@ -171,6 +178,16 @@ export function assertServerConfig(): ServerConfig {
   const ipInfoToken = process.env.IPINFO_TOKEN?.trim() ?? '';
 
   const dodo = resolveDodoConfig(isProd);
+  const credits = resolveCreditEngineSettings(process.env);
+
+  for (const error of credits.errors) {
+    console.error(`[mavly-server] CREDIT ENGINE CONFIG: ${error}`);
+  }
+  if (credits.enabled && !credits.active) {
+    console.error(
+      '[mavly-server] CREDIT ENGINE: enabled but NOT active. No credit deduction will run until the configuration is fixed and approved.'
+    );
+  }
 
   // A publishable/anon key is not an admin client. The server still verifies
   // sessions and writes through the user's JWT, so RLS stays in charge; warn
@@ -194,6 +211,7 @@ export function assertServerConfig(): ServerConfig {
     supabaseAuthHookSecret,
     ipInfoToken,
     dodo,
+    credits,
   };
 }
 

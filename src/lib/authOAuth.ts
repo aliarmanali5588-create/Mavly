@@ -91,17 +91,16 @@ export function sanitizeRedirectPath(
     const parsed = new URL(candidate, safeOrigin);
     if (parsed.origin !== safeOrigin) return DEFAULT_AUTH_DESTINATION;
 
-    const path = `${parsed.pathname}${parsed.search}${parsed.hash}`;
+    const normalizedPath = parsed.pathname.replace(/\/+$/, '') || '/';
     if (
-      path === '/login' ||
-      path.startsWith('/login?') ||
-      path === AUTH_CALLBACK_PATH ||
-      path.startsWith(`${AUTH_CALLBACK_PATH}?`) ||
-      path.startsWith(`${AUTH_CALLBACK_PATH}/`)
+      normalizedPath === '/login' ||
+      normalizedPath === '/signup' ||
+      normalizedPath === AUTH_CALLBACK_PATH ||
+      normalizedPath.startsWith(`${AUTH_CALLBACK_PATH}/`)
     ) {
       return DEFAULT_AUTH_DESTINATION;
     }
-    return path;
+    return `${parsed.pathname}${parsed.search}${parsed.hash}`;
   } catch {
     return DEFAULT_AUTH_DESTINATION;
   }

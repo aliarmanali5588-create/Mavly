@@ -10,7 +10,8 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test:device-security": "tsx --test server/deviceSecurity.test.ts"
+    "test:device-security": "tsx --test server/deviceSecurity.test.ts",
+    "test:credit-engine": "tsx --test scripts/credit-engine.test.ts"
   },
   "dependencies": {
     "@base-ui/react": "^1.9.0",
@@ -26,6 +27,7 @@
     "@vitejs/plugin-react": "^6.1.1",
     "ai": "^7.1.3",
     "clsx": "^2.1.1",
+    "decimal.js": "^10.6.0",
     "dotenv": "^17.2.3",
     "express": "^4.21.2",
     "gsap": "^3.15.1",

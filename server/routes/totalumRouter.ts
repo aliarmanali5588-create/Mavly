@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import express, { Router, type NextFunction, type Request, type Response } from 'express';
 import {
   appendProjectEvent,
@@ -36,6 +37,12 @@ import {
   type TotalumCallResult,
 } from '../totalumClient.ts';
 import { readAccountStatus } from '../accountStatus.ts';
+import { getCreditEngine } from '../credits/creditEngine.ts';
+import {
+  abortFixedAction,
+  beginFixedAction,
+  completeFixedAction,
+} from '../credits/fixedActionBilling.ts';
 import type { SupabaseClient } from '@supabase/supabase-js';
 
 interface AuthedRequest extends Request {
@@ -593,6 +600,45 @@ function buildProjectDbPatch(
 
 export function createTotalumRouter(config: ServerConfig): Router {
   const router = Router();
+  const creditEngine = getCreditEngine(config);
+
+  /**
+   * Settles a terminal generation run from authoritative Totalum data.
+   * Idempotent by (project, run) in the database. A missing creditsSpent value
+   * leaves the run pending; it is never treated as zero.
+   */
+  const settleGenerationFromSnapshot = async (
+    userId: string,
+    projectId: string,
+    snapshot: {
+      runId: string | null;
+      state: string;
+      creditsSpent: number | null;
+    }
+  ) => {
+    if (!creditEngine.active) return null;
+    if (!snapshot.runId) return null;
+    if (!isTerminalAgentState(snapshot.state)) return null;
+    if (snapshot.creditsSpent === null) return null;
+
+    const result = await creditEngine.settleGeneration({
+      userId,
+      projectId,
+      totalumProjectId: projectId,
+      runId: snapshot.runId,
+      totalumCredits: snapshot.creditsSpent,
+    });
+    if (!result.ok) {
+      console.error('[totalum] credit settlement failed:', {
+        projectId,
+        runId: snapshot.runId,
+        code: result.code,
+        message: result.message,
+      });
+      return null;
+    }
+    return result;
+  };
 
   router.get('/health', (_req, res) => {
     res.json({
@@ -925,6 +971,45 @@ export function createTotalumRouter(config: ServerConfig): Router {
       const launchProjectId =
         requestedProjectId ?? deriveLaunchProjectId(label, prompt);
 
+      const launchOperationId =
+        typeof body.operationId === 'string' && body.operationId.trim()
+          ? body.operationId.trim().slice(0, 120)
+          : randomUUID();
+
+      // The launch starts the first generation run, so it is billable. The
+      // reservation is keyed by the client operation id, which makes a retried
+      // submission idempotent.
+      let launchReservation: { reservationKey: string } | null = null;
+      if (creditEngine.settings.enabled) {
+        if (!creditEngine.active) {
+          sendError(
+            res,
+            503,
+            'CREDIT_ENGINE_CONFIG_ERROR',
+            creditEngine.configError ??
+              'The credit engine is not configured correctly. No credits were reserved.'
+          );
+          return;
+        }
+        const reserved = await creditEngine.reserveGeneration({
+          userId: user.id,
+          projectId: launchProjectId,
+          totalumProjectId: launchProjectId,
+          operationId: launchOperationId,
+        });
+        if (!reserved.ok) {
+          sendError(
+            res,
+            reserved.code === 'INSUFFICIENT_CREDITS' ? 402 : 503,
+            reserved.code,
+            reserved.message,
+            reserved.details
+          );
+          return;
+        }
+        launchReservation = { reservationKey: reserved.reservationKey };
+      }
+
       const totalumRes = await callTotalumApi<Record<string, unknown>>(
         config,
         '/projects/launch',
@@ -945,6 +1030,31 @@ export function createTotalumRouter(config: ServerConfig): Router {
       );
 
       if (!totalumRes.ok || !totalumRes.data) {
+        if (launchReservation) {
+          const rejectedBeforeStart =
+            totalumRes.status >= 400 && totalumRes.status < 500;
+          if (rejectedBeforeStart) {
+            await creditEngine.releaseReservation(
+              user.id,
+              launchReservation.reservationKey,
+              'Project launch was rejected before execution'
+            );
+          } else {
+            await creditEngine.recordPendingUsage({
+              userId: user.id,
+              projectId: launchProjectId,
+              totalumProjectId: launchProjectId,
+              operationId: launchOperationId,
+              eventType: 'fixed_action',
+              idempotencyKey: `launch-ambiguous:${launchProjectId}:${launchOperationId}`,
+              sourceEndpoint: '/projects/launch',
+              sourcePayload: {
+                ambiguousStatus: totalumRes.status,
+                reservationKey: launchReservation.reservationKey,
+              },
+            });
+          }
+        }
         forwardTotalumFailure(res, totalumRes);
         return;
       }
@@ -992,6 +1102,35 @@ export function createTotalumRouter(config: ServerConfig): Router {
             retry.error?.errorMessage ??
               'The build agent did not start; open the project to retry.'
           );
+        }
+      }
+
+      if (launchReservation) {
+        if (agentSnapshot.runId) {
+          await creditEngine.registerPendingGeneration({
+            userId: user.id,
+            projectId: authorativeProjectId,
+            totalumProjectId: authorativeProjectId,
+            runId: agentSnapshot.runId,
+            operationId: launchOperationId,
+            reservationKey: launchReservation.reservationKey,
+          });
+        } else {
+          await creditEngine.releaseReservation(
+            user.id,
+            launchReservation.reservationKey,
+            'Launch did not return a runId; usage left pending for reconciliation'
+          );
+          await creditEngine.recordPendingUsage({
+            userId: user.id,
+            projectId: authorativeProjectId,
+            totalumProjectId: authorativeProjectId,
+            operationId: launchOperationId,
+            eventType: 'fixed_action',
+            idempotencyKey: `launch-pending-run:${authorativeProjectId}:${launchOperationId}`,
+            sourceEndpoint: '/projects/launch',
+            sourcePayload: { reason: 'missing_run_id' },
+          });
         }
       }
 
@@ -1299,6 +1438,44 @@ export function createTotalumRouter(config: ServerConfig): Router {
           body.tier ?? body.modelTier ?? req.ownedProject!.default_tier
         );
 
+        const operationId =
+          typeof body.operationId === 'string' && body.operationId.trim()
+            ? body.operationId.trim().slice(0, 120)
+            : randomUUID();
+
+        // Reserve the configured minimum before any paid operation starts.
+        // A retry with the same operationId can never reserve twice.
+        let generationReservation: { reservationKey: string } | null = null;
+        if (creditEngine.settings.enabled) {
+          if (!creditEngine.active) {
+            sendError(
+              res,
+              503,
+              'CREDIT_ENGINE_CONFIG_ERROR',
+              creditEngine.configError ??
+                'The credit engine is not configured correctly. No credits were reserved.'
+            );
+            return;
+          }
+          const reserved = await creditEngine.reserveGeneration({
+            userId: user.id,
+            projectId,
+            totalumProjectId: projectId,
+            operationId,
+          });
+          if (!reserved.ok) {
+            sendError(
+              res,
+              reserved.code === 'INSUFFICIENT_CREDITS' ? 402 : 503,
+              reserved.code,
+              reserved.message,
+              reserved.details
+            );
+            return;
+          }
+          generationReservation = { reservationKey: reserved.reservationKey };
+        }
+
         const remoteRes = await callTotalumApi<Record<string, unknown>>(
           config,
           `/projects/${encodeURIComponent(projectId)}/agent/start`,
@@ -1310,6 +1487,31 @@ export function createTotalumRouter(config: ServerConfig): Router {
         );
 
         if (!remoteRes.ok) {
+          if (generationReservation) {
+            const rejectedBeforeStart =
+              remoteRes.status >= 400 && remoteRes.status < 500;
+            if (rejectedBeforeStart) {
+              await creditEngine.releaseReservation(
+                user.id,
+                generationReservation.reservationKey,
+                'Agent start was rejected before execution'
+              );
+            } else {
+              await creditEngine.recordPendingUsage({
+                userId: user.id,
+                projectId,
+                totalumProjectId: projectId,
+                operationId,
+                eventType: 'fixed_action',
+                idempotencyKey: `gen-start-ambiguous:${projectId}:${operationId}`,
+                sourceEndpoint: '/projects/:projectId/agent/start',
+                sourcePayload: {
+                  ambiguousStatus: remoteRes.status,
+                  reservationKey: generationReservation.reservationKey,
+                },
+              });
+            }
+          }
           forwardTotalumFailure(res, remoteRes);
           return;
         }
@@ -1317,6 +1519,35 @@ export function createTotalumRouter(config: ServerConfig): Router {
         const startedData = remoteRes.data ?? {};
         const runId = asString(startedData.runId);
         const startedStatus = asString(startedData.status) ?? 'init';
+
+        if (generationReservation) {
+          if (runId) {
+            await creditEngine.registerPendingGeneration({
+              userId: user.id,
+              projectId,
+              totalumProjectId: projectId,
+              runId,
+              operationId,
+              reservationKey: generationReservation.reservationKey,
+            });
+          } else {
+            await creditEngine.releaseReservation(
+              user.id,
+              generationReservation.reservationKey,
+              'Agent started without a runId; usage left pending for reconciliation'
+            );
+            await creditEngine.recordPendingUsage({
+              userId: user.id,
+              projectId,
+              totalumProjectId: projectId,
+              operationId,
+              eventType: 'fixed_action',
+              idempotencyKey: `gen-pending-run:${projectId}:${operationId}`,
+              sourceEndpoint: '/projects/:projectId/agent/start',
+              sourcePayload: { reason: 'missing_run_id' },
+            });
+          }
+        }
 
         await updateOwnedProjectInDb(client, projectId, user.id, {
           default_tier: tier,
@@ -1438,6 +1669,7 @@ export function createTotalumRouter(config: ServerConfig): Router {
     async (req: AuthedRequest, res) => {
       try {
         const projectId = req.ownedProject!.project_id;
+        const user = req.verifiedUser!;
 
         const remoteRes = await callTotalumApi<Record<string, unknown>>(
           config,
@@ -1451,6 +1683,13 @@ export function createTotalumRouter(config: ServerConfig): Router {
         }
 
         const data = remoteRes.data ?? {};
+
+        await settleGenerationFromSnapshot(user.id, projectId, {
+          runId: asString(data.runId),
+          state: asString(data.state) ?? asString(data.status) ?? '',
+          creditsSpent: asNumber(data.creditsSpent),
+        });
+
         res.json({
           errors: null,
           data: {
@@ -1516,6 +1755,11 @@ export function createTotalumRouter(config: ServerConfig): Router {
         }
 
         diffAndRecordSnapshot(projectId, result.snapshot);
+        await settleGenerationFromSnapshot(
+          req.verifiedUser!.id,
+          projectId,
+          result.snapshot
+        );
         res.setHeader('Cache-Control', 'no-store');
         res.json({
           errors: null,
@@ -1669,6 +1913,25 @@ export function createTotalumRouter(config: ServerConfig): Router {
         }
 
         await syncDbState(snapshot.state, snapshot.errorMessage);
+        if (closed) return;
+
+        const settled = await settleGenerationFromSnapshot(
+          user.id,
+          projectId,
+          snapshot
+        );
+        if (settled?.ok && !settled.pending && !settled.duplicate) {
+          const summaryRes = await creditEngine.readSummary(user.id);
+          if (summaryRes.ok) {
+            writeSse(null, 'credit', {
+              summary: summaryRes.summary,
+              settled: {
+                charged: settled.charged,
+                pending: settled.pending,
+              },
+            });
+          }
+        }
         if (closed) return;
 
         if (isTerminalAgentState(snapshot.state)) {
@@ -1870,6 +2133,24 @@ export function createTotalumRouter(config: ServerConfig): Router {
           body.confirmDestructive ?? body.confirmDestructiveMigration
         );
 
+        const fixedContext = {
+          userId: user.id,
+          projectId,
+          totalumProjectId: projectId,
+          actionKey: 'deployment-deploy',
+          priceKeys: ['deploy', 'deployment', 'publish', 'rebuild'],
+          operationId: randomUUID(),
+        };
+        const billing = await beginFixedAction(
+          config,
+          creditEngine,
+          fixedContext
+        );
+        if (!billing.ok) {
+          sendError(res, billing.status, billing.code, billing.message);
+          return;
+        }
+
         const remoteRes = await callTotalumApi<Record<string, unknown>>(
           config,
           `/projects/${encodeURIComponent(projectId)}/deployments/deploy`,
@@ -1881,9 +2162,20 @@ export function createTotalumRouter(config: ServerConfig): Router {
         );
 
         if (!remoteRes.ok) {
+          await abortFixedAction(creditEngine, fixedContext, billing.reservation, {
+            status: remoteRes.status,
+          });
           forwardTotalumFailure(res, remoteRes);
           return;
         }
+
+        await completeFixedAction(
+          creditEngine,
+          fixedContext,
+          billing.reservation,
+          remoteRes.data,
+          `Deployment of ${projectId}`
+        );
 
         await updateOwnedProjectInDb(client, projectId, user.id, {
           deployment_status: asString(remoteRes.data?.status) ?? 'deploying',
@@ -2268,15 +2560,48 @@ export function createTotalumRouter(config: ServerConfig): Router {
           sendError(res, 400, 'INVALID_DOMAIN', 'Enter a valid domain such as app.example.com.');
           return;
         }
+
+        const user = req.verifiedUser!;
+        const projectId = req.ownedProject!.project_id;
+        const fixedContext = {
+          userId: user.id,
+          projectId,
+          totalumProjectId: projectId,
+          actionKey: 'custom-domain',
+          priceKeys: ['custom-domain', 'domain', 'add-domain', 'attach-domain'],
+          operationId: randomUUID(),
+        };
+        const billing = await beginFixedAction(
+          config,
+          creditEngine,
+          fixedContext
+        );
+        if (!billing.ok) {
+          sendError(res, billing.status, billing.code, billing.message);
+          return;
+        }
+
         const result = await callTotalumApi<Record<string, unknown>>(
           config,
           totalumPath(req, '/domain'),
           { method: 'PUT', body: { hostname }, timeoutMs: 25000 }
         );
         if (!result.ok || !result.data) {
+          await abortFixedAction(creditEngine, fixedContext, billing.reservation, {
+            status: result.status,
+          });
           forwardTotalumFailure(res, result);
           return;
         }
+
+        await completeFixedAction(
+          creditEngine,
+          fixedContext,
+          billing.reservation,
+          result.data,
+          `Custom domain ${hostname} on ${projectId}`
+        );
+
         res.json({ errors: null, data: result.data });
       } catch (err) {
         console.error('[totalum] domain attach failed:', {
@@ -2517,6 +2842,26 @@ export function createTotalumRouter(config: ServerConfig): Router {
     requireMutationAllowance,
     async (req: AuthedRequest, res) => {
       try {
+        const user = req.verifiedUser!;
+        const projectId = req.ownedProject!.project_id;
+        const fixedContext = {
+          userId: user.id,
+          projectId,
+          totalumProjectId: projectId,
+          actionKey: 'source-code-export',
+          priceKeys: ['source-code-export', 'source-code', 'export', 'download'],
+          operationId: randomUUID(),
+        };
+        const billing = await beginFixedAction(
+          config,
+          creditEngine,
+          fixedContext
+        );
+        if (!billing.ok) {
+          sendError(res, billing.status, billing.code, billing.message);
+          return;
+        }
+
         const result = await callTotalumApi<{
           filesCount?: unknown;
           lastCommitSha?: unknown;
@@ -2526,6 +2871,9 @@ export function createTotalumRouter(config: ServerConfig): Router {
           timeoutMs: 30000,
         });
         if (!result.ok || !result.data) {
+          await abortFixedAction(creditEngine, fixedContext, billing.reservation, {
+            status: result.status,
+          });
           forwardTotalumFailure(res, result);
           return;
         }
@@ -2540,6 +2888,14 @@ export function createTotalumRouter(config: ServerConfig): Router {
           );
           return;
         }
+
+        await completeFixedAction(
+          creditEngine,
+          fixedContext,
+          billing.reservation,
+          result.data,
+          `Source archive export of ${projectId}`
+        );
 
         const filesCount =
           typeof result.data.filesCount === 'number' &&

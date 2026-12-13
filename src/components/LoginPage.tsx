@@ -114,17 +114,22 @@ export const LoginPage: React.FC<LoginPageProps> = ({
   }, []);
 
   const handleBack = () => {
-    if (window.history.length > 1) {
-      window.history.back();
-      return;
-    }
-
     if (onNavigateHome) {
       onNavigateHome();
       return;
     }
 
     window.location.assign('/');
+  };
+
+  const handleSignOut = () => {
+    void signOut().finally(() => {
+      if (onNavigateHome) {
+        onNavigateHome();
+      } else {
+        window.location.assign('/');
+      }
+    });
   };
 
   const handleOAuthLogin = async (provider: OAuthProviderOption) => {
@@ -242,7 +247,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({
                 )}
                 <button
                   type="button"
-                  onClick={() => void signOut()}
+                  onClick={handleSignOut}
                   className="cursor-pointer text-[12px] text-[var(--color-text-muted)] hover:text-[var(--color-text-primary)]"
                 >
                   Sign out

@@ -317,6 +317,9 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({
               onExplorePlans={() =>
                 handleNavigateDashboard('/dashboard/pricing', null)
               }
+              onUpgrade={() =>
+                handleNavigateDashboard('/dashboard/pricing', null)
+              }
             />
           )}
 

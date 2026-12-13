@@ -16,7 +16,6 @@ import {
 } from 'lucide-react';
 import mainLogoUrl from '../../../Mainlogo.png';
 import {
-  DEMO_CREDITS_SAMPLE,
   type AccountProfileState,
   type DashboardRoute,
   type DemoWebsiteProject,
@@ -27,6 +26,8 @@ import {
 } from '../credits/MavlyCreditWidget';
 import { ProfileDropdown } from './ProfileDropdown';
 import { useTheme } from '../../context/ThemeContext';
+import { useCreditBalance } from '../../hooks/useCreditBalance';
+import { formatCredits } from '../../services/creditsApi';
 import type { TotalumProjectSummary } from '../../services/totalumApi';
 
 const easeMinimal = [0.16, 1, 0.3, 1] as const;
@@ -97,7 +98,34 @@ export const DashboardSidebar: React.FC<DashboardSidebarProps> = ({
 }) => {
   const { theme } = useTheme();
   const shouldReduceMotion = useReducedMotion();
+  const { summary: creditSummary, error: creditError } = useCreditBalance();
   const [profileOpen, setProfileOpen] = useState(false);
+
+  const creditIsLive = Boolean(creditSummary);
+  const subscriptionCredits = creditSummary
+    ? Number(creditSummary.subscriptionCredits)
+    : 0;
+  const purchasedCredits = creditSummary
+    ? Number(creditSummary.purchasedCredits)
+    : 0;
+  const creditTotal = creditSummary
+    ? Number(creditSummary.periodAllocatedCredits)
+    : 0;
+  const creditRemaining = creditSummary
+    ? Number(creditSummary.totalAvailableCredits)
+    : 0;
+  const creditUsed = creditSummary
+    ? Number(creditSummary.periodUsedCredits)
+    : 0;
+  const creditNote = creditSummary
+    ? creditSummary.pendingSettlement
+      ? 'Settlement pending confirmation'
+      : creditSummary.latestUsage
+        ? `Last use ${formatCredits(creditSummary.latestUsage.mavlyCredits)} credits`
+        : 'Verified balance'
+    : creditError
+      ? 'Balance unavailable'
+      : 'Loading balance';
   const desktopProfileTriggerRef = useRef<HTMLButtonElement>(null);
   const mobileProfileTriggerRef = useRef<HTMLButtonElement>(null);
 
@@ -369,18 +397,23 @@ export const DashboardSidebar: React.FC<DashboardSidebarProps> = ({
         <div className={collapsed ? 'px-2.5 pb-2' : 'px-3 pb-3'}>
           {collapsed ? (
             <MavlyCreditCompactTile
-              remaining={DEMO_CREDITS_SAMPLE.remaining}
-              total={DEMO_CREDITS_SAMPLE.total}
+              remaining={Number(formatCredits(creditRemaining))}
+              total={Number(formatCredits(creditTotal))}
+              isLive={creditIsLive}
               isActive={activeRoute === '/dashboard/credits'}
               onClick={() => onNavigateDashboard('/dashboard/credits')}
             />
           ) : (
             <MavlyCreditCard
-              remaining={DEMO_CREDITS_SAMPLE.remaining}
-              used={DEMO_CREDITS_SAMPLE.used}
-              total={DEMO_CREDITS_SAMPLE.total}
-              planName={DEMO_CREDITS_SAMPLE.planName}
-              note={DEMO_CREDITS_SAMPLE.note}
+              remaining={Number(formatCredits(creditRemaining))}
+              used={Number(formatCredits(creditUsed))}
+              total={Number(formatCredits(creditTotal))}
+              planName={creditSummary?.planName ?? 'No plan'}
+              note={creditNote}
+              isLive={creditIsLive}
+              pending={creditSummary?.pendingSettlement ?? false}
+              subscriptionCredits={Number(formatCredits(subscriptionCredits))}
+              purchasedCredits={Number(formatCredits(purchasedCredits))}
               isActive={activeRoute === '/dashboard/credits'}
               variant="sidebar"
               onOpenCredits={() => {

@@ -1,7 +1,6 @@
 import React from 'react';
 import { ArrowUpRight } from 'lucide-react';
-import mavlyCreditObsidianUrl from '../../../Mavly-Credit-Obsidian.svg';
-import { DEMO_CREDITS_SAMPLE } from '../dashboard/dashboardData';
+import mavlyCreditForestUrl from '../../../Mavly-Credit-Forest.svg';
 
 interface MavlyCreditEmblemProps {
   sizeClassName?: string;
@@ -11,8 +10,9 @@ interface MavlyCreditEmblemProps {
 }
 
 /**
- * Renders the canonical Mavly-Credit-Obsidian.svg emblem with strict 1:1
- * proportions and zero stretching or cropping across light and dark surfaces.
+ * Renders the canonical Mavly-Credit-Forest.svg emblem with strict 1:1
+ * proportions and zero stretching or cropping. The identical asset is used
+ * in both light and dark themes.
  */
 export const MavlyCreditEmblem: React.FC<MavlyCreditEmblemProps> = ({
   sizeClassName = 'h-7 w-7',
@@ -22,7 +22,7 @@ export const MavlyCreditEmblem: React.FC<MavlyCreditEmblemProps> = ({
 }) => {
   return (
     <img
-      src={mavlyCreditObsidianUrl}
+      src={mavlyCreditForestUrl}
       alt={decorative ? '' : alt}
       aria-hidden={decorative ? true : undefined}
       draggable={false}
@@ -40,6 +40,12 @@ interface MavlyCreditCardProps {
   note?: string;
   isActive?: boolean;
   variant?: 'sidebar' | 'popover';
+  /** True when the values come from the verified server ledger. */
+  isLive?: boolean;
+  /** True when a settlement is still pending confirmation. */
+  pending?: boolean;
+  subscriptionCredits?: number;
+  purchasedCredits?: number;
   onOpenCredits: () => void;
   onUpgrade: () => void;
 }
@@ -49,20 +55,26 @@ interface MavlyCreditCardProps {
  * (desktop expanded & mobile drawer) and Workspace credit panel.
  */
 export const MavlyCreditCard: React.FC<MavlyCreditCardProps> = ({
-  remaining = DEMO_CREDITS_SAMPLE.remaining,
-  total = DEMO_CREDITS_SAMPLE.total,
-  planName = DEMO_CREDITS_SAMPLE.planName,
-  note = DEMO_CREDITS_SAMPLE.note,
+  remaining = 0,
+  total = 0,
+  planName = 'No plan',
+  note = 'Loading balance',
   isActive = false,
   variant = 'sidebar',
+  isLive = false,
+  pending = false,
+  subscriptionCredits = 0,
+  purchasedCredits = 0,
   onOpenCredits,
   onUpgrade,
 }) => {
   const safeTotal = total > 0 ? total : 1;
-  const creditsPercent = Math.min(
-    100,
-    Math.max(0, Math.round((remaining / safeTotal) * 100))
-  );
+  const creditsPercent = isLive
+    ? Math.min(
+        100,
+        Math.max(0, Math.round((remaining / safeTotal) * 100))
+      )
+    : 0;
 
   const isPopover = variant === 'popover';
 
@@ -105,20 +117,20 @@ export const MavlyCreditCard: React.FC<MavlyCreditCardProps> = ({
           </div>
 
           <span className="shrink-0 rounded-md bg-[var(--color-accent-tint)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--color-accent)]">
-            Sample
+            {!isLive ? 'Loading' : pending ? 'Pending' : 'Live'}
           </span>
         </div>
 
         {/* Dynamic Numeric Balance + Availability Percentage */}
         <div className="mt-2.5 flex items-baseline justify-between gap-2 tabular-nums">
           <span className="text-[16px] font-semibold leading-none text-[var(--color-text-primary)]">
-            {remaining}{' '}
+            {isLive ? remaining : '—'}{' '}
             <span className="text-[12px] font-normal text-[var(--color-text-muted)]">
-              / {total}
+              / {isLive ? total : '—'}
             </span>
           </span>
           <span className="text-[11px] font-medium text-[var(--color-text-muted)]">
-            {creditsPercent}% available
+            {isLive ? `${creditsPercent}% available` : 'Balance unavailable'}
           </span>
         </div>
 
@@ -129,6 +141,13 @@ export const MavlyCreditCard: React.FC<MavlyCreditCardProps> = ({
             style={{ width: `${creditsPercent}%` }}
           />
         </div>
+
+        {isLive && (
+          <div className="mt-2 flex items-center justify-between gap-2 text-[10.5px] tabular-nums text-[var(--color-text-muted)]">
+            <span>Sub {subscriptionCredits}</span>
+            <span>Bought {purchasedCredits}</span>
+          </div>
+        )}
       </button>
 
       {/* Plan Info + Upgrade Navigation */}
@@ -152,6 +171,7 @@ interface MavlyCreditCompactTileProps {
   remaining?: number;
   total?: number;
   isActive?: boolean;
+  isLive?: boolean;
   onClick: () => void;
 }
 
@@ -160,9 +180,10 @@ interface MavlyCreditCompactTileProps {
  * and live remaining balance with an accessible hover/focus tooltip.
  */
 export const MavlyCreditCompactTile: React.FC<MavlyCreditCompactTileProps> = ({
-  remaining = DEMO_CREDITS_SAMPLE.remaining,
-  total = DEMO_CREDITS_SAMPLE.total,
+  remaining = 0,
+  total = 0,
   isActive = false,
+  isLive = false,
   onClick,
 }) => {
   return (
@@ -171,7 +192,11 @@ export const MavlyCreditCompactTile: React.FC<MavlyCreditCompactTileProps> = ({
         type="button"
         aria-current={isActive ? 'page' : undefined}
         onClick={onClick}
-        aria-label={`Credits: ${remaining} of ${total} sample balance`}
+        aria-label={
+          isLive
+            ? `Credits: ${remaining} of ${total} available`
+            : 'Credits: balance is loading'
+        }
         className={`flex h-12 w-full cursor-pointer flex-col items-center justify-center gap-0.5 rounded-lg border transition-colors duration-150 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)] ${
           isActive
             ? 'border-[var(--color-accent)] bg-[var(--color-accent-tint)] text-[var(--color-text-primary)]'
@@ -180,14 +205,14 @@ export const MavlyCreditCompactTile: React.FC<MavlyCreditCompactTileProps> = ({
       >
         <MavlyCreditEmblem sizeClassName="h-[18px] w-[18px]" decorative />
         <span className="text-[10px] font-semibold leading-none tabular-nums">
-          {remaining}
+          {isLive ? remaining : '—'}
         </span>
       </button>
       <span
         role="tooltip"
         className="pointer-events-none absolute left-full top-1/2 z-50 ml-2.5 -translate-y-1/2 whitespace-nowrap rounded-md bg-[var(--color-text-primary)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--color-background)] opacity-0 transition-opacity duration-150 group-hover/credits:opacity-100 group-focus-within/credits:opacity-100"
       >
-        Credits: {remaining}/{total} (Sample)
+        {isLive ? `Credits: ${remaining}/${total}` : 'Credits: loading'}
       </span>
     </div>
   );

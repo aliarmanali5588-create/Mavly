@@ -19,6 +19,7 @@ import { IdeaToWebsite } from './components/IdeaToWebsite';
 import { DomainPublishingSection } from './components/DomainPublishingSection';
 import { FeaturesSection } from './components/FeaturesSection';
 import { DeveloperFriendlyCode } from './components/DeveloperFriendlyCode';
+import { ProductVideoShowcase } from './components/ProductVideoShowcase';
 import { PricingSection } from './components/PricingSection';
 import { FAQSection } from './components/FAQSection';
 import { Skiper39 } from './components/ui/skiper39';
@@ -404,7 +405,7 @@ function AppRoutes() {
     );
   }
 
-  if (normalizedPath === '/login') {
+  if (normalizedPath === '/login' || normalizedPath === '/signup') {
     return (
       <MotionConfig reducedMotion="user">
         <LoginPage
@@ -604,6 +605,8 @@ function AppRoutes() {
         <FeaturesSection onUsePrompt={handleSelectPromptPreset} />
 
         <DeveloperFriendlyCode />
+
+        <ProductVideoShowcase />
 
         <PricingSection onNavigateToLogin={() => navigateTo('/login')} />
 

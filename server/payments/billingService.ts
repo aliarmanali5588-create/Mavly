@@ -19,6 +19,12 @@ import {
   isMavlyCreditPackId,
   type MavlyCreditPackId,
 } from './creditPacks.ts';
+import { getCreditEngine } from '../credits/creditEngine.ts';
+import {
+  monthlyCreditsForPlan,
+  purchaseGrantKey,
+  subscriptionGrantKey,
+} from '../credits/allowances.ts';
 
 /**
  * Applies verified Dodo events to Mavly's billing tables.
@@ -521,6 +527,54 @@ export class BillingService {
         p_cancel_at_next_billing_date: cancelAtNext,
       });
 
+      // Grant the plan allowance for this billing period into the
+      // authoritative credit ledger. The period start makes the grant
+      // idempotent: a retried webhook or an extra event in the same period
+      // cannot grant twice.
+      const entitled =
+        grantStatus === 'active' || grantStatus === 'trialing';
+      if (entitled && periodStart) {
+        const allowance = monthlyCreditsForPlan(planId);
+        if (allowance) {
+          const grant = await getCreditEngine(
+            this.config
+          ).grantSubscriptionCredits({
+            userId: resolved.userId,
+            amount: allowance,
+            idempotencyKey: subscriptionGrantKey({
+              subscriptionId,
+              periodStart,
+            }),
+            description: `${planRecordName(planId)} plan monthly allowance`,
+            metadata: {
+              provider: 'dodo',
+              subscriptionId,
+              billingCycle: resolved.cycle,
+              periodStart,
+            },
+          });
+          if (!grant.ok) {
+            this.logger.error('subscription credit grant failed', {
+              subscriptionId,
+              code: grant.code,
+              message: grant.message,
+            });
+          } else {
+            this.logger.info('subscription credit grant applied', {
+              subscriptionId,
+              planId,
+              allowance,
+              granted: grant.granted,
+            });
+          }
+        } else {
+          this.logger.warn(
+            'no monthly allowance configured for plan; no credit grant made',
+            { planId, subscriptionId }
+          );
+        }
+      }
+
       // Mark the checkout session completed once a subscription exists.
       if (resolved.checkoutSessionId) {
         await admin
@@ -763,6 +817,25 @@ export class BillingService {
         code: grantError.code,
       });
       return;
+    }
+
+    // Mirror the grant into the authoritative credit ledger. The provider
+    // payment id is the idempotency key, so a redelivery cannot grant twice.
+    const ledgerGrant = await getCreditEngine(
+      this.config
+    ).grantPurchasedCredits({
+      userId,
+      amount: String(credits),
+      idempotencyKey: purchaseGrantKey({ paymentId }),
+      description: `${MAVLY_CREDIT_PACKS[packId].name} pack · ${credits} credits`,
+      metadata: { provider: 'dodo', paymentId, packId },
+    });
+    if (!ledgerGrant.ok) {
+      this.logger.error('credit ledger pack grant failed', {
+        paymentId,
+        code: ledgerGrant.code,
+        message: ledgerGrant.message,
+      });
     }
 
     if (granted === true) {

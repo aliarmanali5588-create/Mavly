@@ -119,46 +119,6 @@ export const INITIAL_DEMO_WEBSITES: DemoWebsiteProject[] = [
   },
 ];
 
-export const DEMO_CREDITS_SAMPLE = {
-  remaining: 24,
-  used: 6,
-  total: 30,
-  planName: 'Starter plan',
-  note: 'Sample preview balance',
-} as const;
-
-export interface SampleCreditHistoryEntry {
-  id: string;
-  activity: string;
-  dateLabel: string;
-  creditsUsed: number;
-  status: 'Sample preview';
-}
-
-export const SAMPLE_CREDIT_HISTORY: readonly SampleCreditHistoryEntry[] = [
-  {
-    id: 'sample-credit-1',
-    activity: 'Studio Horizon — Initial portfolio layout draft',
-    dateLabel: 'Sample · 2 days ago',
-    creditsUsed: 2,
-    status: 'Sample preview',
-  },
-  {
-    id: 'sample-credit-2',
-    activity: 'Atelier Nord Botanicals — Storefront section synthesis',
-    dateLabel: 'Sample · 4 days ago',
-    creditsUsed: 2,
-    status: 'Sample preview',
-  },
-  {
-    id: 'sample-credit-3',
-    activity: 'Planflow Workspace — Landing architecture draft',
-    dateLabel: 'Sample · 6 days ago',
-    creditsUsed: 2,
-    status: 'Sample preview',
-  },
-];
-
 export interface DemoDomainEntry {
   id: string;
   domain: string;

@@ -13,6 +13,8 @@ import {
   createPlatformAnnouncementsRouter,
 } from './routes/platformAnnouncementsRouter.ts';
 import { createTotalumRouter } from './routes/totalumRouter.ts';
+import { createCreditsRouter } from './routes/creditsRouter.ts';
+import { createAdminCreditsRouter } from './routes/adminCreditsRouter.ts';
 import type { ServerConfig } from './config.ts';
 
 /**
@@ -50,6 +52,7 @@ export function createApiApp(config: ServerConfig): Express {
   });
 
   app.use('/api/totalum', createTotalumRouter(config));
+  app.use('/api/credits', createCreditsRouter(config));
   app.use('/api/account', createAccountRouter(config));
   app.use('/api/billing', createBillingRouter(config));
   app.use('/api/security', createDeviceSecurityRouter(config));
@@ -60,6 +63,7 @@ export function createApiApp(config: ServerConfig): Express {
   );
   // Mounted before the general admin router so /api/admin/payments/* resolves
   // to the read-only payment ledger instead of the analytics router.
+  app.use('/api/admin/credits', createAdminCreditsRouter(config));
   app.use('/api/admin/payments', createAdminPaymentsRouter(config));
   app.use(
     '/api/admin/platform-announcements',

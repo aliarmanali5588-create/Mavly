@@ -112,7 +112,7 @@ export const ProfileDropdown: React.FC<ProfileDropdownProps> = ({
       action: () => {
         onClose();
         void signOut().finally(() => {
-          onNavigateExternalRoute('/login');
+          onNavigateExternalRoute('/');
         });
       },
     },

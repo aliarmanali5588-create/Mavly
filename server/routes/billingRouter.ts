@@ -6,6 +6,7 @@ import { verifySupabaseRequestUser } from '../supabaseAdmin.ts';
 import { getSupabaseAdminClient } from '../supabaseAdmin.ts';
 import { DodoClient, DodoApiError, DodoNotConfiguredError } from '../payments/dodoClient.ts';
 import { BillingService, reconcileSubscription } from '../payments/billingService.ts';
+import { getCreditEngine } from '../credits/creditEngine.ts';
 import { verifyDodoWebhookRequest } from '../payments/dodoWebhooks.ts';
 import {
   DEFAULT_CREDIT_PACK_ID,
@@ -568,9 +569,16 @@ export function createBillingRouter(config: ServerConfig): Router {
       return;
     }
 
-    const { client: adminClient } = getSupabaseAdminClient(config);
-    const db = adminClient ?? auth.client;
-    const creditState = await billing.readCreditState(db, auth.user.id);
+    // The new credit ledger is the single source of truth for the balance.
+    const creditEngine = getCreditEngine(config);
+    const ledger = await creditEngine.readSummary(auth.user.id);
+    const creditState = ledger.ok
+      ? {
+          balance: Number(ledger.summary.totalAvailableCredits),
+          lifetimeGranted: 0,
+          available: true,
+        }
+      : { balance: 0, lifetimeGranted: 0, available: false };
 
     // Only the pack id, price and credit count are exposed. Product ids stay
     // server-side.
@@ -712,18 +720,31 @@ export function createBillingRouter(config: ServerConfig): Router {
       return;
     }
 
-    const { client: adminClient } = getSupabaseAdminClient(config);
-    const db = adminClient ?? auth.client;
-    const state = await billing.readCreditState(db, auth.user.id);
-    const history = await billing.readCreditHistory(db, auth.user.id);
+    // Read the authoritative ledger, never the retired legacy cache.
+    const creditEngine = getCreditEngine(config);
+    const summary = await creditEngine.readSummary(auth.user.id);
+    if (!summary.ok) {
+      sendError(
+        res,
+        503,
+        summary.code,
+        'The credit ledger is not available.'
+      );
+      return;
+    }
+    const history = await creditEngine.listTransactions(auth.user.id, 50);
+    if (!history.ok) {
+      sendError(res, 503, history.code, 'The credit history is not available.');
+      return;
+    }
 
     res.setHeader('Cache-Control', 'no-store');
     res.json({
       errors: null,
       data: {
-        balance: state.balance,
-        lifetimeGranted: state.lifetimeGranted,
-        transactions: history,
+        balance: Number(summary.summary.totalAvailableCredits),
+        lifetimeGranted: 0,
+        transactions: history.transactions,
       },
     });
   });
