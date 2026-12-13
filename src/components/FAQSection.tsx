@@ -64,7 +64,7 @@ const FAQ_ITEMS: FAQItem[] = [
     number: '08',
     question: 'Is there a plan for teams or larger projects?',
     answer:
-      'Yes. The Agency plan supports reusable brand system presets and multi-layout workflows, while Custom plans are tailored for teams and organizations with specific architectural requirements.',
+      'Yes. The Agency plan supports multiple client project groups, client project organization and higher project limits, while Custom plans are tailored for teams and organizations with specific architectural requirements.',
   },
 ];
 

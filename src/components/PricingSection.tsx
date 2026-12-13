@@ -17,6 +17,8 @@ interface PlanSpec {
   customYearlyLabel?: string;
   highlighted?: boolean;
   ctaLabel: string;
+  /** Monthly credit allocation shown on the card. */
+  monthlyCredits: string;
   features: string[];
 }
 
@@ -24,61 +26,80 @@ const PLANS: PlanSpec[] = [
   {
     id: 'starter',
     name: 'Starter',
-    tagline: 'For turning early ideas into structured websites.',
+    tagline: 'For individuals and small businesses.',
     monthlyPrice: '$19',
     yearlyMonthlyEquivalent: '$15.20',
     yearlyAnnualTotal: '$182.40',
     ctaLabel: 'Try The Magic',
+    monthlyCredits: '100 credits / month',
     features: [
-      'Prompt-to-website composer',
-      'Responsive layout synthesis',
-      'Clean React & TypeScript structure',
-      'Starter layout templates',
+      'AI Website Generation',
+      'Website Preview',
+      'Production Publishing',
+      'Mavly Subdomain',
+      'Basic Website Templates',
+      'Real Database & Backend',
+      'Authentication & Forms',
+      'AI Follow-up Editing',
     ],
   },
   {
     id: 'pro',
     name: 'Pro',
-    tagline: 'For builders refining layouts, tokens, and source code.',
+    tagline: 'For freelancers and professional website builders.',
     monthlyPrice: '$29',
     yearlyMonthlyEquivalent: '$23.20',
     yearlyAnnualTotal: '$278.40',
     highlighted: true,
     ctaLabel: 'Choose Pro',
+    monthlyCredits: '150 credits / month',
     features: [
       'Everything in Starter',
-      'Editable component codebase',
-      'Custom design token palettes',
-      'Full template library access',
+      'Custom Domain',
+      'Complete Source Code Download',
+      'GitHub Integration',
+      'All Available Templates',
+      'Database Explorer',
+      'Code Explorer',
+      'Development & Production Environments',
+      'Advanced Project Management',
     ],
   },
   {
     id: 'agency',
     name: 'Agency',
-    tagline: 'For teams crafting multiple client-ready systems.',
+    tagline:
+      'For freelancers and agencies managing multiple client projects.',
     monthlyPrice: '$59',
     yearlyMonthlyEquivalent: '$47.20',
     yearlyAnnualTotal: '$566.40',
     ctaLabel: 'Choose Agency',
+    monthlyCredits: '260 credits / month',
     features: [
       'Everything in Pro',
-      'Reusable brand system presets',
-      'Multi-layout architecture workflows',
-      'Extended project organization',
+      'Multiple Client Project Groups',
+      'Higher Project Limits',
+      'Client Project Organization',
+      'Custom Domains for Client Projects',
+      'GitHub Integration for Client Projects',
+      'Priority Support',
+      'Higher Usage Limits',
     ],
   },
   {
     id: 'custom',
     name: 'Custom',
-    tagline: 'Tailored to your organization’s specific requirements.',
+    tagline: 'For larger teams and businesses with specialized requirements.',
     customMonthlyLabel: 'Custom pricing',
-    customYearlyLabel: 'Custom',
+    customYearlyLabel: 'Contact sales',
     ctaLabel: 'Contact Sales',
+    monthlyCredits: 'Custom credit allocation',
     features: [
-      'Everything in Agency',
-      'Tailored design token systems',
-      'Custom component architecture',
-      'Dedicated onboarding inquiry',
+      'Custom Credit Allocation',
+      'Volume Pricing',
+      'Custom Project Limits',
+      'Dedicated Onboarding',
+      'Tailored Support',
     ],
   },
 ];
@@ -575,6 +596,11 @@ export const PricingSection: React.FC<PricingSectionProps> = ({
                     )}
                   </div>
 
+                  {/* Monthly credit allocation */}
+                  <p className="mt-4 text-[12.5px] font-medium text-[var(--color-accent)] tabular-nums">
+                    {plan.monthlyCredits}
+                  </p>
+
                   {/* Concise Feature List */}
                   <ul className="mt-6 space-y-3">
                     {plan.features.map((feature) => (
@@ -616,6 +642,69 @@ export const PricingSection: React.FC<PricingSectionProps> = ({
               </motion.article>
             );
           })}
+        </div>
+
+        {/* Credit information */}
+        <div className="mt-12 grid grid-cols-1 gap-5 md:grid-cols-2 lg:gap-6">
+          <section
+            aria-labelledby="subscription-credits-heading"
+            className="rounded-2xl border border-[var(--color-border)] bg-[var(--color-surface)] p-6 shadow-[var(--color-shadow-card)] sm:p-7"
+          >
+            <h3
+              id="subscription-credits-heading"
+              className="text-[15.5px] font-semibold tracking-[-0.015em] text-[var(--color-text-primary)]"
+            >
+              Subscription Credits
+            </h3>
+            <ul className="mt-3 space-y-2.5">
+              {[
+                'Credits refresh monthly.',
+                'Unused subscription credits do not roll over.',
+                'Yearly subscribers receive their credits through monthly allocations, not all at once.',
+              ].map((item) => (
+                <li
+                  key={item}
+                  className="flex items-start gap-2.5 text-[13.5px] leading-[1.5] text-[var(--color-text-secondary)]"
+                >
+                  <Check
+                    className="mt-0.5 h-4 w-4 shrink-0 text-[var(--color-accent)]"
+                    strokeWidth={2}
+                  />
+                  <span>{item}</span>
+                </li>
+              ))}
+            </ul>
+          </section>
+
+          <section
+            aria-labelledby="purchased-credits-heading"
+            className="rounded-2xl border border-[var(--color-border)] bg-[var(--color-surface)] p-6 shadow-[var(--color-shadow-card)] sm:p-7"
+          >
+            <h3
+              id="purchased-credits-heading"
+              className="text-[15.5px] font-semibold tracking-[-0.015em] text-[var(--color-text-primary)]"
+            >
+              Purchased Credits
+            </h3>
+            <ul className="mt-3 space-y-2.5">
+              {[
+                'Additional purchased credits never expire.',
+                'Subscription credits are consumed first.',
+                'Purchased credits are consumed after subscription credits.',
+              ].map((item) => (
+                <li
+                  key={item}
+                  className="flex items-start gap-2.5 text-[13.5px] leading-[1.5] text-[var(--color-text-secondary)]"
+                >
+                  <Check
+                    className="mt-0.5 h-4 w-4 shrink-0 text-[var(--color-accent)]"
+                    strokeWidth={2}
+                  />
+                  <span>{item}</span>
+                </li>
+              ))}
+            </ul>
+          </section>
         </div>
       </div>
     </section>
