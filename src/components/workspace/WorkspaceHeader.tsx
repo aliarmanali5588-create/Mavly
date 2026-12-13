@@ -629,6 +629,11 @@ export const WorkspaceHeader: React.FC<WorkspaceHeaderProps> = ({
                         creditSummary?.availableSubscriptionCredits ?? 0
                       )
                     )}
+                    adminPlanCredits={Number(
+                      formatCredits(
+                        creditSummary?.availableAdminPlanCredits ?? 0
+                      )
+                    )}
                     purchasedCredits={Number(
                       formatCredits(
                         creditSummary?.availablePurchasedCredits ?? 0

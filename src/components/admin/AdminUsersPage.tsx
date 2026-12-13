@@ -16,6 +16,14 @@ import {
   reactivateAdminUser,
   suspendAdminUser,
 } from './adminUsersApi';
+import {
+  adjustUserCredits as submitUserCreditAdjustment,
+  assignUserPlan,
+  clearUserPlanAssignment,
+  fetchPlanAssignment,
+  type AdminPlanAssignmentState,
+  type AdminPlanKey,
+} from './adminPlanApi';
 import type {
   AdminUserDetail,
   AdminUserFilters,
@@ -207,18 +215,100 @@ export const AdminUsersPage: React.FC = () => {
     [accessToken]
   );
 
+  /**
+   * Assign a plan. This calls the real admin endpoint: the server records an
+   * administrator grant, provisions the plan's monthly allowance and writes an
+   * audit entry. No Dodo subscription or payment record is touched.
+   */
   const handleChangeUserPlan = useCallback(
-    (userId: string, nextPlan: MavlyPlanTier) => {
-      // Plan assignment is intentionally out of scope for this task. The
-      // existing Change Plan interaction remains a local preview only and is
-      // not presented as a billing or subscription update.
+    async (
+      userId: string,
+      nextPlan: MavlyPlanTier,
+      options?: {
+        durationDays: 7 | 30 | 90 | null;
+        reason: string;
+        idempotencyKey: string;
+        custom?: {
+          features: string[];
+          creditAllocation: number | null;
+          limits: Record<string, number>;
+        } | null;
+      }
+    ) => {
+      if (!accessToken) {
+        throw new Error('Your admin session has expired. Sign in again.');
+      }
+      const planKey = nextPlan.toLowerCase() as AdminPlanKey;
+      const result = await assignUserPlan(accessToken, userId, {
+        planKey,
+        durationDays: options?.durationDays ?? 30,
+        reason: options?.reason ?? 'Administrator plan assignment',
+        idempotencyKey:
+          options?.idempotencyKey ?? `assign:${userId}:${crypto.randomUUID()}`,
+        custom: options?.custom ?? null,
+      });
+
       setUsers((previous) =>
         previous.map((user) =>
           user.id === userId ? { ...user, plan: nextPlan } : user
         )
       );
+
+      return result;
     },
-    []
+    [accessToken]
+  );
+
+  /** Revoke the active assignment and fall back to the verified plan. */
+  const handleClearUserPlan = useCallback(
+    async (userId: string, reason: string) => {
+      if (!accessToken) {
+        throw new Error('Your admin session has expired. Sign in again.');
+      }
+      const result = await clearUserPlanAssignment(accessToken, userId, reason);
+      loadUsersRef.current(filtersRef.current, {
+        offset: offsetRef.current,
+      });
+      return result;
+    },
+    [accessToken]
+  );
+
+  const handleLoadPlanAssignment = useCallback(
+    async (userId: string): Promise<AdminPlanAssignmentState> => {
+      if (!accessToken) {
+        throw new Error('Your admin session has expired. Sign in again.');
+      }
+      return fetchPlanAssignment(accessToken, userId);
+    },
+    [accessToken]
+  );
+
+  const handleAdjustUserCredits = useCallback(
+    async (
+      userId: string,
+      input: {
+        amount: number;
+        category: string;
+        reason: string;
+        reference?: string | null;
+        idempotencyKey: string;
+      }
+    ) => {
+      if (!accessToken) {
+        throw new Error('Your admin session has expired. Sign in again.');
+      }
+      const result = await submitUserCreditAdjustment(
+        accessToken,
+        userId,
+        input
+      );
+      loadUsersRef.current(filtersRef.current, {
+        offset: offsetRef.current,
+      });
+      return result;
+    },
+    [accessToken]
   );
 
   const counts = useMemo(
@@ -285,6 +375,9 @@ export const AdminUsersPage: React.FC = () => {
           void loadUsers(filters, { offset });
         }}
         onChangeUserPlan={handleChangeUserPlan}
+        onClearUserPlan={handleClearUserPlan}
+        onAdjustUserCredits={handleAdjustUserCredits}
+        onLoadPlanAssignment={handleLoadPlanAssignment}
         onSuspendUser={handleSuspendUser}
         onReactivateUser={handleReactivateUser}
         onLoadUserDetail={handleLoadUserDetail}

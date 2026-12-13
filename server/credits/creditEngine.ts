@@ -38,9 +38,11 @@ export interface CreditEngineHandle {
 export interface CreditSummary {
   userId: string;
   subscriptionCredits: string;
+  adminPlanCredits: string;
   purchasedCredits: string;
   reservedCredits: string;
   availableSubscriptionCredits: string;
+  availableAdminPlanCredits: string;
   availablePurchasedCredits: string;
   totalAvailableCredits: string;
   currency: string;
@@ -93,6 +95,7 @@ function rpcError(error: { message?: string } | null): string {
 
 interface AccountRow {
   subscriptionCredits: number | string;
+  adminPlanCredits: number | string;
   purchasedCredits: number | string;
   reservedCredits: number | string;
   totalAvailableCredits: number | string;
@@ -161,6 +164,24 @@ export class CreditEngine {
     return rate;
   }
 
+  private async syncMonthlyAllowance(
+    admin: SupabaseClient,
+    userId: string
+  ): Promise<boolean> {
+    const { data, error } = await admin.rpc(
+      'admin_plan_sync_monthly_allowance',
+      { p_user_id: userId }
+    );
+    if (error || !data || data.ok !== true) {
+      console.error('[credits] monthly plan allowance sync failed', {
+        userId,
+        message: error?.message ?? 'RPC returned no success result',
+      });
+      return false;
+    }
+    return true;
+  }
+
   /** Current authoritative balance plus the latest settled usage. */
   async readSummary(userId: string): Promise<Result<{ summary: CreditSummary }>> {
     const db = this.db();
@@ -172,9 +193,22 @@ export class CreditEngine {
       };
     }
 
-    const { data, error } = await db.rpc('credit_engine_account', {
+    let { data, error } = await db.rpc('credit_engine_account', {
       p_user_id: userId,
     });
+    // Phase 10: `credit_engine_account` is granted to service_role only. When
+    // the read runs through the caller's own RLS-scoped client that call is
+    // denied, so fall back to the read-only own-account wrapper, which derives
+    // the user from the verified JWT and can never read another account.
+    if (error?.code === '42501') {
+      const own = await db.rpc('credit_engine_account_own');
+      if (!own.error && own.data) {
+        data = own.data;
+        error = null;
+      } else {
+        error = own.error ?? error;
+      }
+    }
     if (error || !data) {
       return {
         ok: false,
@@ -250,7 +284,7 @@ export class CreditEngine {
 
     let periodQuery = db
       .from('credit_transactions')
-      .select('mavly_credits, transaction_type, created_at')
+      .select('mavly_credits, transaction_type, credit_source, created_at')
       .eq('user_id', userId)
       .gte('created_at', periodStart)
       .in('transaction_type', [
@@ -258,6 +292,8 @@ export class CreditEngine {
         'fixed_action_usage',
         'infrastructure_usage',
         'subscription_grant',
+        'admin_plan_grant',
+        'admin_plan_adjustment',
       ]);
     if (periodEnd) periodQuery = periodQuery.lt('created_at', periodEnd);
 
@@ -267,10 +303,15 @@ export class CreditEngine {
     for (const row of (periodRows ?? []) as Array<{
       mavly_credits: number | string;
       transaction_type: string;
+      credit_source: string;
     }>) {
       const amount = toDecimal(row.mavly_credits);
-      if (row.transaction_type === 'subscription_grant') {
-        if (amount.gt(0)) periodAllocated = periodAllocated.plus(amount);
+      if (
+        row.transaction_type === 'subscription_grant' ||
+        (row.transaction_type.startsWith('admin_plan_') &&
+          row.credit_source === 'admin_plan')
+      ) {
+        periodAllocated = periodAllocated.plus(amount);
       } else if (amount.lt(0)) {
         periodUsed = periodUsed.plus(amount.abs());
       }
@@ -280,6 +321,7 @@ export class CreditEngine {
     // subscription balance for display purposes before purchased credits.
     const reserved = toDecimal(account.reservedCredits);
     const subscription = toDecimal(account.subscriptionCredits);
+    const adminPlan = toDecimal(account.adminPlanCredits);
     const purchased = toDecimal(account.purchasedCredits);
     const availableSubscription = toDecimal(
       Decimal.max(subscription.minus(reserved), 0)
@@ -287,8 +329,14 @@ export class CreditEngine {
     const reservedOverflow = toDecimal(
       Decimal.max(reserved.minus(subscription), 0)
     );
+    const availableAdminPlan = toDecimal(
+      Decimal.max(adminPlan.minus(reservedOverflow), 0)
+    );
+    const purchasedReservedOverflow = toDecimal(
+      Decimal.max(reservedOverflow.minus(adminPlan), 0)
+    );
     const availablePurchased = toDecimal(
-      Decimal.max(purchased.minus(reservedOverflow), 0)
+      Decimal.max(purchased.minus(purchasedReservedOverflow), 0)
     );
 
     return {
@@ -296,9 +344,11 @@ export class CreditEngine {
       summary: {
         userId,
         subscriptionCredits: toLedgerString(account.subscriptionCredits),
+        adminPlanCredits: toLedgerString(account.adminPlanCredits),
         purchasedCredits: toLedgerString(account.purchasedCredits),
         reservedCredits: toLedgerString(account.reservedCredits),
         availableSubscriptionCredits: toLedgerString(availableSubscription),
+        availableAdminPlanCredits: toLedgerString(availableAdminPlan),
         availablePurchasedCredits: toLedgerString(availablePurchased),
         totalAvailableCredits: toLedgerString(account.totalAvailableCredits),
         currency: account.currency ?? 'CREDITS',
@@ -392,6 +442,13 @@ export class CreditEngine {
         ok: false,
         code: 'CREDIT_ENGINE_UNAVAILABLE',
         message: 'The credit database is not configured.',
+      };
+    }
+    if (!(await this.syncMonthlyAllowance(admin, input.userId))) {
+      return {
+        ok: false,
+        code: 'PLAN_ALLOWANCE_SYNC_FAILED',
+        message: 'The current plan allowance could not be verified.',
       };
     }
 
@@ -863,6 +920,13 @@ export class CreditEngine {
         message: 'The credit database is not configured.',
       };
     }
+    if (!(await this.syncMonthlyAllowance(admin, input.userId))) {
+      return {
+        ok: false,
+        code: 'PLAN_ALLOWANCE_SYNC_FAILED',
+        message: 'The current plan allowance could not be verified.',
+      };
+    }
     const reservationKey = `reserve:fixed:${input.actionKey}:${input.userId}:${input.totalumProjectId}:${input.operationId}`;
     const { data, error } = await admin.rpc('credit_engine_reserve', {
       p_user_id: input.userId,
@@ -973,6 +1037,65 @@ export class CreditEngine {
     return {
       ok: true,
       granted: Boolean(result.granted) && !result.duplicate,
+    };
+  }
+
+  /**
+   * Reconciles the plan-allowance bucket for one period. This is the only way
+   * an administrator plan change moves plan credits: the delta is computed
+   * deterministically from the plan allowance and what was already consumed,
+   * and it is applied through the same append-only ledger with a stable
+   * idempotency key. Purchased and referral credits are never touched.
+   */
+  async reconcileAllowance(input: {
+    userId: string;
+    delta: string;
+    idempotencyKey: string;
+    description: string;
+    metadata?: Record<string, unknown>;
+  }): Promise<Result<{ applied: string; duplicate: boolean }>> {
+    const admin = this.admin();
+    if (!admin) {
+      return {
+        ok: false,
+        code: 'CREDIT_ENGINE_UNAVAILABLE',
+        message: 'The credit database is not configured.',
+      };
+    }
+    const delta = toDecimal(input.delta);
+    const { data, error } = await admin.rpc(
+      'admin_plan_reconcile_allowance',
+      {
+        p_user_id: input.userId,
+        p_delta: toLedgerString(delta),
+        p_idempotency_key: input.idempotencyKey,
+        p_description: input.description,
+        p_metadata: input.metadata ?? {},
+      }
+    );
+    if (error || !data) {
+      return {
+        ok: false,
+        code: 'PLAN_ALLOWANCE_RECONCILE_FAILED',
+        message: rpcError(error),
+      };
+    }
+    const result = data as {
+      ok?: boolean;
+      applied?: number | string;
+      duplicate?: boolean;
+    };
+    if (result.ok === false) {
+      return {
+        ok: false,
+        code: 'PLAN_ALLOWANCE_RECONCILE_REJECTED',
+        message: 'The plan allowance could not be reconciled.',
+      };
+    }
+    return {
+      ok: true,
+      applied: toLedgerString(result.applied ?? 0),
+      duplicate: Boolean(result.duplicate),
     };
   }
 

@@ -45,6 +45,7 @@ interface MavlyCreditCardProps {
   /** True when a settlement is still pending confirmation. */
   pending?: boolean;
   subscriptionCredits?: number;
+  adminPlanCredits?: number;
   purchasedCredits?: number;
   onOpenCredits: () => void;
   onUpgrade: () => void;
@@ -64,6 +65,7 @@ export const MavlyCreditCard: React.FC<MavlyCreditCardProps> = ({
   isLive = false,
   pending = false,
   subscriptionCredits = 0,
+  adminPlanCredits = 0,
   purchasedCredits = 0,
   onOpenCredits,
   onUpgrade,
@@ -145,6 +147,7 @@ export const MavlyCreditCard: React.FC<MavlyCreditCardProps> = ({
         {isLive && (
           <div className="mt-2 flex items-center justify-between gap-2 text-[10.5px] tabular-nums text-[var(--color-text-muted)]">
             <span>Sub {subscriptionCredits}</span>
+            <span>Admin {adminPlanCredits}</span>
             <span>Bought {purchasedCredits}</span>
           </div>
         )}

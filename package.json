@@ -15,6 +15,8 @@
     "test:workspace-entitlements": "tsx --test scripts/workspace-entitlements.test.ts",
     "test:credit-engine": "tsx --test scripts/credit-engine.test.ts",
     "test:entitlements": "tsx --test scripts/entitlements.test.ts",
+    "test:admin-plan-assignment": "tsx --test scripts/admin-plan-assignment.test.ts",
+    "test:admin-plan-assignment-sql": "tsx --test scripts/admin-plan-assignment-sql.test.ts",
     "test:referrals": "tsx --test scripts/referrals.test.ts",
     "test:referrals-sql": "tsx --test scripts/referrals-sql.test.ts",
     "test:referral-link": "tsx --test scripts/referral-link.test.ts"

@@ -103,6 +103,9 @@ export const DashboardCreditsPage: React.FC<DashboardCreditsPageProps> = ({
   const subscriptionAvailable = summary
     ? Number(summary.availableSubscriptionCredits)
     : 0;
+  const adminPlanAvailable = summary
+    ? Number(summary.availableAdminPlanCredits)
+    : 0;
   const purchasedAvailable = summary
     ? Number(summary.availablePurchasedCredits)
     : 0;
@@ -297,7 +300,7 @@ export const DashboardCreditsPage: React.FC<DashboardCreditsPageProps> = ({
                 <p className="mt-1 text-[12px] text-[var(--color-text-muted)]">
                   {summary?.pendingSettlement
                     ? 'A settlement is pending confirmation'
-                    : `Sub ${formatCredits(subscriptionAvailable)} · Bought ${formatCredits(purchasedAvailable)}`}
+                    : `Sub ${formatCredits(subscriptionAvailable)} · Admin ${formatCredits(adminPlanAvailable)} · Bought ${formatCredits(purchasedAvailable)}`}
                 </p>
               </div>
             </div>
@@ -359,7 +362,7 @@ export const DashboardCreditsPage: React.FC<DashboardCreditsPageProps> = ({
           <p className="mt-1.5 text-[12px] text-[var(--color-accent)]">
             {showError
               ? 'Balance unavailable'
-              : `Sub ${formatCredits(subscriptionAvailable)} · Bought ${formatCredits(purchasedAvailable)}`}
+              : `Sub ${formatCredits(subscriptionAvailable)} · Admin ${formatCredits(adminPlanAvailable)} · Bought ${formatCredits(purchasedAvailable)}`}
           </p>
         </div>
 

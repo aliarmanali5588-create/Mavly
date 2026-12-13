@@ -107,6 +107,9 @@ export const DashboardSidebar: React.FC<DashboardSidebarProps> = ({
   const subscriptionCredits = creditSummary
     ? Number(creditSummary.subscriptionCredits)
     : 0;
+  const adminPlanCredits = creditSummary
+    ? Number(creditSummary.adminPlanCredits)
+    : 0;
   const purchasedCredits = creditSummary
     ? Number(creditSummary.purchasedCredits)
     : 0;
@@ -417,6 +420,7 @@ export const DashboardSidebar: React.FC<DashboardSidebarProps> = ({
               isLive={creditIsLive}
               pending={creditSummary?.pendingSettlement ?? false}
               subscriptionCredits={Number(formatCredits(subscriptionCredits))}
+              adminPlanCredits={Number(formatCredits(adminPlanCredits))}
               purchasedCredits={Number(formatCredits(purchasedCredits))}
               isActive={activeRoute === '/dashboard/credits'}
               variant="sidebar"

@@ -47,6 +47,7 @@ export interface EffectiveEntitlements {
   limits: Record<string, number>;
   configuredLimits: string[];
   subscriptionCredits: string;
+  adminPlanCredits: string;
   purchasedCredits: string;
   availableCredits: string;
   customCreditAllocation: string | null;

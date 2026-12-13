@@ -9,9 +9,11 @@ import { requestTotalumApi } from './totalumApi';
 export interface CreditSummary {
   userId: string;
   subscriptionCredits: string;
+  adminPlanCredits: string;
   purchasedCredits: string;
   reservedCredits: string;
   availableSubscriptionCredits: string;
+  availableAdminPlanCredits: string;
   availablePurchasedCredits: string;
   totalAvailableCredits: string;
   currency: string;

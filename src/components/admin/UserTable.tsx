@@ -12,6 +12,19 @@ import {
 import { MavlyButton } from '../MavlyButton';
 import { ConfirmationDialog } from './ConfirmationDialog';
 import {
+  LIMIT_RESOURCES,
+  MAVLY_FEATURES,
+  PLAN_FEATURES,
+  type MavlyFeature,
+  type MavlyLimitResource,
+  type MavlyPlanKey,
+} from '../../../server/entitlements/catalog';
+import { monthlyCreditsForPlan } from '../../../server/credits/allowances';
+import type {
+  AdminCreditAdjustment,
+  AdminPlanAssignmentState,
+} from './adminPlanApi';
+import {
   ADMIN_MAVLY_PLANS,
   PLAN_RANK,
   type AdminUserDetail,
@@ -35,7 +48,35 @@ interface UserTableProps {
   error: string | null;
   onFiltersChange: (filters: AdminUserFilters) => void;
   onRetry: () => void;
-  onChangeUserPlan: (userId: string, nextPlan: MavlyPlanTier) => void;
+  onChangeUserPlan: (
+    userId: string,
+    nextPlan: MavlyPlanTier,
+    options?: {
+      durationDays: 7 | 30 | 90 | null;
+      reason: string;
+      idempotencyKey: string;
+      custom?: {
+        features: string[];
+        creditAllocation: number | null;
+        limits: Record<string, number>;
+      } | null;
+    }
+  ) => Promise<unknown>;
+  onClearUserPlan: (
+    userId: string,
+    reason: string
+  ) => Promise<{ cleared: boolean; effectivePlan: string; planSource: string }>;
+  onAdjustUserCredits: (
+    userId: string,
+    input: {
+      amount: number;
+      category: string;
+      reason: string;
+      reference?: string | null;
+      idempotencyKey: string;
+    }
+  ) => Promise<AdminCreditAdjustment>;
+  onLoadPlanAssignment: (userId: string) => Promise<AdminPlanAssignmentState>;
   onSuspendUser: (userId: string, reason: string) => Promise<AdminUserDetail>;
   onReactivateUser: (userId: string) => Promise<AdminUserDetail>;
   onLoadUserDetail: (userId: string) => Promise<AdminUserDetail>;
@@ -52,6 +93,9 @@ export const UserTable: React.FC<UserTableProps> = ({
   onFiltersChange,
   onRetry,
   onChangeUserPlan,
+  onClearUserPlan,
+  onAdjustUserCredits,
+  onLoadPlanAssignment,
   onSuspendUser,
   onReactivateUser,
   onLoadUserDetail,
@@ -66,6 +110,11 @@ export const UserTable: React.FC<UserTableProps> = ({
 
   const [selectedUserId, setSelectedUserId] = useState<string | null>(null);
   const [selectedDetail, setSelectedDetail] = useState<AdminUserDetail | null>(
+    null
+  );
+  const [planAssignmentState, setPlanAssignmentState] =
+    useState<AdminPlanAssignmentState | null>(null);
+  const [planAssignmentError, setPlanAssignmentError] = useState<string | null>(
     null
   );
   const [detailError, setDetailError] = useState<string | null>(null);
@@ -86,6 +135,30 @@ export const UserTable: React.FC<UserTableProps> = ({
     user: AdminUserRecord;
     nextPlan: MavlyPlanTier;
   } | null>(null);
+  const [planDurationDays, setPlanDurationDays] = useState<7 | 30 | 90 | null>(
+    30
+  );
+  const [planReason, setPlanReason] = useState('');
+  const [planSubmitting, setPlanSubmitting] = useState(false);
+  const [planError, setPlanError] = useState<string | null>(null);
+  const [planCustomFeatures, setPlanCustomFeatures] = useState<string[]>([]);
+  const [planCustomCredits, setPlanCustomCredits] = useState<string>('');
+  const [planCustomLimits, setPlanCustomLimits] = useState<
+    Record<string, string>
+  >({});
+  const [planIdempotencyKey, setPlanIdempotencyKey] = useState('');
+  const [pendingClearPlanConfirm, setPendingClearPlanConfirm] = useState(false);
+  const [clearPlanReason, setClearPlanReason] = useState('');
+  const [clearPlanError, setClearPlanError] = useState<string | null>(null);
+  const [clearPlanSubmitting, setClearPlanSubmitting] = useState(false);
+  const [isAdjustingCredits, setIsAdjustingCredits] = useState(false);
+  const [creditAmount, setCreditAmount] = useState('');
+  const [creditCategory, setCreditCategory] = useState('subscription_allowance');
+  const [creditReason, setCreditReason] = useState('');
+  const [creditReference, setCreditReference] = useState('');
+  const [creditIdempotencyKey, setCreditIdempotencyKey] = useState('');
+  const [creditError, setCreditError] = useState<string | null>(null);
+  const [creditSubmitting, setCreditSubmitting] = useState(false);
 
   const firstFilterSync = useRef(true);
 
@@ -121,6 +194,8 @@ export const UserTable: React.FC<UserTableProps> = ({
     if (!selectedUserId) {
       setSelectedDetail(null);
       setDetailError(null);
+      setPlanAssignmentState(null);
+      setPlanAssignmentError(null);
       return;
     }
 
@@ -146,12 +221,41 @@ export const UserTable: React.FC<UserTableProps> = ({
   }, [selectedUserId, detailRefreshKey, onLoadUserDetail]);
 
   useEffect(() => {
+    if (!selectedUserId) return;
+    let cancelled = false;
+    setPlanAssignmentError(null);
+    onLoadPlanAssignment(selectedUserId)
+      .then((state) => {
+        if (!cancelled) setPlanAssignmentState(state);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setPlanAssignmentState(null);
+        setPlanAssignmentError(
+          err instanceof Error
+            ? err.message
+            : 'The effective plan could not be loaded.'
+        );
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedUserId, detailRefreshKey, onLoadPlanAssignment]);
+
+  useEffect(() => {
     if (!selectedUser) {
       setIsChangingPlan(false);
       return;
     }
-    setDraftPlan(selectedUser.plan);
-  }, [selectedUser]);
+    const effectiveName =
+      planAssignmentState?.userId === selectedUser.id
+        ? planAssignmentState.effectivePlanName
+        : selectedUser.plan;
+    const matchingPlan = ADMIN_MAVLY_PLANS.find(
+      (plan) => plan.id.toLowerCase() === effectiveName.toLowerCase()
+    );
+    setDraftPlan(matchingPlan?.id ?? selectedUser.plan);
+  }, [selectedUser, planAssignmentState]);
 
   // Keep an open drawer in sync when the directory refreshes (for example after
   // a Realtime status change from another admin tab) without issuing a second
@@ -178,13 +282,24 @@ export const UserTable: React.FC<UserTableProps> = ({
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       const busy = pendingStatusAction !== null && statusSubmitting;
-      if (e.key === 'Escape' && !pendingStatusAction && !pendingPlanConfirm && !busy) {
+      if (
+        e.key === 'Escape' &&
+        !pendingStatusAction &&
+        !pendingPlanConfirm &&
+        !pendingClearPlanConfirm &&
+        !busy
+      ) {
         setSelectedUserId(null);
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [pendingStatusAction, pendingPlanConfirm, statusSubmitting]);
+  }, [
+    pendingStatusAction,
+    pendingPlanConfirm,
+    pendingClearPlanConfirm,
+    statusSubmitting,
+  ]);
 
   const clearFilters = () => {
     setSearch('');
@@ -199,12 +314,63 @@ export const UserTable: React.FC<UserTableProps> = ({
     statusFilter !== 'all' ||
     dateFilter !== 'all';
 
+  const currentEffectivePlan =
+    selectedUser && planAssignmentState?.userId === selectedUser.id
+      ? ADMIN_MAVLY_PLANS.find(
+          (plan) =>
+            plan.id.toLowerCase() ===
+            planAssignmentState.effectivePlanName.toLowerCase()
+        )?.id ?? selectedUser.plan
+      : selectedUser?.plan;
+
   const draftDirection =
-    selectedUser && draftPlan !== selectedUser.plan
-      ? PLAN_RANK[draftPlan] > PLAN_RANK[selectedUser.plan]
+    selectedUser && currentEffectivePlan && draftPlan !== currentEffectivePlan
+      ? PLAN_RANK[draftPlan] > PLAN_RANK[currentEffectivePlan]
         ? 'Upgrade'
         : 'Downgrade'
       : null;
+
+  const currentFeatures =
+    !selectedUser
+      ? []
+      : planAssignmentState?.userId === selectedUser.id
+      ? planAssignmentState.effectiveFeatures
+      : selectedUser.plan === 'Free'
+        ? []
+        : selectedUser.plan === 'Custom'
+          ? []
+          : [...PLAN_FEATURES[selectedUser.plan.toLowerCase() as MavlyPlanKey]];
+  const nextFeatures =
+    draftPlan === 'Free'
+      ? []
+      : draftPlan === 'Custom'
+        ? planCustomFeatures
+        : [...PLAN_FEATURES[draftPlan.toLowerCase() as MavlyPlanKey]];
+  const newlyEnabledFeatures = nextFeatures.filter(
+    (feature) => !currentFeatures.includes(feature)
+  );
+  const removedFeatures = currentFeatures.filter(
+    (feature) => !nextFeatures.includes(feature)
+  );
+  const allowanceForDraftPlan = (() => {
+    if (draftPlan === 'Free') {
+      const value = Number(planAssignmentState?.configuredFreeAllowance);
+      return Number.isFinite(value) ? value : 0;
+    }
+    if (draftPlan === 'Custom') {
+      const value = Number(planCustomCredits);
+      return planCustomCredits.trim() && Number.isFinite(value) ? value : null;
+    }
+    const credits = monthlyCreditsForPlan(draftPlan.toLowerCase());
+    return credits === null ? null : Number(credits);
+  })();
+  const currentPeriodConsumed = Number(
+    planAssignmentState?.credits.consumed ?? 0
+  );
+  const nextRemainingAllowance =
+    allowanceForDraftPlan === null
+      ? 'Not configured'
+      : String(Math.max(0, allowanceForDraftPlan - currentPeriodConsumed));
 
   const creditsLabel =
     selectedUser && selectedUser.credits !== null
@@ -258,6 +424,85 @@ export const UserTable: React.FC<UserTableProps> = ({
       );
     } finally {
       setStatusSubmitting(false);
+    }
+  };
+
+  const handleConfirmClearPlan = async () => {
+    if (!selectedUser) return;
+    if (clearPlanReason.trim().length < 3) {
+      setClearPlanError('Enter a reason of at least 3 characters.');
+      return;
+    }
+
+    setClearPlanSubmitting(true);
+    setClearPlanError(null);
+    try {
+      const result = await onClearUserPlan(
+        selectedUser.id,
+        clearPlanReason.trim()
+      );
+      setPendingClearPlanConfirm(false);
+      setClearPlanReason('');
+      setNotice(
+        result.cleared
+          ? `Admin override revoked. Effective access returned to ${result.effectivePlan} (${result.planSource}).`
+          : 'There was no active admin override to revoke.'
+      );
+      setDetailRefreshKey((key) => key + 1);
+    } catch (err) {
+      setClearPlanError(
+        err instanceof Error
+          ? err.message
+          : 'The plan override could not be revoked.'
+      );
+    } finally {
+      setClearPlanSubmitting(false);
+    }
+  };
+
+  const handleConfirmCreditAdjustment = async () => {
+    if (!selectedUser) return;
+    const amount = Number(creditAmount);
+    if (!Number.isSafeInteger(amount) || amount <= 0) {
+      setCreditError('Enter a positive whole-number credit amount.');
+      return;
+    }
+    if (creditReason.trim().length < 3) {
+      setCreditError('Enter a reason of at least 3 characters.');
+      return;
+    }
+    if (!creditIdempotencyKey) {
+      setCreditError('The adjustment request is missing its idempotency key.');
+      return;
+    }
+
+    setCreditSubmitting(true);
+    setCreditError(null);
+    try {
+      await onAdjustUserCredits(selectedUser.id, {
+        amount,
+        category: creditCategory,
+        reason: creditReason.trim(),
+        reference: creditReference.trim() || null,
+        idempotencyKey: creditIdempotencyKey,
+      });
+      setNotice(
+        `Recorded an admin credit correction of ${amount} credits (${creditCategory}). Plan assignment was not changed.`
+      );
+      setIsAdjustingCredits(false);
+      setCreditAmount('');
+      setCreditReason('');
+      setCreditReference('');
+      setCreditIdempotencyKey('');
+      setDetailRefreshKey((key) => key + 1);
+    } catch (err) {
+      setCreditError(
+        err instanceof Error
+          ? err.message
+          : 'The credit correction could not be applied.'
+      );
+    } finally {
+      setCreditSubmitting(false);
     }
   };
 
@@ -658,10 +903,15 @@ export const UserTable: React.FC<UserTableProps> = ({
                   </div>
                   <div>
                     <dt className="text-[11.5px] text-[var(--color-text-muted)]">
-                      Current Plan
+                      Effective Plan
                     </dt>
                     <dd className="mt-0.5 font-semibold text-[var(--color-text-primary)]">
-                      {selectedUser.plan}
+                      {currentEffectivePlan ?? selectedUser.plan}
+                      {planAssignmentState?.planSource === 'admin_grant' && (
+                        <span className="ml-1.5 text-[11px] font-medium text-[var(--color-accent)]">
+                          Admin-granted
+                        </span>
+                      )}
                     </dd>
                   </div>
                   <div>
@@ -699,15 +949,37 @@ export const UserTable: React.FC<UserTableProps> = ({
                 {/* Subscription Details */}
                 <div className="rounded-xl border border-[var(--color-border)] bg-[var(--color-surface-subtle)] p-4">
                   <h3 className="text-[13px] font-semibold text-[var(--color-text-primary)]">
-                    Subscription Details
+                    Entitlement Source
                   </h3>
                   <div className="mt-2.5 space-y-1.5 text-[12.5px] text-[var(--color-text-secondary)]">
+                    {planAssignmentError && (
+                      <p role="alert" className="text-[var(--color-danger)]">
+                        {planAssignmentError}
+                      </p>
+                    )}
                     <p>
-                      Billing cycle:{' '}
+                      Source:{' '}
+                      <span className="font-medium text-[var(--color-text-primary)]">
+                        {planAssignmentState?.planSource === 'admin_grant'
+                          ? 'Admin grant'
+                          : planAssignmentState?.planSource ===
+                              'dodo_subscription'
+                            ? 'Verified Dodo subscription'
+                            : 'Free'}
+                      </span>{' '}
+                      · Paid subscription active:{' '}
+                      <span className="font-medium text-[var(--color-text-primary)]">
+                        {planAssignmentState?.paidSubscriptionActive
+                          ? 'Yes'
+                          : 'No'}
+                      </span>
+                    </p>
+                    <p>
+                      Dodo billing cycle:{' '}
                       <span className="font-medium text-[var(--color-text-primary)]">
                         {selectedUser.billingCycle}
-                      </span>{' '}
-                      · Currency:{' '}
+                      </span>
+                      {' · '}Currency:{' '}
                       <span className="font-medium text-[var(--color-text-primary)]">
                         {selectedUser.billingCurrency}
                       </span>
@@ -715,6 +987,14 @@ export const UserTable: React.FC<UserTableProps> = ({
                     <p className="text-[var(--color-text-muted)]">
                       {selectedUser.renewalLabel}
                     </p>
+                    {planAssignmentState?.assignment?.expiresAt && (
+                      <p>
+                        Admin assignment expires:{' '}
+                        {new Date(
+                          planAssignmentState.assignment.expiresAt
+                        ).toLocaleString()}
+                      </p>
+                    )}
                   </div>
                 </div>
 
@@ -731,16 +1011,47 @@ export const UserTable: React.FC<UserTableProps> = ({
                       </p>
                     </div>
                     {!isChangingPlan && (
-                      <MavlyButton
-                        variant="secondary"
-                        size="sm"
-                        onClick={() => {
-                          setDraftPlan(selectedUser.plan);
-                          setIsChangingPlan(true);
-                        }}
-                      >
-                        Change Plan
-                      </MavlyButton>
+                      <div className="flex flex-wrap gap-2">
+                        <MavlyButton
+                          variant="secondary"
+                          size="sm"
+                          onClick={() => {
+                            setDraftPlan(
+                              currentEffectivePlan ?? selectedUser.plan
+                            );
+                            setPlanCustomFeatures(
+                              planAssignmentState?.assignment?.features ?? []
+                            );
+                            setPlanCustomCredits(
+                              planAssignmentState?.assignment?.monthlyCredits ??
+                                ''
+                            );
+                            setPlanCustomLimits(
+                              Object.fromEntries(
+                                Object.entries(
+                                  planAssignmentState?.assignment?.limits ?? {}
+                                ).map(([key, value]) => [key, String(value)])
+                              )
+                            );
+                            setIsChangingPlan(true);
+                          }}
+                        >
+                          Change Plan
+                        </MavlyButton>
+                        {planAssignmentState?.assignment?.active && (
+                          <MavlyButton
+                            variant="secondary"
+                            size="sm"
+                            onClick={() => {
+                              setClearPlanReason('');
+                              setClearPlanError(null);
+                              setPendingClearPlanConfirm(true);
+                            }}
+                          >
+                            Revoke Override
+                          </MavlyButton>
+                        )}
+                      </div>
                     )}
                   </div>
 
@@ -748,13 +1059,37 @@ export const UserTable: React.FC<UserTableProps> = ({
                     <div className="mt-4 space-y-3 rounded-xl border border-[var(--color-border)] bg-[var(--color-surface-subtle)] p-4">
                       <div className="grid grid-cols-1 gap-2">
                         {ADMIN_MAVLY_PLANS.map((planOption) => {
-                          const isCurrent = selectedUser.plan === planOption.id;
+                          const isCurrent =
+                            currentEffectivePlan === planOption.id;
                           const isSelected = draftPlan === planOption.id;
                           return (
                             <button
                               key={planOption.id}
                               type="button"
-                              onClick={() => setDraftPlan(planOption.id)}
+                              onClick={() => {
+                                setDraftPlan(planOption.id);
+                                if (planOption.id === 'Custom') {
+                                  setPlanCustomFeatures(
+                                    planAssignmentState?.assignment?.features ??
+                                      []
+                                  );
+                                  setPlanCustomCredits(
+                                    planAssignmentState?.assignment
+                                      ?.monthlyCredits ?? ''
+                                  );
+                                  setPlanCustomLimits(
+                                    Object.fromEntries(
+                                      Object.entries(
+                                        planAssignmentState?.assignment
+                                          ?.limits ?? {}
+                                      ).map(([key, value]) => [
+                                        key,
+                                        String(value),
+                                      ])
+                                    )
+                                  );
+                                }
+                              }}
                               className={`flex cursor-pointer items-center justify-between rounded-lg border px-3 py-2.5 text-left transition-colors duration-150 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)] ${
                                 isSelected
                                   ? 'border-[var(--color-accent)] bg-[var(--color-surface-elevated)]'
@@ -784,7 +1119,126 @@ export const UserTable: React.FC<UserTableProps> = ({
                         })}
                       </div>
 
-                      {draftPlan !== selectedUser.plan && (
+                      <div className="rounded-lg border border-[var(--color-divider)] bg-[var(--color-surface)] px-3 py-2.5">
+                        <p className="text-[11px] font-medium uppercase tracking-[0.06em] text-[var(--color-text-muted)]">
+                          Access duration
+                        </p>
+                        <div className="mt-2 flex flex-wrap gap-1.5">
+                          {([
+                            { id: 7, label: '7 days' },
+                            { id: 30, label: '30 days' },
+                            { id: 90, label: '90 days' },
+                            { id: null, label: 'Until revoked' },
+                          ] as const).map((option) => {
+                            const isSelected =
+                              planDurationDays === option.id;
+                            return (
+                              <button
+                                key={option.label}
+                                type="button"
+                                onClick={() =>
+                                  setPlanDurationDays(option.id)
+                                }
+                                className={`cursor-pointer rounded-md border px-2.5 py-1 text-[11.5px] font-medium transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)] ${
+                                  isSelected
+                                    ? 'border-[var(--color-accent)] bg-[var(--color-accent-tint)] text-[var(--color-text-primary)]'
+                                    : 'border-[var(--color-divider)] text-[var(--color-text-muted)] hover:text-[var(--color-text-primary)]'
+                                }`}
+                              >
+                                {option.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                        <p className="mt-1.5 text-[11px] text-[var(--color-text-muted)]">
+                          {planDurationDays === null
+                            ? 'Permanent grant — an administrator must revoke it.'
+                            : `Expires ${planDurationDays} days from now, at server time (UTC).`}
+                        </p>
+                      </div>
+
+                      {draftPlan === 'Custom' && (
+                        <div className="space-y-2 rounded-lg border border-[var(--color-divider)] bg-[var(--color-surface)] px-3 py-2.5">
+                          <p className="text-[11px] font-medium uppercase tracking-[0.06em] text-[var(--color-text-muted)]">
+                            Custom configuration
+                          </p>
+                          <p className="text-[11px] text-[var(--color-text-muted)]">
+                            Custom never means unlimited. Only the features
+                            selected here are enabled.
+                          </p>
+                          <label className="block text-[11.5px] text-[var(--color-text-secondary)]">
+                            Monthly credit allowance
+                            <input
+                              type="number"
+                              min={0}
+                              value={planCustomCredits}
+                              onChange={(event) =>
+                                setPlanCustomCredits(event.target.value)
+                              }
+                              placeholder="Administrator-configured"
+                              className="mt-1 w-full rounded-md border border-[var(--color-divider)] bg-[var(--color-surface-elevated)] px-2.5 py-1.5 text-[12.5px] text-[var(--color-text-primary)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)]"
+                            />
+                          </label>
+                          <fieldset>
+                            <legend className="text-[11.5px] text-[var(--color-text-secondary)]">
+                              Explicit features
+                            </legend>
+                            <div className="mt-1 grid max-h-40 grid-cols-1 gap-1 overflow-y-auto sm:grid-cols-2">
+                              {MAVLY_FEATURES.map((feature) => (
+                                <label
+                                  key={feature}
+                                  className="flex items-start gap-2 text-[11px] text-[var(--color-text-secondary)]"
+                                >
+                                  <input
+                                    type="checkbox"
+                                    checked={planCustomFeatures.includes(feature)}
+                                    onChange={(event) =>
+                                      setPlanCustomFeatures((current) =>
+                                        event.target.checked
+                                          ? [...current, feature]
+                                          : current.filter(
+                                              (item) => item !== feature
+                                            )
+                                      )
+                                    }
+                                    className="mt-0.5 accent-[var(--color-accent)]"
+                                  />
+                                  <span>{feature}</span>
+                                </label>
+                              ))}
+                            </div>
+                          </fieldset>
+                          <fieldset>
+                            <legend className="text-[11.5px] text-[var(--color-text-secondary)]">
+                              Explicit limits (blank means not configured)
+                            </legend>
+                            <div className="mt-1 grid grid-cols-1 gap-2 sm:grid-cols-2">
+                              {LIMIT_RESOURCES.map((resource) => (
+                                <label
+                                  key={resource}
+                                  className="text-[11px] text-[var(--color-text-secondary)]"
+                                >
+                                  {resource.replaceAll('_', ' ')}
+                                  <input
+                                    type="number"
+                                    min={0}
+                                    value={planCustomLimits[resource] ?? ''}
+                                    onChange={(event) =>
+                                      setPlanCustomLimits((current) => ({
+                                        ...current,
+                                        [resource]: event.target.value,
+                                      }))
+                                    }
+                                    className="mt-1 w-full rounded-md border border-[var(--color-divider)] bg-[var(--color-surface-elevated)] px-2.5 py-1.5 text-[12px] text-[var(--color-text-primary)]"
+                                  />
+                                </label>
+                              ))}
+                            </div>
+                          </fieldset>
+                        </div>
+                      )}
+
+                      {draftPlan !== currentEffectivePlan && (
                         <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--color-accent)]/25 bg-[var(--color-accent-tint)] px-3 py-2 text-[12px] text-[var(--color-text-primary)]">
                           <span className="inline-flex items-center gap-1.5 font-medium">
                             {draftDirection === 'Upgrade' ? (
@@ -792,10 +1246,77 @@ export const UserTable: React.FC<UserTableProps> = ({
                             ) : (
                               <ArrowDownRight className="h-3.5 w-3.5 text-[var(--color-warning)]" />
                             )}
-                            {draftDirection}: {selectedUser.plan} → {draftPlan}
+                            {draftDirection}: {currentEffectivePlan} → {draftPlan}
                           </span>
                           <span className="text-[var(--color-text-muted)]">Preview only</span>
                         </div>
+                      )}
+
+                      <div className="space-y-2 rounded-lg border border-[var(--color-divider)] bg-[var(--color-surface)] px-3 py-2.5 text-[11.5px]">
+                        <p className="font-semibold text-[var(--color-text-primary)]">
+                          Assignment preview
+                        </p>
+                        <p className="text-[var(--color-text-secondary)]">
+                          Current: {currentEffectivePlan ?? selectedUser.plan} ·{' '}
+                          {planAssignmentState?.planSource === 'admin_grant'
+                            ? 'Admin grant'
+                            : planAssignmentState?.planSource ===
+                                'dodo_subscription'
+                              ? 'Verified Dodo subscription'
+                              : 'Free'}
+                          {' → '}New: {draftPlan} · Admin grant
+                        </p>
+                        <p className="text-[var(--color-text-secondary)]">
+                          Newly enabled:{' '}
+                          {newlyEnabledFeatures.length
+                            ? newlyEnabledFeatures.join(', ')
+                            : 'None'}
+                        </p>
+                        <p className="text-[var(--color-text-secondary)]">
+                          Removed:{' '}
+                          {removedFeatures.length
+                            ? removedFeatures.join(', ')
+                            : 'None'}
+                        </p>
+                        <p className="text-[var(--color-text-secondary)]">
+                          Monthly allowance:{' '}
+                          {allowanceForDraftPlan === null
+                            ? 'Not configured'
+                            : `${allowanceForDraftPlan} credits`}
+                          {' · '}Current remaining plan allowance:{' '}
+                          {planAssignmentState?.credits.remaining ?? '0'}
+                          {' · '}New remaining allowance:{' '}
+                          {nextRemainingAllowance}
+                        </p>
+                        <p className="text-[var(--color-text-secondary)]">
+                          Current total balance: {creditsLabel} · Paid
+                          subscription active:{' '}
+                          {planAssignmentState?.paidSubscriptionActive
+                            ? 'Yes'
+                            : 'No'}
+                        </p>
+                        <p className="text-[var(--color-text-secondary)]">
+                          Duration:{' '}
+                          {planDurationDays === null
+                            ? 'Until revoked'
+                            : `${planDurationDays} days`} · Expires:{' '}
+                          {planDurationDays === null
+                            ? 'Never'
+                            : new Date(
+                                Date.now() +
+                                  planDurationDays * 24 * 60 * 60 * 1000
+                              ).toLocaleString()}
+                        </p>
+                      </div>
+                      {planAssignmentState?.paidSubscriptionActive && (
+                        <p
+                          role="note"
+                          className="rounded-lg border border-[var(--color-warning-border)] bg-[var(--color-warning-bg)] px-3 py-2 text-[11.5px] leading-[1.45] text-[var(--color-warning)]"
+                        >
+                          This user has an active Dodo subscription. The admin
+                          override changes Mavly feature access only; it will
+                          not cancel or change Dodo billing.
+                        </p>
                       )}
 
                       <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
@@ -809,15 +1330,172 @@ export const UserTable: React.FC<UserTableProps> = ({
                         <MavlyButton
                           variant="primary"
                           size="sm"
-                          disabled={draftPlan === selectedUser.plan}
+                          disabled={
+                            (draftPlan === currentEffectivePlan &&
+                              draftPlan !== 'Custom') ||
+                            (draftPlan === 'Custom' &&
+                              allowanceForDraftPlan === null)
+                          }
                           onClick={() =>
-                            setPendingPlanConfirm({
-                              user: selectedUser,
-                              nextPlan: draftPlan,
-                            })
+                            {
+                              setPlanIdempotencyKey(crypto.randomUUID());
+                              setPendingPlanConfirm({
+                                user: selectedUser,
+                                nextPlan: draftPlan,
+                              });
+                            }
                           }
                         >
                           Review Change
+                        </MavlyButton>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {planAssignmentState?.history.length ? (
+                  <div className="border-t border-[var(--color-divider)] pt-5">
+                    <h3 className="text-[14px] font-semibold text-[var(--color-text-primary)]">
+                      Plan Assignment History
+                    </h3>
+                    <div className="mt-2 space-y-2">
+                      {planAssignmentState.history.slice(0, 5).map((entry) => (
+                        <div
+                          key={entry.id}
+                          className="rounded-lg border border-[var(--color-divider)] bg-[var(--color-surface-subtle)] px-3 py-2 text-[11.5px]"
+                        >
+                          <p className="font-medium text-[var(--color-text-primary)]">
+                            {entry.previousPlan ?? 'Free'} → {entry.newPlan} ·{' '}
+                            {entry.newSource}
+                          </p>
+                          <p className="mt-0.5 text-[var(--color-text-muted)]">
+                            {new Date(entry.createdAt).toLocaleString()} ·{' '}
+                            {entry.reason}
+                          </p>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                ) : null}
+
+                <div className="border-t border-[var(--color-divider)] pt-5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-[14px] font-semibold text-[var(--color-text-primary)]">
+                        Adjust User Credits
+                      </h3>
+                      <p className="mt-0.5 text-[12px] text-[var(--color-text-muted)]">
+                        Verify the original payment or event first. This
+                        correction never changes the assigned plan.
+                      </p>
+                    </div>
+                    {!isAdjustingCredits && (
+                      <MavlyButton
+                        variant="secondary"
+                        size="sm"
+                        onClick={() => {
+                          setCreditAmount('');
+                          setCreditReason('');
+                          setCreditReference('');
+                          setCreditError(null);
+                          setCreditIdempotencyKey(crypto.randomUUID());
+                          setIsAdjustingCredits(true);
+                        }}
+                      >
+                        Adjust User Credits
+                      </MavlyButton>
+                    )}
+                  </div>
+                  {isAdjustingCredits && (
+                    <div className="mt-3 space-y-3 rounded-xl border border-[var(--color-border)] bg-[var(--color-surface-subtle)] p-4">
+                      <label className="block text-[11.5px] text-[var(--color-text-secondary)]">
+                        Exact credit amount
+                        <input
+                          type="number"
+                          min={1}
+                          step={1}
+                          value={creditAmount}
+                          onChange={(event) =>
+                            setCreditAmount(event.target.value)
+                          }
+                          className="mt-1 w-full rounded-md border border-[var(--color-divider)] bg-[var(--color-surface)] px-2.5 py-1.5 text-[12.5px] text-[var(--color-text-primary)]"
+                        />
+                      </label>
+                      <label className="block text-[11.5px] text-[var(--color-text-secondary)]">
+                        Credit category
+                        <select
+                          value={creditCategory}
+                          onChange={(event) =>
+                            setCreditCategory(event.target.value)
+                          }
+                          className="mt-1 w-full rounded-md border border-[var(--color-divider)] bg-[var(--color-surface)] px-2.5 py-1.5 text-[12.5px] text-[var(--color-text-primary)]"
+                        >
+                          <option value="subscription_allowance">
+                            Subscription allowance correction
+                          </option>
+                          <option value="purchased_credit">
+                            Purchased credit correction
+                          </option>
+                          <option value="referral_reward">
+                            Referral reward correction
+                          </option>
+                          <option value="manual_compensation">
+                            Manual compensation
+                          </option>
+                        </select>
+                      </label>
+                      <label className="block text-[11.5px] text-[var(--color-text-secondary)]">
+                        Related payment/event reference (when applicable)
+                        <input
+                          type="text"
+                          maxLength={200}
+                          value={creditReference}
+                          onChange={(event) =>
+                            setCreditReference(event.target.value)
+                          }
+                          className="mt-1 w-full rounded-md border border-[var(--color-divider)] bg-[var(--color-surface)] px-2.5 py-1.5 text-[12.5px] text-[var(--color-text-primary)]"
+                        />
+                      </label>
+                      <label className="block text-[11.5px] text-[var(--color-text-secondary)]">
+                        Mandatory reason
+                        <textarea
+                          rows={2}
+                          maxLength={500}
+                          value={creditReason}
+                          onChange={(event) =>
+                            setCreditReason(event.target.value)
+                          }
+                          className="mt-1 w-full resize-none rounded-md border border-[var(--color-divider)] bg-[var(--color-surface)] px-2.5 py-1.5 text-[12.5px] text-[var(--color-text-primary)]"
+                        />
+                      </label>
+                      {creditError && (
+                        <p role="alert" className="text-[12px] text-[var(--color-danger)]">
+                          {creditError}
+                        </p>
+                      )}
+                      <div className="flex justify-end gap-2">
+                        <MavlyButton
+                          variant="secondary"
+                          size="sm"
+                          disabled={creditSubmitting}
+                          onClick={() => setIsAdjustingCredits(false)}
+                        >
+                          Cancel
+                        </MavlyButton>
+                        <MavlyButton
+                          variant="primary"
+                          size="sm"
+                          disabled={
+                            creditSubmitting ||
+                            !Number.isSafeInteger(Number(creditAmount)) ||
+                            Number(creditAmount) <= 0 ||
+                            creditReason.trim().length < 3
+                          }
+                          onClick={() => void handleConfirmCreditAdjustment()}
+                        >
+                          {creditSubmitting
+                            ? 'Applying…'
+                            : 'Record Credit Correction'}
                         </MavlyButton>
                       </div>
                     </div>
@@ -880,7 +1558,9 @@ export const UserTable: React.FC<UserTableProps> = ({
           pendingPlanConfirm
             ? `${
                 PLAN_RANK[pendingPlanConfirm.nextPlan] >
-                PLAN_RANK[pendingPlanConfirm.user.plan]
+                  PLAN_RANK[
+                    currentEffectivePlan ?? pendingPlanConfirm.user.plan
+                  ]
                   ? 'Upgrade'
                   : 'Downgrade'
             } Plan for ${pendingPlanConfirm.user.name || pendingPlanConfirm.user.email}?`
@@ -888,30 +1568,134 @@ export const UserTable: React.FC<UserTableProps> = ({
         }
         description={
           pendingPlanConfirm
-            ? `Change the plan preview from ${pendingPlanConfirm.user.plan} to ${pendingPlanConfirm.nextPlan} for ${pendingPlanConfirm.user.email}.`
+            ? `Assign ${pendingPlanConfirm.nextPlan} to ${pendingPlanConfirm.user.email} for ${
+                planDurationDays === null
+                  ? 'a permanent grant until manually revoked'
+                  : `${planDurationDays} days`
+              }. This is an administrator grant, not a payment. ${
+                planAssignmentState?.paidSubscriptionActive
+                  ? 'The user has an active Dodo subscription, which will remain unchanged and continue billing normally.'
+                  : 'No Dodo subscription or payment will be created.'
+              }`
             : ''
         }
-        confirmLabel="Apply Preview"
-        demoNotice="Plan assignment is not connected to billing yet. This preview does not change the real subscription or charge the account."
-        onCancel={() => setPendingPlanConfirm(null)}
-        onConfirm={() => {
-          if (!pendingPlanConfirm) return;
-          const { user, nextPlan } = pendingPlanConfirm;
-          onChangeUserPlan(user.id, nextPlan);
-          setSelectedDetail((previous) =>
-            previous
-              ? {
-                  ...previous,
-                  user: { ...previous.user, plan: nextPlan },
-                }
-              : previous
-          );
-          setNotice(
-            `Plan preview only — no billing or subscription change was applied for ${user.name || user.email}.`
-          );
-          setPendingPlanConfirm(null);
-          setIsChangingPlan(false);
+        tone={
+          pendingPlanConfirm &&
+          (planDurationDays === null ||
+            planAssignmentState?.paidSubscriptionActive)
+            ? 'warning'
+            : 'neutral'
+        }
+        confirmLabel="Confirm Plan Assignment"
+        demoNotice="Recorded as an admin grant. The plan's real features and monthly credit allowance apply immediately, and the change is auditable and reversible."
+        reasonField={{
+          value: planReason,
+          onChange: (value) => {
+            setPlanReason(value);
+            setPlanError(null);
+          },
+          label: 'Reason for plan assignment',
+          placeholder: 'Explain why this Mavly plan access is being granted.',
+          error: planError,
+          disabled: planSubmitting,
         }}
+        busy={planSubmitting}
+        confirmDisabled={planReason.trim().length < 3}
+        onCancel={() => {
+          if (planSubmitting) return;
+          setPendingPlanConfirm(null);
+          setPlanError(null);
+        }}
+        onConfirm={() => {
+          void (async () => {
+            if (!pendingPlanConfirm) return;
+            const { user, nextPlan } = pendingPlanConfirm;
+            setPlanSubmitting(true);
+            setPlanError(null);
+            try {
+              await onChangeUserPlan(user.id, nextPlan, {
+                durationDays: planDurationDays,
+                reason: planReason.trim(),
+                idempotencyKey: planIdempotencyKey,
+                custom:
+                  nextPlan === 'Custom'
+                    ? {
+                        features: planCustomFeatures,
+                        creditAllocation:
+                          planCustomCredits.trim() === ''
+                            ? null
+                            : Number(planCustomCredits.trim()),
+                        limits: Object.fromEntries(
+                          Object.entries(planCustomLimits)
+                            .filter(([, value]) => value.trim() !== '')
+                            .map(([resource, value]) => [
+                              resource,
+                              Number(value),
+                            ])
+                        ),
+                      }
+                    : null,
+              });
+              setSelectedDetail((previous) =>
+                previous
+                  ? {
+                      ...previous,
+                      user: { ...previous.user, plan: nextPlan },
+                    }
+                  : previous
+              );
+              setNotice(
+                `Admin-granted ${nextPlan} for ${user.name || user.email}. The plan's features and monthly credit allowance are active. No payment was taken and the Dodo subscription is unchanged.`
+              );
+              setPendingPlanConfirm(null);
+              setPlanReason('');
+              setPlanIdempotencyKey('');
+              setIsChangingPlan(false);
+              setDetailRefreshKey((key) => key + 1);
+            } catch (err) {
+              setPlanError(
+                err instanceof Error && err.message
+                  ? err.message
+                  : 'The plan assignment could not be applied.'
+              );
+            } finally {
+              setPlanSubmitting(false);
+            }
+          })();
+        }}
+      />
+
+      <ConfirmationDialog
+        open={pendingClearPlanConfirm}
+        title="Revoke Admin Plan Override?"
+        description={
+          selectedUser
+            ? `Revoke the active admin grant for ${selectedUser.email}. Effective access will return to the verified Dodo subscription or Free plan; billing records are not changed.`
+            : 'Revoke the active administrator plan assignment.'
+        }
+        confirmLabel="Revoke Override"
+        tone="warning"
+        demoNotice="The assignment remains in permanent history. Any allowance reconciliation is recorded in the immutable credit ledger."
+        errorMessage={clearPlanError}
+        reasonField={{
+          value: clearPlanReason,
+          onChange: (value) => {
+            setClearPlanReason(value);
+            setClearPlanError(null);
+          },
+          label: 'Reason for revocation',
+          placeholder: 'Explain why this override is being revoked.',
+          error: null,
+          disabled: clearPlanSubmitting,
+        }}
+        busy={clearPlanSubmitting}
+        confirmDisabled={clearPlanReason.trim().length < 3}
+        onCancel={() => {
+          if (clearPlanSubmitting) return;
+          setPendingClearPlanConfirm(false);
+          setClearPlanError(null);
+        }}
+        onConfirm={() => void handleConfirmClearPlan()}
       />
 
       {/* Account Status Confirmation Dialog */}

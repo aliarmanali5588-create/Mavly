@@ -36,6 +36,7 @@ function entitlements(
     limits: {},
     configuredLimits: [],
     subscriptionCredits: '0',
+    adminPlanCredits: '0',
     purchasedCredits: '0',
     availableCredits: '0',
     customCreditAllocation: null,
