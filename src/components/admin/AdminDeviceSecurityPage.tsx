@@ -304,26 +304,39 @@ export const AdminDeviceSecurityPage: React.FC = () => {
             Recent security events
           </h3>
           <div className="divide-y divide-[var(--color-border)]">
-            {(data?.events ?? []).slice(0, 20).map((entry) => (
-              <div key={entry.id} className="flex items-start justify-between gap-3 px-4 py-3">
-                <div className="min-w-0">
-                  <p className="break-words text-[11.5px] font-medium text-[var(--color-text-primary)]">
-                    {entry.eventType.replaceAll('_', ' ')}
-                  </p>
-                  <p className="mt-1 text-[10.5px] text-[var(--color-text-muted)]">
-                    Device {displayId(entry.deviceId)} · User {displayId(entry.userId)} · Risk {entry.riskScore}
-                  </p>
-                  <p className="mt-1 text-[10px] text-[var(--color-text-muted)]">
-                    {formatTime(entry.createdAt)}
-                  </p>
+            {(data?.events ?? []).slice(0, 20).map((entry) => {
+              const categories = Array.isArray(entry.details.categories)
+                ? entry.details.categories.filter(
+                    (category): category is string =>
+                      typeof category === 'string'
+                  )
+                : [];
+              return (
+                <div key={entry.id} className="flex items-start justify-between gap-3 px-4 py-3">
+                  <div className="min-w-0">
+                    <p className="break-words text-[11.5px] font-medium text-[var(--color-text-primary)]">
+                      {entry.eventType.replaceAll('_', ' ')}
+                    </p>
+                    <p className="mt-1 text-[10.5px] text-[var(--color-text-muted)]">
+                      Device {displayId(entry.deviceId)} · User {displayId(entry.userId)} · Risk {entry.riskScore}
+                    </p>
+                    {categories.length > 0 && (
+                      <p className="mt-1 text-[10.5px] text-[var(--color-warning)]">
+                        IP signals: {categories.join(', ')}
+                      </p>
+                    )}
+                    <p className="mt-1 text-[10px] text-[var(--color-text-muted)]">
+                      {formatTime(entry.createdAt)}
+                    </p>
+                  </div>
+                  <span
+                    className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-medium capitalize ${severityClass(entry.severity)}`}
+                  >
+                    {entry.severity}
+                  </span>
                 </div>
-                <span
-                  className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-medium capitalize ${severityClass(entry.severity)}`}
-                >
-                  {entry.severity}
-                </span>
-              </div>
-            ))}
+              );
+            })}
             {!loading && !data?.events.length && (
               <p className="px-4 py-6 text-center text-[11.5px] text-[var(--color-text-muted)]">
                 No security events recorded.

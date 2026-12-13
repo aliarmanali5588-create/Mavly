@@ -1,10 +1,27 @@
 "use client";
 
-import Lottie from "lottie-react";
+import * as LottieReact from "lottie-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { LottieRefCurrentProps } from "lottie-react";
 import { cn } from "./utils/cn";
 import { spiralFastData, spiralSlowData } from "./spiral-loader-data";
+
+// `lottie-react` ships a default export, but depending on how the bundler
+// resolves its CJS/UMD build the module can arrive as a namespace object
+// (or a double-wrapped { default } object). Resolve the actual component so
+// <Lottie /> is never rendered as a plain object (React error #130).
+type LottieComponent = React.ComponentType<Record<string, unknown>>;
+
+function resolveLottie(): LottieComponent | null {
+  const mod = LottieReact as unknown as Record<string, unknown>;
+  const candidates = [mod.default, mod.Lottie, (mod.default as Record<string, unknown> | undefined)?.default];
+  for (const candidate of candidates) {
+    if (typeof candidate === "function") return candidate as LottieComponent;
+  }
+  return null;
+}
+
+const Lottie = resolveLottie();
 
 const FAST_REPEATS = 4;
 const SLOW_REPEATS = 2;
@@ -79,6 +96,22 @@ export function SpiralLoader({ size = 16, className }: SpiralLoaderProps) {
 
   if (!isMounted) return null;
   const needsInvert = !isDark;
+
+  // If the Lottie component could not be resolved, fall back to a CSS spinner
+  // rather than rendering an invalid element type.
+  if (!Lottie) {
+    return (
+      <div
+        className={cn("relative shrink-0", className)}
+        style={{ width: size, height: size }}
+      >
+        <div
+          className="h-full w-full animate-spin rounded-full border-2 border-current border-t-transparent opacity-60"
+          aria-hidden="true"
+        />
+      </div>
+    );
+  }
 
   return (
     <div

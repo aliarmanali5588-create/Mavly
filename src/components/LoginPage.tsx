@@ -144,14 +144,11 @@ export const LoginPage: React.FC<LoginPageProps> = ({
       const precheck = await precheckDeviceEligibility({
         authProvider: provider,
       });
-      if (!precheck.allowed && precheck.errorCode === 'RATE_LIMITED') {
-        oauthInFlightRef.current = false;
-        setAuthError(
-          precheck.errorMessage ??
-            'Too many sign-in attempts. Please try again later.'
+      if (!precheck.allowed && precheck.errorCode) {
+        console.info(
+          '[device-security] signup precheck deferred to the Supabase creation gate:',
+          precheck.errorCode
         );
-        setPendingProvider(null);
-        return;
       }
 
       const { error } = await signInWithOAuth(provider, { next: nextPath });

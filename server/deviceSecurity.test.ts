@@ -6,7 +6,9 @@ import type { ServerConfig } from './config.ts';
 import {
   assessRiskSignals,
   hmacHash,
+  lookupIpIntelligence,
   normalizeDeviceSignals,
+  verifySignupChallengeProof,
   verifyStandardWebhookSignature,
 } from './deviceSecurity.ts';
 
@@ -98,6 +100,50 @@ test('email identifiers are HMACed with the server secret', () => {
   );
 });
 
+test('IPinfo privacy results classify VPN, proxy, Tor, and datacenter signals', async () => {
+  const result = await lookupIpIntelligence(
+    '203.0.113.8',
+    'test-token',
+    async (input) => {
+      assert.match(String(input), /\/203\.0\.113\.8\/privacy\?/);
+      return new Response(
+        JSON.stringify({
+          vpn: true,
+          proxy: true,
+          tor: false,
+          relay: false,
+          hosting: true,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+  );
+  assert.deepEqual(result, {
+    provider: 'ipinfo',
+    categories: ['vpn', 'proxy', 'datacenter'],
+  });
+});
+
+test('an unavailable IP intelligence provider fails without classifying the IP', async () => {
+  await assert.rejects(
+    lookupIpIntelligence('203.0.113.8', 'test-token', async () => {
+      return new Response('provider offline', { status: 503 });
+    }),
+    { name: 'IpIntelligenceUnavailableError' }
+  );
+});
+
+test('temporary signup proof-of-work checks the nonce and configured difficulty', () => {
+  const nonce = 'a'.repeat(64);
+  let validCounter = 0;
+  while (!verifySignupChallengeProof(nonce, validCounter, 8)) validCounter += 1;
+  let invalidCounter = validCounter + 1;
+  while (verifySignupChallengeProof(nonce, invalidCounter, 8)) invalidCounter += 1;
+  assert.equal(verifySignupChallengeProof(nonce, validCounter, 8), true);
+  assert.equal(verifySignupChallengeProof(nonce, invalidCounter, 8), false);
+  assert.equal(verifySignupChallengeProof('invalid', validCounter, 8), false);
+});
+
 test('the Supabase auth hook endpoint rejects unsigned requests before RPC access', async () => {
   const serverConfig: ServerConfig = {
     port: 0,
@@ -109,6 +155,7 @@ test('the Supabase auth hook endpoint rejects unsigned requests before RPC acces
     supabaseAnonKey: '',
     supabaseServiceRoleKey: '',
     supabaseAuthHookSecret: 'v1,whsec_dGVzdC1zdGFuZGFyZC13ZWJob29rLXNlY3JldA==',
+    ipInfoToken: '',
   };
   const server = createApiApp(serverConfig).listen(0);
   await new Promise<void>((resolve) => server.once('listening', resolve));

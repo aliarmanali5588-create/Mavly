@@ -1,17 +1,30 @@
+import { randomBytes } from 'node:crypto';
 import { Router, type Request, type Response } from 'express';
 import { createClient } from '@supabase/supabase-js';
 import type { ServerConfig } from '../config.ts';
 import {
   claimDeviceSignup,
+  completeDeviceSignupChallenge,
   DeviceSecurityUnavailableError,
+  getClientIpAddress,
   getClientIpHash,
   getUserAgentFamily,
   hashAuthHookIp,
+  hmacHash,
+  IpIntelligenceUnavailableError,
+  lookupIpIntelligence,
   normalizeDeviceSignals,
+  recordDeviceIpIntelligence,
+  recordFailedDeviceSignupChallenge,
   recordDeviceLogin,
+  recordUserIpIntelligence,
   reserveDeviceSignup,
   releaseDeviceSignup,
   resolveOrIssueDeviceToken,
+  scoreIpIntelligenceCategories,
+  SIGNUP_CHALLENGE_DIFFICULTY_BITS,
+  SIGNUP_CHALLENGE_TTL_SECONDS,
+  verifySignupChallengeProof,
   verifyStandardWebhookSignature,
 } from '../deviceSecurity.ts';
 import {
@@ -85,6 +98,74 @@ interface AuthHookEvent {
 
 interface RawBodyRequest extends Request {
   rawBody?: Buffer;
+}
+
+async function assessSignupIp(params: {
+  req: Request;
+  config: ServerConfig;
+  deviceId: string;
+  reservationId: string;
+  tokenHash: string;
+}): Promise<{
+  riskScore: number;
+  challengeRequired: boolean;
+  challengePassed: boolean;
+  challengeNonce: string;
+}> {
+  const ipAddress = getClientIpAddress(params.req);
+  const ipHash = getClientIpHash(params.req, params.config);
+  if (!ipAddress || !ipHash) {
+    throw new DeviceSecurityUnavailableError(
+      'A trusted network address is unavailable for verification.'
+    );
+  }
+
+  let intelligence;
+  try {
+    intelligence = await lookupIpIntelligence(
+      ipAddress,
+      params.config.ipInfoToken
+    );
+  } catch (error) {
+    if (!(error instanceof IpIntelligenceUnavailableError)) throw error;
+    await recordDeviceIpIntelligence({
+      config: params.config,
+      deviceId: params.deviceId,
+      reservationId: params.reservationId,
+      tokenHash: params.tokenHash,
+      ipHash,
+      status: 'unavailable',
+      categories: [],
+      challengeHash: null,
+    });
+    await releaseDeviceSignup({
+      config: params.config,
+      reservationId: params.reservationId,
+      tokenHash: params.tokenHash,
+      ipHash,
+    });
+    throw error;
+  }
+
+  const challengeNonce = randomBytes(32).toString('hex');
+  const challengeHash = hmacHash(
+    params.config.hmacSecret,
+    `signup-challenge:${challengeNonce}`
+  );
+  const assessment = await recordDeviceIpIntelligence({
+    config: params.config,
+    deviceId: params.deviceId,
+    reservationId: params.reservationId,
+    tokenHash: params.tokenHash,
+    ipHash,
+    status: 'available',
+    categories: intelligence.categories,
+    challengeHash,
+  });
+  return {
+    ...assessment,
+    challengeNonce,
+  };
 }
 
 export function createDeviceSecurityRouter(config: ServerConfig): Router {
@@ -227,6 +308,32 @@ export function createDeviceSecurityRouter(config: ServerConfig): Router {
         return;
       }
 
+      if (!decision.deviceId || !decision.reservationId) {
+        throw new DeviceSecurityUnavailableError(
+          'A persistent signup reservation could not be established.'
+        );
+      }
+
+      let ipAssessment;
+      try {
+        ipAssessment = await assessSignupIp({
+          req,
+          config,
+          deviceId: decision.deviceId,
+          reservationId: decision.reservationId,
+          tokenHash,
+        });
+      } catch (error) {
+        if (!(error instanceof IpIntelligenceUnavailableError)) throw error;
+        sendSecurityError(
+          res,
+          503,
+          'IP_INTELLIGENCE_UNAVAILABLE',
+          'Signup security checks are temporarily unavailable. Please try again shortly.'
+        );
+        return;
+      }
+
       res.setHeader('Cache-Control', 'no-store');
       res.json({
         errors: null,
@@ -235,9 +342,27 @@ export function createDeviceSecurityRouter(config: ServerConfig): Router {
           reservationId: decision.reservationId,
           accountCount: decision.accountCount,
           maxAccounts: decision.maxAccounts,
+          riskScore: ipAssessment.riskScore,
+          challengeRequired: ipAssessment.challengeRequired,
+          challenge: ipAssessment.challengeRequired
+            ? {
+                nonce: ipAssessment.challengeNonce,
+                difficultyBits: SIGNUP_CHALLENGE_DIFFICULTY_BITS,
+                expiresInSeconds: SIGNUP_CHALLENGE_TTL_SECONDS,
+              }
+            : null,
         },
       });
     } catch (error) {
+      if (error instanceof IpIntelligenceUnavailableError) {
+        sendSecurityError(
+          res,
+          503,
+          'IP_INTELLIGENCE_UNAVAILABLE',
+          'Signup security checks are temporarily unavailable. Please try again shortly.'
+        );
+        return;
+      }
       const unavailable = error instanceof DeviceSecurityUnavailableError;
       console.error('[device-security] precheck failed:', {
         error: error instanceof Error ? error.message : String(error),
@@ -249,6 +374,94 @@ export function createDeviceSecurityRouter(config: ServerConfig): Router {
         unavailable
           ? 'Device security verification is temporarily unavailable.'
           : 'Unable to verify device eligibility right now.'
+      );
+    }
+  });
+
+  router.post('/device/challenge', async (req, res) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const reservationId =
+        typeof body.reservationId === 'string' ? body.reservationId.trim() : '';
+      const nonce = typeof body.nonce === 'string' ? body.nonce : '';
+      const counter =
+        typeof body.counter === 'number' ? body.counter : Number.NaN;
+      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(reservationId)) {
+        sendSecurityError(
+          res,
+          403,
+          'SECURITY_CHALLENGE_FAILED',
+          'The temporary security verification could not be completed. Please try again.'
+        );
+        return;
+      }
+
+      const { tokenHash, isNewCookie } = resolveOrIssueDeviceToken(
+        req,
+        res,
+        config
+      );
+      const ipHash = getClientIpHash(req, config);
+      if (isNewCookie || !ipHash) {
+        sendSecurityError(
+          res,
+          403,
+          'SECURITY_CHALLENGE_EXPIRED',
+          'The temporary security verification expired. Please start again.'
+        );
+        return;
+      }
+
+      if (!verifySignupChallengeProof(nonce, counter)) {
+        await recordFailedDeviceSignupChallenge({
+          config,
+          reservationId,
+          tokenHash,
+          ipHash,
+        });
+        sendSecurityError(
+          res,
+          403,
+          'SECURITY_CHALLENGE_FAILED',
+          'The temporary security verification could not be completed. Please try again.'
+        );
+        return;
+      }
+
+      const passed = await completeDeviceSignupChallenge({
+        config,
+        reservationId,
+        tokenHash,
+        ipHash,
+        challengeHash: hmacHash(config.hmacSecret, `signup-challenge:${nonce}`),
+      });
+      if (!passed) {
+        await recordFailedDeviceSignupChallenge({
+          config,
+          reservationId,
+          tokenHash,
+          ipHash,
+        });
+        sendSecurityError(
+          res,
+          403,
+          'SECURITY_CHALLENGE_EXPIRED',
+          'The temporary security verification expired. Please start again.'
+        );
+        return;
+      }
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ errors: null, data: { verified: true } });
+    } catch (error) {
+      const unavailable = error instanceof DeviceSecurityUnavailableError;
+      console.error('[device-security] challenge completion failed:', {
+        error: error instanceof Error ? error.message : String(error),
+      });
+      sendSecurityError(
+        res,
+        unavailable ? 503 : 500,
+        unavailable ? 'DEVICE_SECURITY_UNAVAILABLE' : 'SECURITY_CHALLENGE_FAILED',
+        'The temporary security verification could not be completed.'
       );
     }
   });
@@ -342,6 +555,48 @@ export function createDeviceSecurityRouter(config: ServerConfig): Router {
         authProvider: providerFromBody(body.authProvider) || 'session',
         isNewCookie,
       });
+
+      const ipAddress = getClientIpAddress(req);
+      const ipHash = getClientIpHash(req, config);
+      if (ipAddress && ipHash) {
+        try {
+          const intelligence = await lookupIpIntelligence(
+            ipAddress,
+            config.ipInfoToken
+          );
+          await recordUserIpIntelligence({
+            config,
+            userId: auth.user.id,
+            tokenHash,
+            ipHash,
+            status: 'available',
+            categories: intelligence.categories,
+          });
+        } catch (error) {
+          if (error instanceof IpIntelligenceUnavailableError) {
+            try {
+              await recordUserIpIntelligence({
+                config,
+                userId: auth.user.id,
+                tokenHash,
+                ipHash,
+                status: 'unavailable',
+                categories: [],
+              });
+            } catch (recordError) {
+              console.warn(
+                '[device-security] unavailable IP intelligence could not be recorded:',
+                recordError
+              );
+            }
+          } else {
+            console.warn(
+              '[device-security] session IP intelligence was not recorded:',
+              error
+            );
+          }
+        }
+      }
 
       res.setHeader('Cache-Control', 'no-store');
       res.json({
@@ -451,6 +706,54 @@ export function createDeviceSecurityRouter(config: ServerConfig): Router {
         return;
       }
 
+      if (!reservation.deviceId || !reservation.reservationId) {
+        throw new DeviceSecurityUnavailableError(
+          'A persistent signup reservation could not be established.'
+        );
+      }
+
+      let ipAssessment;
+      try {
+        ipAssessment = await assessSignupIp({
+          req,
+          config,
+          deviceId: reservation.deviceId,
+          reservationId: reservation.reservationId,
+          tokenHash,
+        });
+      } catch (assessmentError) {
+        if (!(assessmentError instanceof IpIntelligenceUnavailableError)) {
+          throw assessmentError;
+        }
+        sendSecurityError(
+          res,
+          503,
+          'IP_INTELLIGENCE_UNAVAILABLE',
+          'Signup security checks are temporarily unavailable. Please try again shortly.'
+        );
+        return;
+      }
+
+      if (ipAssessment.challengeRequired && !ipAssessment.challengePassed) {
+        res.status(428).json({
+          errors: {
+            errorCode: 'SECURITY_CHALLENGE_REQUIRED',
+            errorMessage:
+              'Complete the temporary security verification to continue.',
+          },
+          data: {
+            allowed: false,
+            reservationId: reservation.reservationId,
+            challenge: {
+              nonce: ipAssessment.challengeNonce,
+              difficultyBits: SIGNUP_CHALLENGE_DIFFICULTY_BITS,
+              expiresInSeconds: SIGNUP_CHALLENGE_TTL_SECONDS,
+            },
+          },
+        });
+        return;
+      }
+
       const supabase = createClient(config.supabaseUrl, config.supabaseAnonKey, {
         auth: { persistSession: false, autoRefreshToken: false },
       });
@@ -493,6 +796,15 @@ export function createDeviceSecurityRouter(config: ServerConfig): Router {
         },
       });
     } catch (error) {
+      if (error instanceof IpIntelligenceUnavailableError) {
+        sendSecurityError(
+          res,
+          503,
+          'IP_INTELLIGENCE_UNAVAILABLE',
+          'Signup security checks are temporarily unavailable. Please try again shortly.'
+        );
+        return;
+      }
       if (reservationDetails) {
         try {
           await releaseDeviceSignup({

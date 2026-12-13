@@ -177,6 +177,63 @@ export interface DeviceCheckResult {
   accountCount?: number;
   maxAccounts?: number;
   reservationId?: string;
+  riskScore?: number;
+}
+
+interface SignupChallenge {
+  nonce: string;
+  difficultyBits: number;
+}
+
+async function findChallengeProof(
+  nonce: string,
+  difficultyBits: number
+): Promise<number | null> {
+  for (let counter = 0; counter < 16_777_216; counter += 1) {
+    const digestHex = await sha256Hex(`${nonce}:${counter}`);
+    if (!digestHex) return null;
+    const fullBytes = Math.floor(difficultyBits / 8);
+    const remainingBits = difficultyBits % 8;
+    const digest = digestHex.match(/../g)?.map((part) => parseInt(part, 16));
+    if (
+      digest &&
+      digest.slice(0, fullBytes).every((byte) => byte === 0) &&
+      (remainingBits === 0 ||
+        (digest[fullBytes]! >>> (8 - remainingBits)) === 0)
+    ) {
+      return counter;
+    }
+    if (counter > 0 && counter % 1024 === 0) {
+      await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
+    }
+  }
+  return null;
+}
+
+async function completeSignupChallenge(
+  reservationId: string,
+  challenge: SignupChallenge
+): Promise<boolean> {
+  const counter = await findChallengeProof(
+    challenge.nonce,
+    challenge.difficultyBits
+  );
+  if (counter === null) return false;
+
+  const response = await fetch('/api/security/device/challenge', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    credentials: 'include',
+    body: JSON.stringify({
+      reservationId,
+      nonce: challenge.nonce,
+      counter,
+    }),
+  });
+  const payload = (await response.json().catch(() => null)) as {
+    data?: { verified?: boolean } | null;
+  } | null;
+  return response.ok && payload?.data?.verified === true;
 }
 
 export async function precheckDeviceEligibility(params: {
@@ -184,16 +241,30 @@ export async function precheckDeviceEligibility(params: {
   authProvider: string;
 }): Promise<DeviceCheckResult> {
   const signals = await collectDeviceSignals();
-  const response = await fetch('/api/security/device/precheck', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-    credentials: 'include',
-    body: JSON.stringify({
-      signals,
-      email: params.email,
-      authProvider: params.authProvider,
-    }),
-  });
+  let response: Response;
+  try {
+    response = await fetch('/api/security/device/precheck', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      credentials: 'include',
+      body: JSON.stringify({
+        signals,
+        email: params.email,
+        authProvider: params.authProvider,
+      }),
+    });
+  } catch {
+    void releaseDeviceSignupReservation();
+    return {
+      allowed: false,
+      errorCode: 'DEVICE_SECURITY_UNAVAILABLE',
+      errorMessage:
+        'Signup security could not be verified. Existing accounts can still sign in.',
+    };
+  }
 
   const payload = (await response.json().catch(() => null)) as {
     errors?: { errorCode?: string; errorMessage?: string } | null;
@@ -202,6 +273,9 @@ export async function precheckDeviceEligibility(params: {
       accountCount?: number;
       maxAccounts?: number;
       reservationId?: string;
+      riskScore?: number;
+      challengeRequired?: boolean;
+      challenge?: SignupChallenge | null;
     } | null;
   } | null;
 
@@ -234,14 +308,41 @@ export async function precheckDeviceEligibility(params: {
         reservationId
       );
     }
+
+    if (
+      payload?.data?.challengeRequired &&
+      reservationId &&
+      payload.data.challenge
+    ) {
+      const verified = await completeSignupChallenge(
+        reservationId,
+        payload.data.challenge
+      );
+      if (!verified) {
+        void releaseDeviceSignupReservation();
+        return {
+          allowed: false,
+          errorCode: 'SECURITY_CHALLENGE_FAILED',
+          errorMessage:
+            'Additional security verification could not be completed. Please try again.',
+        };
+      }
+    }
   } catch {
-    // The server-side reservation remains bounded by its expiry.
+    void releaseDeviceSignupReservation();
+    return {
+      allowed: false,
+      errorCode: 'DEVICE_SECURITY_STORAGE_UNAVAILABLE',
+      errorMessage:
+        'Signup security could not be verified. Please try again shortly.',
+    };
   }
   return {
     allowed: payload?.data?.allowed !== false,
     accountCount: payload?.data?.accountCount,
     maxAccounts: payload?.data?.maxAccounts,
     reservationId: payload?.data?.reservationId,
+    riskScore: payload?.data?.riskScore,
   };
 }
 

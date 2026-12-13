@@ -6,6 +6,26 @@ import { getSupabaseAdminClient } from './supabaseAdmin.ts';
 
 export const DEVICE_COOKIE_NAME = 'mavly_dev_id';
 export const DEFAULT_MAX_ACCOUNTS_PER_DEVICE = 2;
+export const SIGNUP_CHALLENGE_DIFFICULTY_BITS = 16;
+export const SIGNUP_CHALLENGE_TTL_SECONDS = 5 * 60;
+
+export type IpIntelligenceCategory =
+  | 'vpn'
+  | 'proxy'
+  | 'tor'
+  | 'datacenter';
+
+export interface IpIntelligenceResult {
+  provider: 'ipinfo';
+  categories: IpIntelligenceCategory[];
+}
+
+export class IpIntelligenceUnavailableError extends Error {
+  constructor(message = 'IP intelligence is temporarily unavailable.') {
+    super(message);
+    this.name = 'IpIntelligenceUnavailableError';
+  }
+}
 
 const DISPOSABLE_EMAIL_DOMAINS = new Set([
   '10minutemail.com',
@@ -82,6 +102,97 @@ export class DeviceSecurityUnavailableError extends Error {
 
 export function hmacHash(secret: string, value: string): string {
   return crypto.createHmac('sha256', secret).update(value).digest('hex');
+}
+
+export async function lookupIpIntelligence(
+  ip: string,
+  token: string,
+  fetcher: typeof fetch = fetch
+): Promise<IpIntelligenceResult> {
+  if (!isIP(ip) || !token.trim()) {
+    throw new IpIntelligenceUnavailableError();
+  }
+
+  let response: globalThis.Response;
+  try {
+    response = await fetcher(
+      `https://ipinfo.io/${encodeURIComponent(ip)}/privacy?token=${encodeURIComponent(token.trim())}`,
+      { signal: AbortSignal.timeout(2500), headers: { Accept: 'application/json' } }
+    );
+  } catch {
+    throw new IpIntelligenceUnavailableError();
+  }
+  if (!response.ok) throw new IpIntelligenceUnavailableError();
+
+  let payload: unknown;
+  try {
+    payload = await response.json();
+  } catch {
+    throw new IpIntelligenceUnavailableError();
+  }
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    throw new IpIntelligenceUnavailableError();
+  }
+
+  const record = payload as Record<string, unknown>;
+  const privacy = record;
+  if (
+    !['vpn', 'proxy', 'tor', 'relay', 'hosting'].some(
+      (key) => typeof privacy[key] === 'boolean'
+    )
+  ) {
+    throw new IpIntelligenceUnavailableError();
+  }
+  const categories: IpIntelligenceCategory[] = [];
+  if (privacy?.vpn === true) categories.push('vpn');
+  if (privacy?.proxy === true || privacy?.relay === true) {
+    categories.push('proxy');
+  }
+  if (privacy?.tor === true) categories.push('tor');
+  if (privacy.hosting === true) categories.push('datacenter');
+
+  return { provider: 'ipinfo', categories };
+}
+
+export function scoreIpIntelligenceCategories(
+  categories: readonly IpIntelligenceCategory[]
+): number {
+  return categories.reduce((score, category) => {
+    if (category === 'vpn') return score + 10;
+    if (category === 'proxy') return score + 25;
+    if (category === 'tor') return score + 35;
+    return score + 20;
+  }, 0);
+}
+
+export function verifySignupChallengeProof(
+  nonce: string,
+  counter: number,
+  difficultyBits = SIGNUP_CHALLENGE_DIFFICULTY_BITS
+): boolean {
+  if (
+    !/^[a-f0-9]{64}$/i.test(nonce) ||
+    !Number.isSafeInteger(counter) ||
+    counter < 0 ||
+    difficultyBits < 1 ||
+    difficultyBits > 24
+  ) {
+    return false;
+  }
+
+  const digest = crypto
+    .createHash('sha256')
+    .update(`${nonce}:${counter}`)
+    .digest();
+  const fullBytes = Math.floor(difficultyBits / 8);
+  const remainingBits = difficultyBits % 8;
+  for (let index = 0; index < fullBytes; index += 1) {
+    if (digest[index] !== 0) return false;
+  }
+  return (
+    remainingBits === 0 ||
+    (digest[fullBytes]! >>> (8 - remainingBits)) === 0
+  );
 }
 
 function parseCookies(cookieHeader: string | undefined): Record<string, string> {
@@ -163,6 +274,11 @@ export function getClientIpHash(
 ): string | null {
   const ip = req.ip || req.socket.remoteAddress || '';
   return ip && isIP(ip) ? hmacHash(config.hmacSecret, `ip:${ip}`) : null;
+}
+
+export function getClientIpAddress(req: Request): string | null {
+  const ip = req.ip || req.socket.remoteAddress || '';
+  return ip && isIP(ip) ? ip : null;
 }
 
 export function hashAuthHookIp(
@@ -420,6 +536,160 @@ export async function reserveDeviceSignup(params: {
     throw new DeviceSecurityUnavailableError();
   }
   return normalizeRpcDecision(data);
+}
+
+export async function recordDeviceIpIntelligence(params: {
+  config: ServerConfig;
+  deviceId: string;
+  reservationId: string;
+  tokenHash: string;
+  ipHash: string;
+  status: 'available' | 'unavailable';
+  categories: IpIntelligenceCategory[];
+  challengeHash: string | null;
+}): Promise<{
+  challengeRequired: boolean;
+  challengePassed: boolean;
+  riskScore: number;
+}> {
+  const admin = getSupabaseAdminClient(params.config);
+  if (!admin.client) {
+    throw new DeviceSecurityUnavailableError(
+      'Persistent device security storage is not configured.'
+    );
+  }
+  const { data, error } = await admin.client.rpc(
+    'record_mavly_device_ip_intelligence',
+    {
+      p_device_id: params.deviceId,
+      p_reservation_id: params.reservationId,
+      p_device_token_hash: params.tokenHash,
+      p_ip_hash: params.ipHash,
+      p_status: params.status,
+      p_provider: 'ipinfo',
+      p_categories: params.categories,
+      p_challenge_hash: params.challengeHash,
+    }
+  );
+  if (error) {
+    console.error('[device-security] IP intelligence RPC failed:', {
+      code: error.code,
+      message: error.message,
+    });
+    throw new DeviceSecurityUnavailableError();
+  }
+
+  const result = Array.isArray(data) ? data[0] : data;
+  if (!result || typeof result !== 'object') {
+    throw new Error('IP intelligence RPC returned an invalid response.');
+  }
+  const row = result as Record<string, unknown>;
+  if (row.ip_changed === true) {
+    console.info('[device-security] device IP address changed.', {
+      deviceId: params.deviceId,
+    });
+  }
+  return {
+    challengeRequired: row.challenge_required === true,
+    challengePassed: row.challenge_passed === true,
+    riskScore: typeof row.risk_score === 'number' ? row.risk_score : 0,
+  };
+}
+
+export async function recordUserIpIntelligence(params: {
+  config: ServerConfig;
+  userId: string;
+  tokenHash: string;
+  ipHash: string;
+  status: 'available' | 'unavailable';
+  categories: IpIntelligenceCategory[];
+}): Promise<void> {
+  const admin = getSupabaseAdminClient(params.config);
+  if (!admin.client) {
+    throw new DeviceSecurityUnavailableError(
+      'Persistent device security storage is not configured.'
+    );
+  }
+  const { error } = await admin.client.rpc(
+    'record_mavly_user_ip_intelligence',
+    {
+      p_user_id: params.userId,
+      p_device_token_hash: params.tokenHash,
+      p_ip_hash: params.ipHash,
+      p_status: params.status,
+      p_provider: 'ipinfo',
+      p_categories: params.categories,
+    }
+  );
+  if (error) {
+    console.error('[device-security] session IP intelligence RPC failed:', {
+      code: error.code,
+      message: error.message,
+    });
+    throw new DeviceSecurityUnavailableError();
+  }
+}
+
+export async function completeDeviceSignupChallenge(params: {
+  config: ServerConfig;
+  reservationId: string;
+  tokenHash: string;
+  ipHash: string;
+  challengeHash: string;
+}): Promise<boolean> {
+  const admin = getSupabaseAdminClient(params.config);
+  if (!admin.client) {
+    throw new DeviceSecurityUnavailableError(
+      'Persistent device security storage is not configured.'
+    );
+  }
+  const { data, error } = await admin.client.rpc(
+    'complete_mavly_device_signup_challenge',
+    {
+      p_reservation_id: params.reservationId,
+      p_device_token_hash: params.tokenHash,
+      p_ip_hash: params.ipHash,
+      p_challenge_hash: params.challengeHash,
+    }
+  );
+  if (error) {
+    console.error('[device-security] signup challenge RPC failed:', {
+      code: error.code,
+      message: error.message,
+    });
+    throw new DeviceSecurityUnavailableError();
+  }
+  return data === true;
+}
+
+export async function recordFailedDeviceSignupChallenge(params: {
+  config: ServerConfig;
+  reservationId: string;
+  tokenHash: string;
+  ipHash: string;
+}): Promise<number> {
+  const admin = getSupabaseAdminClient(params.config);
+  if (!admin.client) {
+    throw new DeviceSecurityUnavailableError(
+      'Persistent device security storage is not configured.'
+    );
+  }
+  const { data, error } = await admin.client.rpc(
+    'record_mavly_failed_signup_challenge',
+    {
+      p_reservation_id: params.reservationId,
+      p_device_token_hash: params.tokenHash,
+      p_ip_hash: params.ipHash,
+    }
+  );
+  if (error) {
+    console.error('[device-security] challenge failure logging failed:', {
+      code: error.code,
+      message: error.message,
+    });
+    throw new DeviceSecurityUnavailableError();
+  }
+  return typeof data === 'number' ? data : 0;
 }
 
 export async function recordDeviceLogin(params: {
