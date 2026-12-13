@@ -1,5 +1,6 @@
 import express, { type Express, type Request } from 'express';
 import { createAccountRouter } from './routes/accountRouter.ts';
+import { createBillingRouter } from './routes/billingRouter.ts';
 import { createAdminActivityLogsRouter } from './routes/adminActivityLogsRouter.ts';
 import { createAdminPaymentsRouter } from './routes/adminPaymentsRouter.ts';
 import { createAdminRouter } from './routes/adminRouter.ts';
@@ -27,9 +28,13 @@ export function createApiApp(config: ServerConfig): Express {
     express.json({
       limit: '512kb',
       verify: (req, _res, body) => {
+        const path = req.url?.split('?')[0] ?? '';
+        // The Dodo webhook is signed over the exact bytes received, and the
+        // Supabase auth hook is verified the same way, so both routes need the
+        // unparsed body kept on the request.
         if (
-          req.url?.split('?')[0] ===
-          '/api/security/auth/before-user-created'
+          path === '/api/security/auth/before-user-created' ||
+          path === '/api/billing/webhook'
         ) {
           (req as Request & { rawBody?: Buffer }).rawBody = Buffer.from(body);
         }
@@ -46,6 +51,7 @@ export function createApiApp(config: ServerConfig): Express {
 
   app.use('/api/totalum', createTotalumRouter(config));
   app.use('/api/account', createAccountRouter(config));
+  app.use('/api/billing', createBillingRouter(config));
   app.use('/api/security', createDeviceSecurityRouter(config));
   app.use('/api/admin/security', createAdminDeviceSecurityRouter(config));
   app.use(

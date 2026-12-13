@@ -2,6 +2,7 @@ import React, { useLayoutEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { ArrowRight, Check } from 'lucide-react';
 import { MavlyButton } from './MavlyButton';
+import type { MavlyPlanId } from '../services/billingApi';
 
 type BillingCycle = 'monthly' | 'yearly';
 
@@ -317,11 +318,21 @@ const OdometerPrice: React.FC<OdometerPriceProps> = ({
 interface PricingSectionProps {
   onNavigateToLogin: () => void;
   variant?: 'public' | 'dashboard';
+  /**
+   * When supplied, paid plans start a real server-side checkout instead of
+   * sending the visitor to sign in. The plan id and cycle are the only inputs;
+   * price and product id are resolved on the server.
+   */
+  onSelectPlan?: (input: {
+    plan: MavlyPlanId;
+    cycle: BillingCycle;
+  }) => void;
 }
 
 export const PricingSection: React.FC<PricingSectionProps> = ({
   onNavigateToLogin,
   variant = 'public',
+  onSelectPlan,
 }) => {
   const [billing, setBilling] = useState<BillingCycle>('monthly');
   const shouldReduceMotion = useReducedMotion();
@@ -587,7 +598,16 @@ export const PricingSection: React.FC<PricingSectionProps> = ({
                     variant={plan.highlighted ? 'primary' : 'secondary'}
                     size="md"
                     fullWidth
-                    onClick={onNavigateToLogin}
+                    onClick={() => {
+                      // A paid plan goes to server-side checkout when the
+                      // billing integration is wired; Custom keeps the sales
+                      // contact route and signed-out visitors still sign in.
+                      if (plan.id !== 'custom' && onSelectPlan) {
+                        onSelectPlan({ plan: plan.id, cycle: billing });
+                        return;
+                      }
+                      onNavigateToLogin();
+                    }}
                   >
                     <span>{plan.ctaLabel}</span>
                     <ArrowRight className="h-4 w-4" />

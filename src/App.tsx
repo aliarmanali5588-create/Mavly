@@ -37,6 +37,7 @@ import {
 } from './components/workspace/workspaceData';
 import { AdminRouter } from './components/admin/AdminRouter';
 import { PlatformAnnouncementBanner } from './components/announcements/PlatformAnnouncementBanner';
+import { MavlyCheckoutProvider } from './components/billing/MavlyCheckoutProvider';
 import { useAdaptiveFavicon } from './utils/adaptiveFavicon';
 import { ThemeProvider } from './context/ThemeContext';
 import { AuthProvider, useAuth } from './context/AuthContext';
@@ -628,7 +629,9 @@ export default function App() {
     <ThemeProvider>
       <AuthProvider>
         <AccountStatusProvider>
-          <AppRoutes />
+          <MavlyCheckoutProvider>
+            <AppRoutes />
+          </MavlyCheckoutProvider>
         </AccountStatusProvider>
       </AuthProvider>
     </ThemeProvider>

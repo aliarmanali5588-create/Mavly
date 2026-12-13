@@ -1,16 +1,53 @@
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { motion, useReducedMotion } from 'motion/react';
-import { ArrowRight, Check } from 'lucide-react';
+import {
+  AlertCircle,
+  ArrowRight,
+  Check,
+  ExternalLink,
+  Loader2,
+  RefreshCw,
+} from 'lucide-react';
+import { useAuth } from '../../../context/AuthContext';
 import { MavlyButton } from '../../MavlyButton';
+import {
+  BillingApiError,
+  cancelBillingSubscription,
+  createBillingPortalSession,
+  fetchBillingSubscription,
+  formatRenewalDate,
+  isPaidPlanActive,
+  type BillingSubscription,
+} from '../../../services/billingApi';
 
 const easeMinimal = [0.16, 1, 0.3, 1] as const;
 
-const STARTER_PLAN_FEATURES = [
-  'Prompt-to-website composer',
-  'Responsive layout synthesis',
-  'Clean React & TypeScript structure',
-  'Starter layout templates',
-] as const;
+const PLAN_FEATURES: Record<string, readonly string[]> = {
+  Starter: [
+    'Prompt-to-website composer',
+    'Responsive layout synthesis',
+    'Clean React & TypeScript structure',
+    'Starter layout templates',
+  ],
+  Pro: [
+    'Everything in Starter',
+    'Editable component codebase',
+    'Custom design token palettes',
+    'Full template library access',
+  ],
+  Agency: [
+    'Everything in Pro',
+    'Reusable brand system presets',
+    'Multi-layout architecture workflows',
+    'Extended project organization',
+  ],
+};
+
+const PLAN_PRICE_MINOR: Record<string, number> = {
+  Starter: 1900,
+  Pro: 2900,
+  Agency: 5900,
+};
 
 interface SettingsBillingPageProps {
   onExplorePlans: () => void;
@@ -20,25 +57,126 @@ export const SettingsBillingPage: React.FC<SettingsBillingPageProps> = ({
   onExplorePlans,
 }) => {
   const shouldReduceMotion = useReducedMotion();
-  const [preferredCycle, setPreferredCycle] = useState<'monthly' | 'yearly'>(
-    'monthly'
-  );
+  const { accessToken } = useAuth();
 
-  const isYearly = preferredCycle === 'yearly';
+  const [subscription, setSubscription] = useState<BillingSubscription | null>(
+    null
+  );
+  const [isLoading, setIsLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [isActing, setIsActing] = useState(false);
+  const [confirmCancel, setConfirmCancel] = useState(false);
+
+  const load = useCallback(async () => {
+    if (!accessToken) {
+      setIsLoading(false);
+      setError('Sign in to view your subscription.');
+      return;
+    }
+    setIsLoading(true);
+    setError(null);
+    try {
+      const next = await fetchBillingSubscription(accessToken);
+      setSubscription(next);
+    } catch (err) {
+      setError(
+        err instanceof BillingApiError
+          ? err.message
+          : 'Your subscription could not be loaded.'
+      );
+    } finally {
+      setIsLoading(false);
+    }
+  }, [accessToken]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const handlePortal = async () => {
+    if (!accessToken || isActing) return;
+    setIsActing(true);
+    setError(null);
+    try {
+      const url = await createBillingPortalSession(accessToken);
+      window.location.assign(url);
+    } catch (err) {
+      setError(
+        err instanceof BillingApiError
+          ? err.message
+          : 'The billing portal could not be opened.'
+      );
+      setIsActing(false);
+    }
+  };
+
+  const handleCancel = async () => {
+    if (!accessToken || isActing) return;
+    setIsActing(true);
+    setError(null);
+    try {
+      await cancelBillingSubscription(accessToken);
+      setConfirmCancel(false);
+      await load();
+    } catch (err) {
+      setError(
+        err instanceof BillingApiError
+          ? err.message
+          : 'The subscription could not be cancelled.'
+      );
+    } finally {
+      setIsActing(false);
+    }
+  };
+
+  const planName = subscription?.plan ?? 'Free';
+  const status = subscription?.status ?? 'none';
+  const isActive = isPaidPlanActive(status);
+  const isFree = planName === 'Free' || planName === 'Custom';
+  const features = PLAN_FEATURES[planName] ?? [];
+  const monthlyMinor = PLAN_PRICE_MINOR[planName] ?? 0;
+  const renewal = formatRenewalDate(subscription?.currentPeriodEnd ?? null);
+  const cancelScheduled = subscription?.cancelAtNextBillingDate === true;
+
+  const statusLabel = (() => {
+    if (status === 'active') return 'Active';
+    if (status === 'trialing') return 'Trial';
+    if (status === 'past_due') return 'Past due';
+    if (status === 'unpaid' || status === 'on_hold') return 'Payment required';
+    if (status === 'paused') return 'Paused';
+    if (status === 'cancelled') return 'Cancelled';
+    if (status === 'expired') return 'Expired';
+    return 'No subscription';
+  })();
 
   return (
     <div className="space-y-6">
-      {/* Page Header */}
       <div>
         <h1 className="text-[22px] font-semibold leading-[1.2] tracking-[-0.025em] text-[var(--color-text-primary)] sm:text-[25px]">
           Plans and Billing
         </h1>
         <p className="mt-1.5 text-[14.5px] text-[var(--color-text-secondary)]">
-          Review your current plan and billing preferences.
+          Review your current plan, renewal date and payment options.
         </p>
       </div>
 
-      {/* A & B. Current Subscription / Current Plan Card */}
+      {error && (
+        <div
+          role="alert"
+          className="flex items-start gap-2.5 rounded-xl border border-[var(--color-danger-border)] bg-[var(--color-danger-bg)] p-3.5"
+        >
+          <AlertCircle
+            aria-hidden="true"
+            className="mt-0.5 h-4 w-4 shrink-0 text-[var(--color-danger)]"
+            strokeWidth={2}
+          />
+          <p className="text-[13px] leading-relaxed text-[var(--color-danger)]">
+            {error}
+          </p>
+        </div>
+      )}
+
+      {/* Current subscription */}
       <motion.section
         aria-labelledby="current-subscription-heading"
         initial={shouldReduceMotion ? false : { opacity: 0 }}
@@ -55,101 +193,169 @@ export const SettingsBillingPage: React.FC<SettingsBillingPageProps> = ({
               >
                 Current Plan
               </h2>
-              <span className="rounded-md bg-[var(--color-accent-tint)] px-2 py-0.5 text-[11px] font-medium text-[var(--color-accent)]">
-                Sample preview
-              </span>
+              {isLoading ? (
+                <Loader2
+                  aria-hidden="true"
+                  className="h-3.5 w-3.5 animate-spin text-[var(--color-text-muted)]"
+                />
+              ) : (
+                <span className="rounded-md bg-[var(--color-accent-tint)] px-2 py-0.5 text-[11px] font-medium text-[var(--color-accent)]">
+                  {statusLabel}
+                </span>
+              )}
             </div>
             <p className="mt-1 text-[13.5px] text-[var(--color-text-muted)]">
-              Sample billing overview for this frontend-only phase. No active
-              payment subscription is attached.
+              {isActive
+                ? 'Your subscription is managed securely by Dodo Payments.'
+                : 'You are on the free workspace. Choose a plan to unlock more.'}
             </p>
           </div>
 
-          <MavlyButton variant="primary" size="md" onClick={onExplorePlans}>
-            <span>Explore Plans</span>
-            <ArrowRight className="h-4 w-4" strokeWidth={1.9} />
-          </MavlyButton>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => void load()}
+              disabled={isLoading}
+              className="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--color-border)] bg-[var(--color-surface-elevated)] px-3 text-[12.5px] font-medium text-[var(--color-text-secondary)] transition-colors hover:border-[var(--color-accent)]/50 hover:text-[var(--color-text-primary)] disabled:cursor-not-allowed disabled:opacity-60 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)]"
+            >
+              <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.9} />
+              <span>Sync</span>
+            </button>
+
+            <MavlyButton variant="primary" size="md" onClick={onExplorePlans}>
+              <span>{isActive ? 'Change Plan' : 'Explore Plans'}</span>
+              <ArrowRight className="h-4 w-4" strokeWidth={1.9} />
+            </MavlyButton>
+          </div>
         </div>
 
         <div className="mt-6 grid grid-cols-1 gap-6 lg:grid-cols-[1fr_auto] lg:items-start">
           <div>
             <div className="flex flex-wrap items-baseline gap-3">
               <span className="text-[24px] font-semibold tracking-[-0.025em] text-[var(--color-text-primary)]">
-                Starter
+                {planName === 'Custom' ? 'Custom' : planName}
               </span>
-              <span className="text-[13px] font-medium text-[var(--color-accent)]">
-                {isYearly ? 'Yearly preview (Save 20%)' : 'Monthly preview'}
-              </span>
-            </div>
-
-            <div className="mt-2 flex items-baseline gap-2 tabular-nums">
-              <span className="text-[30px] font-semibold leading-[1.1] tracking-[-0.03em] text-[var(--color-text-primary)]">
-                {isYearly ? '$15.20' : '$19'}
-              </span>
-              <span className="text-[14px] text-[var(--color-text-muted)]">/ month</span>
-              {isYearly && (
-                <span className="ml-1 text-[13px] text-[var(--color-text-muted)] line-through">
-                  $19
+              {isActive && (
+                <span className="text-[13px] font-medium text-[var(--color-accent)]">
+                  {subscription?.billingCycle === 'yearly'
+                    ? 'Yearly billing'
+                    : 'Monthly billing'}
                 </span>
               )}
             </div>
 
+            {!isFree && monthlyMinor > 0 && (
+              <div className="mt-2 flex items-baseline gap-2 tabular-nums">
+                <span className="text-[30px] font-semibold leading-[1.1] tracking-[-0.03em] text-[var(--color-text-primary)]">
+                  ${monthlyMinor / 100}
+                </span>
+                <span className="text-[14px] text-[var(--color-text-muted)]">
+                  / month
+                </span>
+              </div>
+            )}
+
             <p className="mt-1.5 text-[12.5px] text-[var(--color-text-muted)] tabular-nums">
-              {isYearly
-                ? 'Billed $182.40 annually (USD) · Sample preview'
-                : 'Billed monthly in USD · Sample preview'}
+              {isActive
+                ? cancelScheduled
+                  ? `Access ends ${renewal ?? 'at the end of the paid period'}`
+                  : renewal
+                    ? `Renews ${renewal}`
+                    : 'Renews automatically each period'
+                : isFree
+                  ? 'Free workspace'
+                  : 'No active paid period'}
             </p>
 
-            <ul className="mt-5 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-              {STARTER_PLAN_FEATURES.map((feature) => (
-                <li
-                  key={feature}
-                  className="flex items-start gap-2 text-[13.5px] text-[var(--color-text-secondary)]"
+            {features.length > 0 && (
+              <ul className="mt-5 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                {features.map((feature) => (
+                  <li
+                    key={feature}
+                    className="flex items-start gap-2 text-[13.5px] text-[var(--color-text-secondary)]"
+                  >
+                    <Check
+                      className="mt-0.5 h-4 w-4 shrink-0 text-[var(--color-accent)]"
+                      strokeWidth={2}
+                    />
+                    <span>{feature}</span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+
+          {isActive && (
+            <div className="rounded-xl border border-[var(--color-divider)] bg-[var(--color-background)] p-4 lg:w-[240px]">
+              <p className="text-[11.5px] font-medium tracking-[0.05em] uppercase text-[var(--color-text-muted)]">
+                Subscription
+              </p>
+              <div className="mt-3 space-y-2.5 text-[13px]">
+                <button
+                  type="button"
+                  onClick={() => void handlePortal()}
+                  disabled={isActing}
+                  className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg border border-[var(--color-border)] bg-[var(--color-surface)] px-3 py-2 text-left font-medium text-[var(--color-text-primary)] transition-colors hover:border-[var(--color-accent)] hover:text-[var(--color-accent)] disabled:cursor-not-allowed disabled:opacity-60 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)]"
                 >
-                  <Check
-                    className="mt-0.5 h-4 w-4 shrink-0 text-[var(--color-accent)]"
-                    strokeWidth={2}
-                  />
-                  <span>{feature}</span>
-                </li>
-              ))}
-            </ul>
-          </div>
+                  <span>Manage billing</span>
+                  <ExternalLink className="h-3.5 w-3.5" strokeWidth={1.9} />
+                </button>
 
-          <div className="rounded-xl border border-[var(--color-divider)] bg-[var(--color-background)] p-4 lg:w-[240px]">
-            <p className="text-[11.5px] font-medium tracking-[0.05em] uppercase text-[var(--color-text-muted)]">
-              Available Tiers (USD)
-            </p>
-            <ul className="mt-3 space-y-2 text-[13px] tabular-nums">
-              <li className="flex items-center justify-between text-[var(--color-text-primary)]">
-                <span className="font-medium">Starter</span>
-                <span>{isYearly ? '$15.20/mo' : '$19/mo'}</span>
-              </li>
-              <li className="flex items-center justify-between text-[var(--color-text-secondary)]">
-                <span>Pro</span>
-                <span>{isYearly ? '$23.20/mo' : '$29/mo'}</span>
-              </li>
-              <li className="flex items-center justify-between text-[var(--color-text-secondary)]">
-                <span>Agency</span>
-                <span>{isYearly ? '$47.20/mo' : '$59/mo'}</span>
-              </li>
-              <li className="flex items-center justify-between text-[var(--color-text-muted)]">
-                <span>Custom</span>
-                <span>Custom</span>
-              </li>
-            </ul>
-            <button
-              type="button"
-              onClick={onExplorePlans}
-              className="mt-4 w-full cursor-pointer rounded-lg border border-[var(--color-border-strong)] bg-[var(--color-surface)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--color-text-primary)] transition-colors duration-150 hover:border-[var(--color-accent)] hover:text-[var(--color-accent)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)]"
-            >
-              Compare in Pricing
-            </button>
-          </div>
+                {!cancelScheduled && status !== 'cancelled' && (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmCancel(true)}
+                    disabled={isActing}
+                    className="w-full cursor-pointer rounded-lg border border-[var(--color-border)] bg-[var(--color-surface)] px-3 py-2 text-[12.5px] font-medium text-[var(--color-text-secondary)] transition-colors hover:border-[var(--color-danger-border)] hover:text-[var(--color-danger)] disabled:cursor-not-allowed disabled:opacity-60 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)]"
+                  >
+                    Cancel subscription
+                  </button>
+                )}
+
+                {cancelScheduled && (
+                  <p className="text-[12px] leading-relaxed text-[var(--color-text-muted)]">
+                    Cancellation is scheduled. You keep access until the period
+                    ends.
+                  </p>
+                )}
+              </div>
+            </div>
+          )}
         </div>
+
+        {/* Cancellation confirmation */}
+        {confirmCancel && (
+          <div className="mt-5 rounded-xl border border-[var(--color-danger-border)] bg-[var(--color-danger-bg)] p-4">
+            <p className="text-[13.5px] font-medium text-[var(--color-text-primary)]">
+              Cancel this subscription?
+            </p>
+            <p className="mt-1 text-[12.5px] leading-relaxed text-[var(--color-text-secondary)]">
+              You keep access until the end of the paid period, then the plan
+              returns to Free. This cannot be undone from here.
+            </p>
+            <div className="mt-3 flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={() => void handleCancel()}
+                disabled={isActing}
+                className="cursor-pointer rounded-lg bg-[var(--color-danger)] px-3 py-1.5 text-[12.5px] font-medium text-white transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-60 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-danger)]"
+              >
+                {isActing ? 'Cancelling...' : 'Yes, cancel'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmCancel(false)}
+                disabled={isActing}
+                className="cursor-pointer rounded-lg border border-[var(--color-border)] bg-[var(--color-surface)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--color-text-primary)] transition-colors hover:border-[var(--color-accent)] disabled:cursor-not-allowed disabled:opacity-60 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)]"
+              >
+                Keep subscription
+              </button>
+            </div>
+          </div>
+        )}
       </motion.section>
 
-      {/* D. Billing Preferences */}
+      {/* Payment method + currency */}
       <motion.section
         aria-labelledby="billing-preferences-heading"
         initial={shouldReduceMotion ? false : { opacity: 0 }}
@@ -162,11 +368,11 @@ export const SettingsBillingPage: React.FC<SettingsBillingPageProps> = ({
             id="billing-preferences-heading"
             className="text-[16px] font-semibold tracking-[-0.015em] text-[var(--color-text-primary)]"
           >
-            Billing Preferences
+            Payment Details
           </h2>
           <p className="mt-0.5 text-[13px] text-[var(--color-text-muted)]">
-            Local display preferences only. Checkout and payment methods are not
-            connected in this phase.
+            Card details are collected by Dodo Payments and never touch Mavly
+            servers.
           </p>
         </div>
 
@@ -174,43 +380,21 @@ export const SettingsBillingPage: React.FC<SettingsBillingPageProps> = ({
           <div className="flex flex-col justify-between gap-3 py-4 sm:flex-row sm:items-center">
             <div>
               <p className="text-[14px] font-medium text-[var(--color-text-primary)]">
-                Billing cycle display
+                Payment methods and invoices
               </p>
               <p className="mt-0.5 text-[13px] text-[var(--color-text-muted)]">
-                Toggle between Monthly and Yearly (20% off) pricing preview.
+                Update cards, download invoices and change billing details in the
+                secure Dodo portal.
               </p>
             </div>
-
-            <div
-              role="group"
-              aria-label="Billing cycle preference"
-              className="inline-flex w-fit max-w-full flex-wrap items-center rounded-xl border border-[var(--color-border)] bg-[var(--color-accent-tint)] p-1"
+            <MavlyButton
+              variant="secondary"
+              size="md"
+              onClick={() => void handlePortal()}
             >
-              <button
-                type="button"
-                aria-pressed={!isYearly}
-                onClick={() => setPreferredCycle('monthly')}
-                className={`cursor-pointer rounded-lg px-3 py-1.5 text-[12.5px] font-medium transition-colors duration-150 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)] sm:px-3.5 ${
-                  !isYearly
-                    ? 'border border-[var(--color-border)] bg-[var(--color-surface-elevated)] text-[var(--color-accent)]'
-                    : 'text-[var(--color-text-primary)]'
-                }`}
-              >
-                Monthly
-              </button>
-              <button
-                type="button"
-                aria-pressed={isYearly}
-                onClick={() => setPreferredCycle('yearly')}
-                className={`cursor-pointer rounded-lg px-3 py-1.5 text-[12.5px] font-medium transition-colors duration-150 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)] sm:px-3.5 ${
-                  isYearly
-                    ? 'border border-[var(--color-border)] bg-[var(--color-surface-elevated)] text-[var(--color-accent)]'
-                    : 'text-[var(--color-text-primary)]'
-                }`}
-              >
-                Yearly · Save 20%
-              </button>
-            </div>
+              <span>{isActing ? 'Opening...' : 'Open billing portal'}</span>
+              <ExternalLink className="h-4 w-4" strokeWidth={1.9} />
+            </MavlyButton>
           </div>
 
           <div className="flex flex-col justify-between gap-2 pt-4 sm:flex-row sm:items-center">

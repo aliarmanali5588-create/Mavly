@@ -1,0 +1,451 @@
+import type { DodoPaymentsConfig } from '../config.ts';
+
+/**
+ * Minimal Dodo Payments REST client.
+ *
+ * Written against the documented REST API rather than an SDK so Mavly does not
+ * take a new runtime dependency for four endpoints. Base URL comes from the
+ * configured environment (`https://test.dodopayments.com` or
+ * `https://live.dodopayments.com`); the API key is read server-side only and
+ * is sent as a bearer token.
+ *
+ * Every response is validated before use: a malformed or partial payload
+ * raises DodoApiError instead of being trusted.
+ */
+
+export class DodoApiError extends Error {
+  readonly status: number;
+  readonly code: string | null;
+
+  constructor(message: string, status: number, code: string | null = null) {
+    super(message);
+    this.name = 'DodoApiError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
+export class DodoNotConfiguredError extends Error {
+  constructor(message = 'Dodo Payments is not configured on the server.') {
+    super(message);
+    this.name = 'DodoNotConfiguredError';
+  }
+}
+
+/** A checkout session as returned by POST /checkouts. */
+export interface DodoCheckoutSession {
+  session_id: string;
+  checkout_url: string | null;
+}
+
+/** The subset of a Dodo subscription Mavly persists. */
+export interface DodoSubscription {
+  subscription_id: string;
+  status: string | null;
+  currency: string | null;
+  recurring_pre_tax_amount: number | null;
+  next_billing_date: string | null;
+  previous_billing_date: string | null;
+  cancelled_at: string | null;
+  cancel_at_next_billing_date: boolean | null;
+  product_id: string | null;
+  customer_id: string | null;
+  customer_email: string | null;
+  metadata: Record<string, unknown> | null;
+}
+
+/** The subset of a Dodo payment Mavly persists. */
+export interface DodoPayment {
+  payment_id: string;
+  status: string | null;
+  total_amount: number | null;
+  refunded_amount: number | null;
+  currency: string | null;
+  payment_method_type: string | null;
+  subscription_id: string | null;
+  customer_id: string | null;
+  customer_email: string | null;
+  created_at: string | null;
+  metadata: Record<string, unknown> | null;
+  error_code: string | null;
+  error_message: string | null;
+}
+
+const REQUEST_TIMEOUT_MS = 20000;
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return value && typeof value === 'object'
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
+function asString(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed ? trimmed : null;
+}
+
+function asNumber(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value === 'string' && value.trim()) {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  return null;
+}
+
+/** CustomerLimitedDetailsResponse: `customer_id` and `email`. */
+function readCustomer(value: unknown): { id: string | null; email: string | null } {
+  const customer = asRecord(value);
+  return {
+    id: asString(customer.customer_id) ?? asString(customer.customerId),
+    email: asString(customer.email),
+  };
+}
+
+function normalizeSubscription(raw: unknown): DodoSubscription {
+  const row = asRecord(raw);
+  const subscriptionId = asString(row.subscription_id);
+  if (!subscriptionId) {
+    throw new DodoApiError(
+      'Dodo returned a subscription without a subscription_id.',
+      502
+    );
+  }
+  const customer = readCustomer(row.customer);
+  return {
+    subscription_id: subscriptionId,
+    status: asString(row.status),
+    currency: asString(row.currency),
+    recurring_pre_tax_amount: asNumber(row.recurring_pre_tax_amount),
+    next_billing_date: asString(row.next_billing_date),
+    previous_billing_date: asString(row.previous_billing_date),
+    cancelled_at: asString(row.cancelled_at),
+    cancel_at_next_billing_date:
+      typeof row.cancel_at_next_billing_date === 'boolean'
+        ? row.cancel_at_next_billing_date
+        : null,
+    product_id: asString(row.product_id),
+    customer_id: customer.id,
+    customer_email: customer.email,
+    metadata: row.metadata ? asRecord(row.metadata) : null,
+  };
+}
+
+function normalizePayment(raw: unknown): DodoPayment {
+  const row = asRecord(raw);
+  const paymentId = asString(row.payment_id);
+  if (!paymentId) {
+    throw new DodoApiError('Dodo returned a payment without a payment_id.', 502);
+  }
+  const customer = readCustomer(row.customer);
+  return {
+    payment_id: paymentId,
+    status: asString(row.status),
+    total_amount: asNumber(row.total_amount),
+    refunded_amount: asNumber(row.refunded_amount),
+    currency: asString(row.currency),
+    payment_method_type:
+      asString(row.payment_method_type) ?? asString(row.payment_method),
+    subscription_id:
+      asString(row.subscription_id) ??
+      asString(Array.isArray(row.subscription_ids)
+        ? row.subscription_ids[0]
+        : null),
+    customer_id: customer.id,
+    customer_email: customer.email,
+    created_at: asString(row.created_at),
+    metadata: row.metadata ? asRecord(row.metadata) : null,
+    error_code: asString(row.error_code),
+    error_message: asString(row.error_message),
+  };
+}
+
+export interface DodoClientOptions {
+  /** Overrides the base URL. Used by tests to point at a local stub. */
+  baseUrl?: string;
+  /** Injected fetch, mainly for tests. */
+  fetchImpl?: typeof fetch;
+}
+
+export class DodoClient {
+  private readonly config: DodoPaymentsConfig;
+  private readonly baseUrl: string;
+  private readonly fetchImpl: typeof fetch;
+
+  constructor(config: DodoPaymentsConfig, options: DodoClientOptions = {}) {
+    this.config = config;
+    this.baseUrl = (options.baseUrl ?? config.baseUrl).replace(/\/+$/, '');
+    this.fetchImpl = options.fetchImpl ?? fetch;
+  }
+
+  private async request<T>(
+    method: string,
+    path: string,
+    body?: unknown,
+    idempotencyKey?: string
+  ): Promise<T> {
+    if (!this.config.apiKey) {
+      throw new DodoNotConfiguredError();
+    }
+
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${this.config.apiKey}`,
+      Accept: 'application/json',
+    };
+    if (body !== undefined) headers['Content-Type'] = 'application/json';
+    // Dodo supports an Idempotency-Key header; a repeated checkout POST with
+    // the same key returns the original session instead of opening a second one.
+    if (idempotencyKey) headers['Idempotency-Key'] = idempotencyKey;
+
+    let response: Response;
+    try {
+      response = await this.fetchImpl(`${this.baseUrl}${path}`, {
+        method,
+        headers,
+        body: body === undefined ? undefined : JSON.stringify(body),
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      });
+    } catch (err) {
+      throw new DodoApiError(
+        `Dodo Payments could not be reached: ${
+          err instanceof Error ? err.message : 'network error'
+        }`,
+        502
+      );
+    }
+
+    const text = await response.text();
+    let parsed: unknown = null;
+    if (text) {
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        parsed = null;
+      }
+    }
+
+    if (!response.ok) {
+      const payload = asRecord(parsed);
+      const message =
+        asString(payload.message) ??
+        asString(payload.error) ??
+        `Dodo Payments returned HTTP ${response.status}.`;
+      // Log server-side detail only; the caller decides what is safe to show.
+      console.error('[dodo] request failed', {
+        method,
+        path,
+        status: response.status,
+        message,
+      });
+      throw new DodoApiError(message, response.status, asString(payload.code));
+    }
+
+    return parsed as T;
+  }
+
+  /**
+   * Creates a hosted checkout session for exactly one subscription product.
+   * `productId` is resolved server-side from the plan; the browser never sends
+   * a product id, price or amount.
+   */
+  async createSubscriptionCheckout(input: {
+    productId: string;
+    customerEmail: string;
+    customerName?: string | null;
+    /** Server-derived metadata, e.g. the Mavly user id. */
+    metadata: Record<string, unknown>;
+    /** Stable per checkout attempt, so retries cannot open two sessions. */
+    idempotencyKey: string;
+  }): Promise<DodoCheckoutSession> {
+    const body = {
+      product_cart: [{ product_id: input.productId, quantity: 1 }],
+      customer: {
+        email: input.customerEmail,
+        ...(input.customerName ? { name: input.customerName } : {}),
+      },
+      metadata: input.metadata,
+      return_url: this.config.successUrl,
+      cancel_url: this.config.cancelUrl,
+    };
+
+    const payload = await this.request<unknown>(
+      'POST',
+      '/checkouts',
+      body,
+      input.idempotencyKey
+    );
+
+    const row = asRecord(payload);
+    const sessionId = asString(row.session_id);
+    const checkoutUrl = asString(row.checkout_url);
+    if (!sessionId || !checkoutUrl) {
+      throw new DodoApiError(
+        'Dodo Payments did not return a hosted checkout URL.',
+        502
+      );
+    }
+    return { session_id: sessionId, checkout_url: checkoutUrl };
+  }
+
+  /**
+   * Creates a hosted checkout for a ONE-TIME product (a credit pack).
+   *
+   * A one-time product produces a payment, not a subscription: no mandate is
+   * created and nothing recurs. `productId` is resolved server-side from the
+   * pack catalog, and the price and credit quantity never travel from the
+   * browser.
+   */
+  async createOneTimeCheckout(input: {
+    productId: string;
+    customerEmail: string;
+    customerName?: string | null;
+    metadata: Record<string, unknown>;
+    idempotencyKey: string;
+  }): Promise<DodoCheckoutSession> {
+    const body = {
+      product_cart: [{ product_id: input.productId, quantity: 1 }],
+      customer: {
+        email: input.customerEmail,
+        ...(input.customerName ? { name: input.customerName } : {}),
+      },
+      metadata: input.metadata,
+      return_url: this.config.successUrl,
+      cancel_url: this.config.cancelUrl,
+    };
+
+    const payload = await this.request<unknown>(
+      'POST',
+      '/checkouts',
+      body,
+      input.idempotencyKey
+    );
+
+    const row = asRecord(payload);
+    const sessionId = asString(row.session_id);
+    const checkoutUrl = asString(row.checkout_url);
+    if (!sessionId || !checkoutUrl) {
+      throw new DodoApiError(
+        'Dodo Payments did not return a hosted checkout URL.',
+        502
+      );
+    }
+    return { session_id: sessionId, checkout_url: checkoutUrl };
+  }
+
+  async getSubscription(subscriptionId: string): Promise<DodoSubscription> {
+    const payload = await this.request<unknown>(
+      'GET',
+      `/subscriptions/${encodeURIComponent(subscriptionId)}`
+    );
+    return normalizeSubscription(payload);
+  }
+
+  async getPayment(paymentId: string): Promise<DodoPayment> {
+    const payload = await this.request<unknown>(
+      'GET',
+      `/payments/${encodeURIComponent(paymentId)}`
+    );
+    return normalizePayment(payload);
+  }
+
+  /**
+   * Changes a subscription's plan. `proration_billing_mode` is chosen by the
+   * server, never by the client.
+   */
+  async changePlan(input: {
+    subscriptionId: string;
+    productId: string;
+    prorationBillingMode:
+      | 'prorated_immediately'
+      | 'prorated_immediately_keep_cycle'
+      | 'full_immediately'
+      | 'difference_immediately'
+      | 'do_not_bill';
+    idempotencyKey: string;
+  }): Promise<{ subscription: DodoSubscription | null }> {
+    const payload = await this.request<unknown>(
+      'POST',
+      `/subscriptions/${encodeURIComponent(input.subscriptionId)}/change-plan`,
+      {
+        product_id: input.productId,
+        quantity: 1,
+        proration_billing_mode: input.prorationBillingMode,
+      },
+      input.idempotencyKey
+    );
+
+    const row = asRecord(payload);
+    if (!row.subscription_id) return { subscription: null };
+    return { subscription: normalizeSubscription(row) };
+  }
+
+  /**
+   * Cancels a subscription. `cancel_at_next_billing_date: true` keeps access
+   * until the paid period ends, which is what Mavly's "cancel" button does.
+   */
+  async cancelSubscription(input: {
+    subscriptionId: string;
+    cancelAtNextBillingDate: boolean;
+    idempotencyKey: string;
+  }): Promise<DodoSubscription> {
+    const payload = await this.request<unknown>(
+      'PATCH',
+      `/subscriptions/${encodeURIComponent(input.subscriptionId)}`,
+      { cancel_at_next_billing_date: input.cancelAtNextBillingDate },
+      input.idempotencyKey
+    );
+    return normalizeSubscription(payload);
+  }
+
+  /** Opens the Dodo-hosted customer billing portal. */
+  async createCustomerPortalSession(input: {
+    customerId: string;
+    returnUrl?: string;
+  }): Promise<{ link: string }> {
+    const params = new URLSearchParams();
+    if (input.returnUrl) params.set('return_url', input.returnUrl);
+    const query = params.toString();
+    const payload = await this.request<unknown>(
+      'POST',
+      `/customers/${encodeURIComponent(input.customerId)}/customer-portal/session${
+        query ? `?${query}` : ''
+      }`
+    );
+    const link = asString(asRecord(payload).link);
+    if (!link) {
+      throw new DodoApiError(
+        'Dodo Payments did not return a billing portal link.',
+        502
+      );
+    }
+    return { link };
+  }
+
+  /**
+   * Verifies a product exists, is a subscription product, and returns its
+   * authoritative price. Used to reconcile what was actually sold.
+   */
+  async getProduct(productId: string): Promise<{
+    product_id: string;
+    is_recurring: boolean;
+    price: number | null;
+    currency: string | null;
+  }> {
+    const payload = await this.request<unknown>(
+      'GET',
+      `/products/${encodeURIComponent(productId)}`
+    );
+    const row = asRecord(payload);
+    const id = asString(row.product_id);
+    if (!id) {
+      throw new DodoApiError('Dodo returned a product without a product_id.', 502);
+    }
+    return {
+      product_id: id,
+      is_recurring: row.is_recurring === true,
+      price: asNumber(row.price),
+      currency: asString(row.currency),
+    };
+  }
+}

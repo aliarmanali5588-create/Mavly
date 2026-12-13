@@ -156,6 +156,23 @@ test('the Supabase auth hook endpoint rejects unsigned requests before RPC acces
     supabaseServiceRoleKey: '',
     supabaseAuthHookSecret: 'v1,whsec_dGVzdC1zdGFuZGFyZC13ZWJob29rLXNlY3JldA==',
     ipInfoToken: '',
+    dodo: {
+      apiKey: '',
+      webhookKey: '',
+      environment: 'test_mode',
+      baseUrl: 'https://test.dodopayments.com',
+      productIds: { starter: '', pro: '', agency: '' },
+      creditPackProductIds: {
+        mini: '',
+        basic: '',
+        growth: '',
+        pro: '',
+        business: '',
+        enterprise: '',
+      },
+      successUrl: 'http://localhost:3000/dashboard/settings/billing?payment=success',
+      cancelUrl: 'http://localhost:3000/dashboard/pricing?payment=cancelled',
+    },
   };
   const server = createApiApp(serverConfig).listen(0);
   await new Promise<void>((resolve) => server.once('listening', resolve));

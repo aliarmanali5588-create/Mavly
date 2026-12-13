@@ -34,6 +34,7 @@ import {
 import { TemplatesGalleryPage } from './templates/TemplatesGalleryPage';
 import { TemplatePreviewPage } from './templates/TemplatePreviewPage';
 import { PlatformAnnouncementBanner } from '../announcements/PlatformAnnouncementBanner';
+import { useMavlyCheckout } from '../billing/MavlyCheckoutProvider';
 
 interface DashboardLayoutProps {
   activeRoute: DashboardRoute;
@@ -52,6 +53,9 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({
   onNavigate,
 }) => {
   const { user, accessToken } = useAuth();
+  const checkout = useMavlyCheckout();
+  // Falls back to the sign-in route when the provider is not mounted.
+  const startCheckout = checkout?.startCheckout ?? (({ plan: _plan, cycle: _cycle }) => onNavigate('/login'));
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [profileOverride, setProfileOverride] = useState<
@@ -319,6 +323,7 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({
           {activeRoute === '/dashboard/pricing' && (
             <DashboardPricingPage
               onNavigateToLogin={() => onNavigate('/login')}
+              onSelectPlan={startCheckout}
             />
           )}
 

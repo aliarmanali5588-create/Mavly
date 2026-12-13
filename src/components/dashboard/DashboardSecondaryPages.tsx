@@ -4,6 +4,8 @@ import { ArrowUpRight, BookOpen, Layers, Users } from 'lucide-react';
 import homeBannerUrl from '../../../HomeBanner.avif';
 import { MavlyButton } from '../MavlyButton';
 import { PricingSection } from '../PricingSection';
+import type { MavlyPlanId } from '../../services/billingApi';
+import { CreditPacksSection } from '../billing/CreditPacksSection';
 
 const easeMinimal = [0.16, 1, 0.3, 1] as const;
 
@@ -12,10 +14,15 @@ const easeMinimal = [0.16, 1, 0.3, 1] as const;
 /* -------------------------------------------------------------------------- */
 interface DashboardPricingPageProps {
   onNavigateToLogin: () => void;
+  onSelectPlan?: (input: {
+    plan: MavlyPlanId;
+    cycle: 'monthly' | 'yearly';
+  }) => void;
 }
 
 export const DashboardPricingPage: React.FC<DashboardPricingPageProps> = ({
   onNavigateToLogin,
+  onSelectPlan,
 }) => {
   return (
     <div className="relative flex-1 w-full overflow-hidden bg-[var(--color-background)]">
@@ -47,7 +54,11 @@ export const DashboardPricingPage: React.FC<DashboardPricingPageProps> = ({
         <PricingSection
           variant="dashboard"
           onNavigateToLogin={onNavigateToLogin}
+          onSelectPlan={onSelectPlan}
         />
+        {/* Dashboard-only: one-time credit packs, below the subscription
+            cards. The public landing pricing section is untouched. */}
+        <CreditPacksSection />
       </div>
     </div>
   );

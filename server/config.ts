@@ -2,6 +2,17 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import dotenv from 'dotenv';
+import {
+  MAVLY_PLAN_IDS,
+  type MavlyPlanId,
+  resolveDodoBaseUrl,
+  resolveDodoEnvironment,
+} from './payments/plans.ts';
+import {
+  CREDIT_PACK_ENV_VARS,
+  MAVLY_CREDIT_PACK_IDS,
+  type MavlyCreditPackId,
+} from './payments/creditPacks.ts';
 
 export const VALID_AGENT_TIERS = [
   'auto',
@@ -36,7 +47,37 @@ export interface ServerConfig {
   supabaseServiceRoleKey: string;
   supabaseAuthHookSecret: string;
   ipInfoToken: string;
+
+  /** Dodo Payments server-side credentials. Never sent to the browser. */
+  dodo: DodoPaymentsConfig;
 }
+
+export type DodoEnvironment = 'test_mode' | 'live_mode';
+
+export interface DodoPaymentsConfig {
+  /** `DODO_PAYMENTS_API_KEY` — a test key starts with `dodo_test_`. */
+  apiKey: string;
+  /**
+   * `DODO_PAYMENTS_WEBHOOK_KEY` — the endpoint signing secret (`whsec_...`).
+   * Dodo's SDKs and docs call this the webhook key; Mavly accepts the
+   * `DODO_PAYMENTS_WEBHOOK_SECRET` alias so either name works.
+   */
+  webhookKey: string;
+  environment: DodoEnvironment;
+  /** Base URL derived from the environment; never configured by hand. */
+  baseUrl: string;
+  /** Subscription product IDs resolved server-side. Never client-supplied. */
+  productIds: Record<MavlyPlanId, string>;
+  /** One-time credit pack product IDs, keyed by pack id. */
+  creditPackProductIds: Record<MavlyCreditPackId, string>;
+  /** Absolute URL the customer lands on after a completed checkout. */
+  successUrl: string;
+  /** Absolute URL the customer lands on after abandoning checkout. */
+  cancelUrl: string;
+}
+
+export const DODO_TEST_BASE_URL = 'https://test.dodopayments.com';
+export const DODO_LIVE_BASE_URL = 'https://live.dodopayments.com';
 
 let envLoaded = false;
 
@@ -129,6 +170,8 @@ export function assertServerConfig(): ServerConfig {
     process.env.SUPABASE_AUTH_HOOK_SECRET?.trim() ?? '';
   const ipInfoToken = process.env.IPINFO_TOKEN?.trim() ?? '';
 
+  const dodo = resolveDodoConfig(isProd);
+
   // A publishable/anon key is not an admin client. The server still verifies
   // sessions and writes through the user's JWT, so RLS stays in charge; warn
   // without ever printing the key so the misconfiguration stays visible.
@@ -150,7 +193,94 @@ export function assertServerConfig(): ServerConfig {
     supabaseServiceRoleKey,
     supabaseAuthHookSecret,
     ipInfoToken,
+    dodo,
   };
+}
+
+/**
+ * Reads Dodo configuration from the environment only. Nothing here is ever
+ * sent to the browser, and a missing value degrades to "checkout unavailable"
+ * rather than to a placeholder credential.
+ */
+export function resolveDodoConfig(isProd: boolean): DodoPaymentsConfig {
+  const apiKey = process.env.DODO_PAYMENTS_API_KEY?.trim() ?? '';
+  const webhookKey =
+    process.env.DODO_PAYMENTS_WEBHOOK_KEY?.trim() ||
+    process.env.DODO_PAYMENTS_WEBHOOK_SECRET?.trim() ||
+    '';
+  const environment = resolveDodoEnvironment(
+    process.env.DODO_PAYMENTS_ENVIRONMENT
+  );
+
+  // A live key in a non-production process, or a test key in production, is a
+  // misconfiguration that would either charge real cards from a laptop or
+  // silently take no money in production. Surface it loudly.
+  if (apiKey.startsWith('dodo_live_') && !isProd) {
+    console.warn(
+      '[mavly-server] WARNING: DODO_PAYMENTS_API_KEY is a live-mode key but NODE_ENV is not production. ' +
+        'Set DODO_PAYMENTS_ENVIRONMENT=test_mode and use a dodo_test_ key outside production.'
+    );
+  }
+  if (apiKey.startsWith('dodo_test_') && isProd) {
+    console.warn(
+      '[mavly-server] WARNING: DODO_PAYMENTS_API_KEY is a test-mode key in production. ' +
+        'Payments will not be real until a dodo_live_ key is configured.'
+    );
+  }
+
+  const productIds = {
+    starter: process.env.DODO_STARTER_PRODUCT_ID?.trim() ?? '',
+    pro: process.env.DODO_PRO_PRODUCT_ID?.trim() ?? '',
+    agency: process.env.DODO_AGENCY_PRODUCT_ID?.trim() ?? '',
+  } satisfies Record<MavlyPlanId, string>;
+
+  const creditPackProductIds = Object.fromEntries(
+    MAVLY_CREDIT_PACK_IDS.map((packId) => {
+      const envVar = CREDIT_PACK_ENV_VARS[packId];
+      return [packId, process.env[envVar]?.trim() ?? ''];
+    })
+  ) as Record<MavlyCreditPackId, string>;
+
+  const missingCreditProducts = MAVLY_CREDIT_PACK_IDS.filter(
+    (packId) => !creditPackProductIds[packId]
+  );
+  if (missingCreditProducts.length > 0) {
+    console.warn(
+      `[mavly-server] NOTICE: Dodo product ids are not configured for credit packs: ${missingCreditProducts.join(
+        ', '
+      )}. Those packs keep checkout disabled until the ids are set.`
+    );
+  }
+
+  const missingProducts = MAVLY_PLAN_IDS.filter((id) => !productIds[id]);
+  if (missingProducts.length > 0) {
+    console.warn(
+      `[mavly-server] NOTICE: Dodo product ids are not configured for: ${missingProducts.join(
+        ', '
+      )}. Checkout for those plans stays disabled until the ids are set.`
+    );
+  }
+
+  const appOrigin = (
+    process.env.VITE_AUTH_ORIGIN?.trim() ||
+    (isProd ? 'https://www.mavly.xyz' : 'http://localhost:3000')
+  ).replace(/\/+$/, '');
+
+  return {
+    apiKey,
+    webhookKey,
+    environment,
+    baseUrl: resolveDodoBaseUrl(environment),
+    productIds,
+    creditPackProductIds,
+    successUrl: process.env.DODO_PAYMENTS_SUCCESS_URL?.trim() || `${appOrigin}/dashboard/settings/billing?payment=success`,
+    cancelUrl: process.env.DODO_PAYMENTS_CANCEL_URL?.trim() || `${appOrigin}/dashboard/pricing?payment=cancelled`,
+  };
+}
+
+/** True when checkout can be attempted at all. */
+export function isDodoConfigured(config: DodoPaymentsConfig): boolean {
+  return Boolean(config.apiKey);
 }
 
 export function normalizeAgentTier(input: unknown): AgentTier {
