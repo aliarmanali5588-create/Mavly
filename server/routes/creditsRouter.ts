@@ -78,8 +78,17 @@ export function createCreditsRouter(config: ServerConfig): Router {
 
   router.get('/summary', requireUser, async (req: CreditRequest, res) => {
     const user = req.verifiedUser!;
-    const result = await engine.readSummary(user.id);
+    // Prefer the caller's own RLS-scoped client so a deployment without a
+    // service-role key can still read balances. Writes are unaffected: the
+    // scoped engine reports active=false and holds no admin client.
+    const scoped = engine.forClient(req.supabaseClient ?? null);
+    const result = await scoped.readSummary(user.id);
     if (!result.ok) {
+      console.error('[credits] summary read failed:', {
+        userId: user.id,
+        code: result.code,
+        message: result.message,
+      });
       sendError(
         res,
         result.code === 'CREDIT_ENGINE_UNAVAILABLE' ? 503 : 500,
@@ -96,8 +105,14 @@ export function createCreditsRouter(config: ServerConfig): Router {
     const user = req.verifiedUser!;
     const limitRaw = Number(req.query.limit ?? 50);
     const limit = Number.isFinite(limitRaw) ? limitRaw : 50;
-    const result = await engine.listTransactions(user.id, limit);
+    const scoped = engine.forClient(req.supabaseClient ?? null);
+    const result = await scoped.listTransactions(user.id, limit);
     if (!result.ok) {
+      console.error('[credits] transaction history read failed:', {
+        userId: user.id,
+        code: result.code,
+        message: result.message,
+      });
       sendError(
         res,
         result.code === 'CREDIT_ENGINE_UNAVAILABLE' ? 503 : 500,

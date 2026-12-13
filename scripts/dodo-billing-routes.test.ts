@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createApiApp } from '../server/app.ts';
 import { resolveDodoConfig, type ServerConfig } from '../server/config.ts';
 import { resolveCreditEngineSettings } from '../server/credits/config.ts';
-
+import { resolveReferralConfig } from '../server/referrals/config.ts';
 /**
  * End-to-end billing route tests against a stubbed Dodo API.
  *
@@ -44,6 +44,7 @@ const config: ServerConfig = {
   ipInfoToken: '',
   dodo,
   credits: resolveCreditEngineSettings({} as NodeJS.ProcessEnv),
+  referrals: resolveReferralConfig(false),
 };
 
 /** Minimal fetch stub: every Supabase call fails as unauthenticated. */

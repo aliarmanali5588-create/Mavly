@@ -88,6 +88,9 @@ let cachedAdminSignature = '';
 let cachedAuthClient: SupabaseClient | null = null;
 let cachedAuthSignature = '';
 
+let cachedPublicClient: SupabaseClient | null = null;
+let cachedPublicSignature = '';
+
 /**
  * Service-role client: bypasses RLS, so every query that uses it must filter
  * by owner_id explicitly. It is only created when the configured key really is
@@ -138,6 +141,27 @@ export function getSupabaseAuthClient(config: ServerConfig): SupabaseClient | nu
   }
 
   return cachedAuthClient;
+}
+
+/**
+ * Anonymous client for public, unauthenticated RPCs (for example referral
+ * click tracking). No user token is attached, so `auth.uid()` is null and RLS
+ * runs as `anon`. Only security-definer functions explicitly granted to
+ * `anon` are reachable.
+ */
+export function getSupabasePublicClient(
+  config: ServerConfig
+): SupabaseClient | null {
+  const key = config.supabaseAnonKey || config.supabaseServiceRoleKey;
+  if (!config.supabaseUrl || !key) return null;
+
+  const nextSig = `${config.supabaseUrl}::${key}`;
+  if (!cachedPublicClient || cachedPublicSignature !== nextSig) {
+    cachedPublicClient = createClient(config.supabaseUrl, key, clientOptions());
+    cachedPublicSignature = nextSig;
+  }
+
+  return cachedPublicClient;
 }
 
 /**

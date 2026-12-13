@@ -22,7 +22,14 @@ import type { CreditEngineSettings } from './config.ts';
 
 export interface CreditEngineHandle {
   settings: CreditEngineSettings;
+  /** Service-role client, or null when no real secret key is configured. */
   admin: SupabaseClient | null;
+  /**
+   * Role actually used for database access. `admin` when a real service-role
+   * key is configured, otherwise the RLS-scoped client built from the
+   * verified caller's own access token. Writes still require `admin`.
+   */
+  db: SupabaseClient | null;
   /** True only when billing is enabled, approved and the DB is reachable. */
   active: boolean;
   configError: string | null;
@@ -72,6 +79,9 @@ export function createCreditEngine(config: ServerConfig): CreditEngineHandle {
   return {
     settings,
     admin: client,
+    // Until a real service-role key is configured, database access uses the
+    // caller's own RLS-scoped client (supplied per request by the router).
+    db: client,
     active: settings.active && Boolean(client),
     configError,
   };
@@ -90,34 +100,71 @@ interface AccountRow {
 }
 
 export class CreditEngine {
-  constructor(private readonly handle: CreditEngineHandle) {}
+  private readonly engineSettings: CreditEngineSettings;
+  private readonly adminClient: SupabaseClient | null;
+  private readonly dbClient: SupabaseClient | null;
+  private readonly engineActive: boolean;
+  private readonly engineConfigError: string | null;
+
+  constructor(private readonly handle: CreditEngineHandle) {
+    this.engineSettings = handle.settings;
+    this.adminClient = handle.admin;
+    this.dbClient = handle.db ?? handle.admin;
+    this.engineActive = handle.active;
+    this.engineConfigError = handle.configError;
+  }
+
+  /**
+   * A read-only view of this engine bound to one caller's RLS-scoped client.
+   *
+   * Deployments without a service-role key still serve balance reads: the
+   * database itself restricts every row to the verified caller. The view can
+   * never deduct, reserve or settle, whatever the master switch says.
+   */
+  forClient(client: SupabaseClient | null): CreditEngine {
+    if (!client || client === this.adminClient) return this;
+    const scoped = new CreditEngine({
+      settings: this.settings,
+      admin: null,
+      db: client,
+      active: false,
+      configError: this.engineConfigError,
+    });
+    return scoped;
+  }
 
   get active(): boolean {
-    return this.handle.active;
+    return this.engineActive;
   }
 
   get settings(): CreditEngineSettings {
-    return this.handle.settings;
+    return this.engineSettings;
   }
 
   get configError(): string | null {
-    return this.handle.configError;
+    return this.engineConfigError;
   }
 
+  /** Client used for reads: the caller's client, else the service-role one. */
+  private db(): SupabaseClient | null {
+    return this.dbClient ?? this.adminClient;
+  }
+
+  /** Client allowed to change balances. Never the caller's client. */
   private admin(): SupabaseClient | null {
-    return this.handle.admin;
+    return this.adminClient;
   }
 
   private conversionRate(): string {
-    const rate = this.handle.settings.conversionRate;
+    const rate = this.engineSettings.conversionRate;
     if (!rate) throw new Error('CONVERSION_RATE_NOT_CONFIGURED');
     return rate;
   }
 
   /** Current authoritative balance plus the latest settled usage. */
   async readSummary(userId: string): Promise<Result<{ summary: CreditSummary }>> {
-    const admin = this.admin();
-    if (!admin) {
+    const db = this.db();
+    if (!db) {
       return {
         ok: false,
         code: 'CREDIT_ENGINE_UNAVAILABLE',
@@ -125,7 +172,7 @@ export class CreditEngine {
       };
     }
 
-    const { data, error } = await admin.rpc('credit_engine_account', {
+    const { data, error } = await db.rpc('credit_engine_account', {
       p_user_id: userId,
     });
     if (error || !data) {
@@ -138,14 +185,14 @@ export class CreditEngine {
     const account = data as AccountRow;
 
     const [entitlementRes, usageRes, pendingRes] = await Promise.all([
-      admin
+      db
         .from('mavly_billing_entitlements')
         .select(
           'plan, status, current_period_start, current_period_end, billing_cycle'
         )
         .eq('mavly_user_id', userId)
         .maybeSingle(),
-      admin
+      db
         .from('credit_transactions')
         .select(
           'mavly_credits, totalum_credits, description, created_at'
@@ -159,7 +206,7 @@ export class CreditEngine {
         .order('created_at', { ascending: false })
         .limit(1)
         .maybeSingle(),
-      admin
+      db
         .from('credit_transactions')
         .select('id', { count: 'exact', head: true })
         .eq('user_id', userId)
@@ -201,7 +248,7 @@ export class CreditEngine {
       entitlement?.current_period_start ?? new Date(monthStart).toISOString();
     const periodEnd = entitlement?.current_period_end ?? null;
 
-    let periodQuery = admin
+    let periodQuery = db
       .from('credit_transactions')
       .select('mavly_credits, transaction_type, created_at')
       .eq('user_id', userId)
@@ -285,8 +332,8 @@ export class CreditEngine {
     userId: string,
     limit = 50
   ): Promise<Result<{ transactions: Array<Record<string, unknown>> }>> {
-    const admin = this.admin();
-    if (!admin) {
+    const db = this.db();
+    if (!db) {
       return {
         ok: false,
         code: 'CREDIT_ENGINE_UNAVAILABLE',
@@ -294,7 +341,7 @@ export class CreditEngine {
       };
     }
     const bounded = Math.min(Math.max(1, Math.round(limit)), 200);
-    const { data, error } = await admin
+    const { data, error } = await db
       .from('credit_transactions')
       .select(
         'id, project_id, totalum_project_id, totalum_run_id, operation_id, transaction_type, credit_source, mavly_credits, totalum_credits, conversion_rate, status, description, created_at'
@@ -348,7 +395,7 @@ export class CreditEngine {
       };
     }
 
-    const amount = input.amount ?? this.settings.reservationCredits;
+    const amount = input.amount ?? this.engineSettings.reservationCredits;
     const reservationKey = `reserve:gen:${input.userId}:${input.totalumProjectId}:${input.operationId}`;
 
     const { data, error } = await admin.rpc('credit_engine_reserve', {

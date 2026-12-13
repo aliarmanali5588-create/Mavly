@@ -39,6 +39,10 @@ import {
 import { AdminRouter } from './components/admin/AdminRouter';
 import { PlatformAnnouncementBanner } from './components/announcements/PlatformAnnouncementBanner';
 import { MavlyCheckoutProvider } from './components/billing/MavlyCheckoutProvider';
+import {
+  ReferralClaimer,
+  ReferralClickTracker,
+} from './components/referrals/ReferralTracking';
 import { useAdaptiveFavicon } from './utils/adaptiveFavicon';
 import { ThemeProvider } from './context/ThemeContext';
 import { AuthProvider, useAuth } from './context/AuthContext';
@@ -633,6 +637,8 @@ export default function App() {
       <AuthProvider>
         <AccountStatusProvider>
           <MavlyCheckoutProvider>
+            <ReferralClickTracker />
+            <ReferralClaimer />
             <AppRoutes />
           </MavlyCheckoutProvider>
         </AccountStatusProvider>

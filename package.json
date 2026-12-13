@@ -12,7 +12,10 @@
     "lint": "tsc --noEmit",
     "test:device-security": "tsx --test server/deviceSecurity.test.ts",
     "test:credit-engine": "tsx --test scripts/credit-engine.test.ts",
-    "test:entitlements": "tsx --test scripts/entitlements.test.ts"
+    "test:entitlements": "tsx --test scripts/entitlements.test.ts",
+    "test:referrals": "tsx --test scripts/referrals.test.ts",
+    "test:referrals-sql": "tsx --test scripts/referrals-sql.test.ts",
+    "test:referral-link": "tsx --test scripts/referral-link.test.ts"
   },
   "dependencies": {
     "@base-ui/react": "^1.9.0",
@@ -45,6 +48,7 @@
     "vite": "^8.3.0"
   },
   "devDependencies": {
+    "@electric-sql/pglite": "^0.6.3",
     "@types/express": "^4.17.21",
     "@types/node": "^22.14.0",
     "@types/react": "^19.3.0",

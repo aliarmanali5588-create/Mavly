@@ -4,6 +4,7 @@ import test from 'node:test';
 import { createApiApp } from './app.ts';
 import type { ServerConfig } from './config.ts';
 import { resolveCreditEngineSettings } from './credits/config.ts';
+import { resolveReferralConfig } from './referrals/config.ts';
 import {
   assessRiskSignals,
   hmacHash,
@@ -175,6 +176,7 @@ test('the Supabase auth hook endpoint rejects unsigned requests before RPC acces
       cancelUrl: 'http://localhost:3000/dashboard/pricing?payment=cancelled',
     },
     credits: resolveCreditEngineSettings({} as NodeJS.ProcessEnv),
+    referrals: resolveReferralConfig(false),
   };
   const server = createApiApp(serverConfig).listen(0);
   await new Promise<void>((resolve) => server.once('listening', resolve));

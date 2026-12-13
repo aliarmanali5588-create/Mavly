@@ -7,6 +7,7 @@ import { getSupabaseAdminClient } from '../supabaseAdmin.ts';
 import { DodoClient, DodoApiError, DodoNotConfiguredError } from '../payments/dodoClient.ts';
 import { BillingService, reconcileSubscription } from '../payments/billingService.ts';
 import { getCreditEngine } from '../credits/creditEngine.ts';
+import { ReferralService } from '../referrals/service.ts';
 import { verifyDodoWebhookRequest } from '../payments/dodoWebhooks.ts';
 import {
   DEFAULT_CREDIT_PACK_ID,
@@ -73,6 +74,7 @@ function makeIdempotencyKey(prefix: string, parts: unknown[]): string {
 export function createBillingRouter(config: ServerConfig): Router {
   const router = Router();
   const billing = new BillingService(config);
+  const referrals = new ReferralService(config.referrals, config.hmacSecret);
 
   // -------------------------------------------------------------------------
   // Checkout
@@ -819,6 +821,25 @@ export function createBillingRouter(config: ServerConfig): Router {
       },
       String(eventId)
     );
+
+    // The referral engine runs on the same verified event. It is idempotent
+    // (`referral:reward:<referred_user_id>`), so a duplicate delivery, a
+    // renewal or an upgrade can never create a second reward. Failures here
+    // must not turn an acknowledged billing webhook into a retry loop.
+    try {
+      await referrals.handleProviderEvent(
+        adminClient,
+        String(payload.type ?? ''),
+        payload.data && typeof payload.data === 'object'
+          ? (payload.data as Record<string, unknown>)
+          : {}
+      );
+    } catch (err) {
+      console.error('[billing] referral hook failed', {
+        eventId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
 
     if (outcome === 'error') {
       console.error('[billing] webhook application failed', { eventId });

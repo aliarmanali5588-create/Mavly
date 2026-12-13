@@ -17,6 +17,10 @@ import {
   resolveCreditEngineSettings,
   type CreditEngineSettings,
 } from './credits/config.ts';
+import {
+  resolveReferralConfig,
+  type ReferralConfig,
+} from './referrals/config.ts';
 
 export const VALID_AGENT_TIERS = [
   'auto',
@@ -57,6 +61,9 @@ export interface ServerConfig {
 
   /** Credit engine settings and safety gates. Server-side only. */
   credits: CreditEngineSettings;
+
+  /** Referral attribution and reward settings. Server-side only. */
+  referrals: ReferralConfig;
 }
 
 export type DodoEnvironment = 'test_mode' | 'live_mode';
@@ -179,6 +186,13 @@ export function assertServerConfig(): ServerConfig {
 
   const dodo = resolveDodoConfig(isProd);
   const credits = resolveCreditEngineSettings(process.env);
+  const referrals = resolveReferralConfig(isProd);
+
+  if (!referrals.rewardsEnabled) {
+    console.warn(
+      '[mavly-server] REFERRALS: REFERRAL_REWARDS_ENABLED is false. Referral clicks, attribution and rewards stay disabled until the flag is enabled.'
+    );
+  }
 
   for (const error of credits.errors) {
     console.error(`[mavly-server] CREDIT ENGINE CONFIG: ${error}`);
@@ -212,6 +226,7 @@ export function assertServerConfig(): ServerConfig {
     ipInfoToken,
     dodo,
     credits,
+    referrals,
   };
 }
 

@@ -152,8 +152,6 @@ export const INITIAL_DEMO_SUBDOMAINS: readonly DemoDomainEntry[] = [
   },
 ];
 
-export const DEMO_REFERRAL_PREVIEW_URL = 'https://mavly.xyz/?ref=demo';
-
 export interface AccountProfileState {
   initials: string;
   name: string;
