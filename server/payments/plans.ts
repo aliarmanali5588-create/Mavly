@@ -28,6 +28,15 @@ export interface MavlyPlanDefinition {
   yearlyMinor: number;
   /** Environment variable holding the Dodo subscription product id. */
   productIdEnvVar: 'DODO_STARTER_PRODUCT_ID' | 'DODO_PRO_PRODUCT_ID' | 'DODO_AGENCY_PRODUCT_ID';
+  /**
+   * Environment variable holding the Dodo product for the YEARLY billing
+   * cycle of the same plan. Dodo treats a yearly plan as its own product,
+   * so monthly and yearly ids are configured separately.
+   */
+  yearlyProductIdEnvVar:
+    | 'DODO_STARTER_YEARLY_PRODUCT_ID'
+    | 'DODO_PRO_YEARLY_PRODUCT_ID'
+    | 'DODO_AGENCY_YEARLY_PRODUCT_ID';
 }
 
 export const MAVLY_PLANS: Record<MavlyPlanId, MavlyPlanDefinition> = {
@@ -38,6 +47,7 @@ export const MAVLY_PLANS: Record<MavlyPlanId, MavlyPlanDefinition> = {
     monthlyMinor: 1900,
     yearlyMinor: 18240,
     productIdEnvVar: 'DODO_STARTER_PRODUCT_ID',
+    yearlyProductIdEnvVar: 'DODO_STARTER_YEARLY_PRODUCT_ID',
   },
   pro: {
     id: 'pro',
@@ -46,6 +56,7 @@ export const MAVLY_PLANS: Record<MavlyPlanId, MavlyPlanDefinition> = {
     monthlyMinor: 2900,
     yearlyMinor: 27840,
     productIdEnvVar: 'DODO_PRO_PRODUCT_ID',
+    yearlyProductIdEnvVar: 'DODO_PRO_YEARLY_PRODUCT_ID',
   },
   agency: {
     id: 'agency',
@@ -54,6 +65,7 @@ export const MAVLY_PLANS: Record<MavlyPlanId, MavlyPlanDefinition> = {
     monthlyMinor: 5900,
     yearlyMinor: 56640,
     productIdEnvVar: 'DODO_AGENCY_PRODUCT_ID',
+    yearlyProductIdEnvVar: 'DODO_AGENCY_YEARLY_PRODUCT_ID',
   },
 };
 

@@ -5,6 +5,7 @@ import { createApiApp } from './app.ts';
 import type { ServerConfig } from './config.ts';
 import { resolveVercelConfig } from './vercel/config.ts';
 import { resolveGitHubConfig } from './github/config.ts';
+import { resolveCloudflareConfig } from './cloudflare/config.ts';
 import { resolveCreditEngineSettings } from './credits/config.ts';
 import { resolveReferralConfig } from './referrals/config.ts';
 import {
@@ -162,12 +163,14 @@ test('the Supabase auth hook endpoint rejects unsigned requests before RPC acces
     ipInfoToken: '',
     vercel: resolveVercelConfig({}),
     github: resolveGitHubConfig({}),
+    cloudflare: resolveCloudflareConfig({}),
     dodo: {
       apiKey: '',
       webhookKey: '',
       environment: 'test_mode',
       baseUrl: 'https://test.dodopayments.com',
       productIds: { starter: '', pro: '', agency: '' },
+      yearlyProductIds: { starter: '', pro: '', agency: '' },
       creditPackProductIds: {
         mini: '',
         basic: '',

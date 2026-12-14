@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import { Router, type Request, type Response } from 'express';
 import type { ServerConfig } from '../config.ts';
-import { isDodoConfigured } from '../config.ts';
+import { isDodoConfigured, productIdForCycle } from '../config.ts';
 import { verifySupabaseRequestUser } from '../supabaseAdmin.ts';
 import { getSupabaseAdminClient } from '../supabaseAdmin.ts';
 import { DodoClient, DodoApiError, DodoNotConfiguredError } from '../payments/dodoClient.ts';
@@ -124,7 +124,7 @@ export function createBillingRouter(config: ServerConfig): Router {
       return;
     }
 
-    const productId = config.dodo.productIds[plan];
+    const productId = productIdForCycle(config.dodo, plan, cycle);
     if (!productId) {
       sendError(
         res,

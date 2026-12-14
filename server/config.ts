@@ -4,6 +4,7 @@ import path from 'node:path';
 import dotenv from 'dotenv';
 import {
   MAVLY_PLAN_IDS,
+  type MavlyBillingCycle,
   type MavlyPlanId,
   resolveDodoBaseUrl,
   resolveDodoEnvironment,
@@ -23,6 +24,10 @@ import {
 } from './referrals/config.ts';
 import { resolveVercelConfig, type VercelConfig } from './vercel/config.ts';
 import { resolveGitHubConfig, type GitHubConfig } from './github/config.ts';
+import {
+  resolveCloudflareConfig,
+  type CloudflareConfig,
+} from './cloudflare/config.ts';
 
 export const VALID_AGENT_TIERS = [
   'auto',
@@ -75,6 +80,7 @@ export interface ServerConfig {
 
   /** GitHub App source version control. Server-side only. */
   github: GitHubConfig;
+  cloudflare: CloudflareConfig;
 }
 
 export type DodoEnvironment = 'test_mode' | 'live_mode';
@@ -93,6 +99,8 @@ export interface DodoPaymentsConfig {
   baseUrl: string;
   /** Subscription product IDs resolved server-side. Never client-supplied. */
   productIds: Record<MavlyPlanId, string>;
+  /** Yearly subscription product IDs, keyed by plan. */
+  yearlyProductIds: Record<MavlyPlanId, string>;
   /** One-time credit pack product IDs, keyed by pack id. */
   creditPackProductIds: Record<MavlyCreditPackId, string>;
   /** Absolute URL the customer lands on after a completed checkout. */
@@ -123,6 +131,42 @@ export function loadEnvFiles(): void {
 }
 
 const JWT_PATTERN = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/;
+
+/**
+ * Dodo issues every product id with the `pdt_` prefix, e.g.
+ * `pdt_R8AWMPiV8RyJElcCKvAID` (see
+ * https://docs.dodopayments.com/api-reference/products/get-products-1).
+ * Product *collections* use `pdc_` and are not checkout products, so they
+ * are rejected here. The body is alphanumeric plus underscores: Dodo's own
+ * docs show ids such as `pdt_subscription_monthly`.
+ */
+const DODO_PRODUCT_ID_PATTERN = /^pdt_[A-Za-z0-9_]+$/;
+
+/** True for a well-formed Dodo product id. */
+export function isDodoProductId(value: unknown): value is string {
+  return typeof value === 'string' && DODO_PRODUCT_ID_PATTERN.test(value);
+}
+
+/**
+ * Reads one product id from the environment.
+ *
+ * A malformed value is a configuration error, not a product id. It is
+ * reported without echoing the value and treated as unset, so checkout for
+ * that plan or pack stays disabled instead of sending Dodo an id it will
+ * reject at payment time.
+ */
+function readProductId(envVar: string): string {
+  const raw = process.env[envVar]?.trim() ?? '';
+  if (!raw) return '';
+  if (!isDodoProductId(raw)) {
+    console.warn(
+      `[mavly-server] WARNING: ${envVar} is not a Dodo product id (expected the form pdt_...). ` +
+        'Checkout for that product stays disabled until the value is corrected.'
+    );
+    return '';
+  }
+  return raw;
+}
 
 /**
  * Legacy service-role keys are JWTs whose payload role is `service_role`;
@@ -200,6 +244,20 @@ export function assertServerConfig(): ServerConfig {
   const referrals = resolveReferralConfig(isProd);
   const vercel = resolveVercelConfig(process.env);
   const github = resolveGitHubConfig(process.env);
+  const cloudflare = resolveCloudflareConfig(process.env);
+
+  for (const error of cloudflare.errors) {
+    console.error(`[mavly-server] CLOUDFLARE CONFIG: ${error}`);
+  }
+  if (!cloudflare.enabled) {
+    console.warn(
+      '[mavly-server] CLOUDFLARE: automatic customer DNS is disabled (CLOUDFLARE_DNS_AUTOMATION_ENABLED=false). Vercel deployments are unaffected.'
+    );
+  } else if (!cloudflare.configured) {
+    console.error(
+      '[mavly-server] CLOUDFLARE: DNS automation is enabled but the token or zone id is missing. DNS changes will fail closed.'
+    );
+  }
 
   for (const error of github.errors) {
     console.error(`[mavly-server] GITHUB CONFIG: ${error}`);
@@ -269,6 +327,7 @@ export function assertServerConfig(): ServerConfig {
     referrals,
     vercel,
     github,
+    cloudflare,
   };
 }
 
@@ -304,15 +363,21 @@ export function resolveDodoConfig(isProd: boolean): DodoPaymentsConfig {
   }
 
   const productIds = {
-    starter: process.env.DODO_STARTER_PRODUCT_ID?.trim() ?? '',
-    pro: process.env.DODO_PRO_PRODUCT_ID?.trim() ?? '',
-    agency: process.env.DODO_AGENCY_PRODUCT_ID?.trim() ?? '',
+    starter: readProductId('DODO_STARTER_PRODUCT_ID'),
+    pro: readProductId('DODO_PRO_PRODUCT_ID'),
+    agency: readProductId('DODO_AGENCY_PRODUCT_ID'),
+  } satisfies Record<MavlyPlanId, string>;
+
+  const yearlyProductIds = {
+    starter: readProductId('DODO_STARTER_YEARLY_PRODUCT_ID'),
+    pro: readProductId('DODO_PRO_YEARLY_PRODUCT_ID'),
+    agency: readProductId('DODO_AGENCY_YEARLY_PRODUCT_ID'),
   } satisfies Record<MavlyPlanId, string>;
 
   const creditPackProductIds = Object.fromEntries(
     MAVLY_CREDIT_PACK_IDS.map((packId) => {
       const envVar = CREDIT_PACK_ENV_VARS[packId];
-      return [packId, process.env[envVar]?.trim() ?? ''];
+      return [packId, readProductId(envVar)];
     })
   ) as Record<MavlyCreditPackId, string>;
 
@@ -347,6 +412,7 @@ export function resolveDodoConfig(isProd: boolean): DodoPaymentsConfig {
     environment,
     baseUrl: resolveDodoBaseUrl(environment),
     productIds,
+    yearlyProductIds,
     creditPackProductIds,
     successUrl: process.env.DODO_PAYMENTS_SUCCESS_URL?.trim() || `${appOrigin}/dashboard/settings/billing?payment=success`,
     cancelUrl: process.env.DODO_PAYMENTS_CANCEL_URL?.trim() || `${appOrigin}/dashboard/pricing?payment=cancelled`,
@@ -356,6 +422,24 @@ export function resolveDodoConfig(isProd: boolean): DodoPaymentsConfig {
 /** True when checkout can be attempted at all. */
 export function isDodoConfigured(config: DodoPaymentsConfig): boolean {
   return Boolean(config.apiKey);
+}
+
+/**
+ * Resolves the Dodo product id for one plan and billing cycle.
+ *
+ * Dodo bills a yearly plan from its own product, so monthly and yearly ids
+ * are configured separately. When a plan has no yearly id configured, the
+ * monthly product is used rather than disabling checkout outright.
+ */
+export function productIdForCycle(
+  config: DodoPaymentsConfig,
+  planId: MavlyPlanId,
+  cycle: MavlyBillingCycle
+): string {
+  if (cycle === 'yearly') {
+    return config.yearlyProductIds[planId] || config.productIds[planId];
+  }
+  return config.productIds[planId];
 }
 
 export function normalizeAgentTier(input: unknown): AgentTier {

@@ -23,6 +23,7 @@
     "test:generation-billing-sql": "tsx --test scripts/generation-billing-sql.test.ts",
     "test:generation-billing": "tsx --test scripts/generation-billing.test.ts",
     "test:vercel-deployments": "tsx --test scripts/vercel-deployments.test.ts",
+    "test:cloudflare-dns": "tsx --test scripts/cloudflare-dns.test.ts",
     "test:github-version-control": "tsx --test scripts/github-version-control.test.ts"
   },
   "dependencies": {

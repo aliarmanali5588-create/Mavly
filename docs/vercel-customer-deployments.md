@@ -28,6 +28,15 @@ file reads and source export are unchanged.
 - `server/vercel/vercelRepository.ts` — Supabase persistence.
 - `server/vercel/vercelDeploymentService.ts` — publish, status, rollback and
   domain orchestration.
+- `server/cloudflare/config.ts` — Cloudflare environment parsing and validation.
+- `server/cloudflare/cloudflareClient.ts` — Cloudflare DNS REST client.
+- `server/cloudflare/cloudflareDnsService.ts` — namespace safety and record
+  reconciliation (create, reuse, update, or conflict).
+- `server/cloudflare/cloudflareDnsVerification.ts` — DNS, Vercel config,
+  ownership and HTTPS readiness checks with bounded retries.
+- `server/cloudflare/cloudflareDnsAutomation.ts` — full DNS lifecycle,
+  persistence, retry and safe removal.
+- `server/cloudflare/dnsAutomationTypes.ts` — contract used by the Vercel service.
 
 ## Database migration
 
@@ -60,6 +69,48 @@ VERCEL_CUSTOMER_DEPLOYMENTS_ENABLED=false
 # VERCEL_MAX_DEPLOYMENT_RETRIES=3
 ```
 
+## Cloudflare automatic DNS environment
+
+Server-side only. Never use a `VITE_` prefix and never commit a real token.
+
+```dotenv
+CLOUDFLARE_API_TOKEN=
+CLOUDFLARE_ZONE_ID=
+CLOUDFLARE_ZONE_NAME=mavly.xyz
+CLOUDFLARE_CUSTOMER_SUBDOMAIN_SUFFIX=sites.mavly.xyz
+CLOUDFLARE_DNS_AUTOMATION_ENABLED=false
+# Optional defaults
+# CLOUDFLARE_DNS_DEFAULT_PROXIED=false
+# CLOUDFLARE_DNS_TTL=1
+# CLOUDFLARE_API_TIMEOUT_MS=20000
+# CLOUDFLARE_DNS_MAX_RETRIES=3
+# CLOUDFLARE_DNS_POLL_INTERVAL_MS=5000
+# CLOUDFLARE_DNS_VERIFICATION_DEADLINE_MS=120000
+```
+
+- `CLOUDFLARE_DNS_AUTOMATION_ENABLED` is separate from
+  `VERCEL_CUSTOMER_DEPLOYMENTS_ENABLED`. Keep it `false` until migration 021
+  and the pilot pass. With it off, publishing works exactly as before and
+  domains stay in the manual DNS path.
+- With it on but no token or zone id, the server logs a config error and DNS
+  creation fails closed. No DNS value is ever guessed.
+- Customer records are created DNS Only (`proxied: false`, TTL `1`).
+
+## Cloudflare API setup
+
+1. Open the Cloudflare dashboard.
+2. Go to My Profile -> API Tokens.
+3. Create a dedicated token (Edit Zone DNS, or Zone -> DNS Read plus
+   Zone -> DNS Write).
+4. Restrict Zone Resources to the `mavly.xyz` zone only.
+5. Copy the token into the server secret store. Do not paste it into chat.
+6. Open the `mavly.xyz` zone overview and copy its Zone ID into
+   `CLOUDFLARE_ZONE_ID`.
+7. Do not use the Global API Key. Do not grant account-wide admin rights.
+
+The token is only sent from the server as `Authorization: Bearer ...`. It
+never appears in browser code, API responses or logs.
+
 - Token: Vercel dashboard -> Account Settings -> Tokens. Scope it to Mavly's
   team. It needs project, deployment, file upload and project-domain access.
 - Team ID: Vercel dashboard -> Team Settings -> General (`team_...`).
@@ -70,6 +121,8 @@ The server logs configuration errors at startup and fails closed: with the flag
 on but no token/team, publishes return `VERCEL_UNCONFIGURED`.
 
 ## Cloudflare DNS
+
+### Manual path (automation disabled)
 
 Add only the records that Vercel returns for the hostname. For the pilot:
 
@@ -83,12 +136,78 @@ Add only the records that Vercel returns for the hostname. For the pilot:
 4. Verify the domain again from Mavly. The domain stays `pending_dns` until
    Vercel reports `verified`.
 
+### Automatic path (automation enabled)
+
+When the domain is a Mavly subdomain and Vercel reports `READY`, Mavly:
+
+1. Reads the exact DNS configuration from Vercel
+   (`GET https://api.vercel.com/v6/domains/{domain}/config`) and selects the
+   rank-1 `recommendedCNAME` entry.
+2. Lists Cloudflare records for the exact hostname. No record -> create one
+   CNAME, DNS Only, TTL 1, comment `Managed by Mavly - project <id>`, and
+   store its record id. Matching managed record -> reuse it. Managed record
+   with an old target -> update only that record. Unmanaged record or a
+   conflicting A/AAAA record -> stop with a conflict. Nothing is overwritten
+   or deleted.
+3. If a create response is lost, Mavly queries the hostname again and
+   reconciles the record instead of creating a duplicate.
+4. Verifies the stored record id, DNS resolution to the expected target,
+   Vercel `configuredBy: CNAME` with `misconfigured: false`, any TXT
+   ownership challenge, certificate readiness, and an HTTPS request.
+5. Only then marks the domain `active`. A pending result stays pending with
+   bounded retries and a deadline. It never shows false success.
+
+Domain DNS states are separate from deployment states:
+
+`reserved`, `vercel_domain_attaching`, `vercel_config_pending`,
+`dns_record_creating`, `dns_record_created`, `dns_verifying`,
+`vercel_domain_verifying`, `certificate_pending`, `active`, `conflict`,
+`failed`, `removal_pending`, `removed`.
+
+A website can have a successful Vercel deployment and a pending domain at
+the same time. Rollback never removes the DNS record.
+
+### Scope and safety
+
+Automation only touches `<label>.sites.mavly.xyz` inside the configured zone.
+It rejects the root domain, `www`, reserved labels, deeper names, invalid
+syntax, and hostnames outside the namespace before any Cloudflare call. It
+creates no wildcard record, changes no nameservers or zone settings, and does
+not touch MX or existing TXT records. Customer-owned custom domains keep the
+existing manual Vercel flow and the `domain.custom` entitlement; Mavly never
+writes records for them.
+
+### Removal and cleanup
+
+Removing a Mavly subdomain first removes it from Vercel. Only then, if the
+stored Cloudflare record id exists and still carries the Mavly ownership
+comment for that project, Mavly deletes that one record. An id mismatch or
+a missing marker stops cleanup and records `removal_pending` for an admin.
+A failed Vercel removal never deletes a live DNS record.
+
+### Failure recovery
+
+- Token or zone missing: DNS fails closed, deployment rows are kept.
+- Vercel target missing: state stays `vercel_config_pending`; nothing is guessed.
+- Unmanaged or conflicting record: state `conflict`; an admin resolves it.
+- DNS or HTTPS still pending: retry from the domain refresh action or the
+  admin retry endpoint. The same operation row and record are resumed.
+- Cloudflare unavailable: bounded retries, then a saved failure error code.
+
 ## Administrator visibility
 
 `GET /api/admin/vercel/overview` returns the managed Vercel project count,
-published websites, active and failed deployments, and domain counts. It also
-reports what the configured Vercel API scope cannot provide (team spend,
-per-project bandwidth and function usage) instead of inventing values.
+published websites, active and failed deployments, domain counts, and
+Cloudflare DNS counts: managed records, active customer subdomains, pending
+verifications, pending certificates, conflicts, failed operations, latest
+error codes and stuck operations. It reports Cloudflare API health and the
+zone name without ever showing the API token. It also reports what the
+configured Vercel API scope cannot provide (team spend, per-project bandwidth
+and function usage) instead of inventing values.
+
+`POST /api/admin/vercel/dns/:hostname/retry` (admin only) resumes DNS
+provisioning for one known Mavly hostname. It never creates a new domain
+mapping and never touches an unmanaged record.
 
 ## Publish states
 
@@ -105,6 +224,13 @@ and its domain.
 Keep `VERCEL_CUSTOMER_DEPLOYMENTS_ENABLED=false` until:
 
 1. Migration `019` is applied and the verification queries pass.
+
+For automatic DNS, also apply
+`supabase/migrations/021_cloudflare_customer_dns.sql` after `019` and `020`.
+It adds Cloudflare columns to `mavly_vercel_domains` and the
+`mavly_cloudflare_dns_operations` table (one row per hostname, resumed on
+retry). Verification queries are in that file. Applying it was not verified
+against production in this change.
 2. `VERCEL_TOKEN` and `VERCEL_TEAM_ID` are set server-side.
 3. `npx tsc --noEmit`, `npm run build` and the test suite pass.
 
@@ -114,12 +240,24 @@ verify the test subdomain, open the HTTPS URL, change the site through Totalum,
 publish again and confirm the same Vercel project serves the update. Then force
 a build failure and confirm the previous version stays live, and test rollback.
 
+For the DNS pilot, keep `CLOUDFLARE_DNS_AUTOMATION_ENABLED=false` until
+preflight passes (token valid and scoped to `mavly.xyz`, zone id correct,
+migration 021 applied, Vercel token and team id valid). Then enable it for
+the one test project only, publish, confirm the record is DNS Only, verify
+DNS resolution, Vercel configuration, certificate and HTTPS, publish an
+update and confirm the same hostname serves the new deployment. Confirm
+`mavly.xyz` and its existing records are unchanged. Only then widen the flag.
+
 ## Remaining blockers before a real pilot
 
 - A Vercel token and team id must be provided by the account owner. They are
   not in the repository and must never be pasted into chat or committed.
 - Migration `019` must be applied to the target Supabase project.
-- The Cloudflare DNS record for the pilot subdomain must exist before Vercel
-  can verify it. Mavly does not change DNS automatically.
+- Migration `021` must be applied before DNS automation is enabled.
+- With automation enabled, Mavly creates the pilot DNS record itself. With
+  it disabled, the pilot record must exist manually before Vercel can verify
+  it.
+- No real Cloudflare or Vercel pilot was run for this change. DNS tests are
+  mocked; no production zone was touched.
 - Admin capacity reporting for Vercel project counts, failed builds and rate
   limits is not part of this change.

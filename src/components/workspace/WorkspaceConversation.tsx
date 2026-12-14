@@ -7,18 +7,11 @@ import {
   ChevronRight,
   FileText,
   Folder,
-  RefreshCw,
   Sparkles,
 } from 'lucide-react';
 import { AgentChat } from '../agent-elements/agent-chat';
 import { Markdown } from '../agent-elements/markdown';
-import { SpiralLoader } from '../agent-elements/spiral-loader';
-import { TextShimmer } from '../agent-elements/text-shimmer';
 import type { AgentBridgeSnapshot } from '../../services/totalumApi';
-import {
-  formatTotalumStage,
-  isTotalumRunActive,
-} from './totalumMessageAdapter';
 import {
   COLOR_PALETTE_PRESETS,
   SITE_STRUCTURE_NODES,
@@ -45,7 +38,6 @@ interface WorkspaceConversationProps {
   uiMessages?: UIMessage[];
   chatStatus?: ChatStatus;
   liveSnapshot?: AgentBridgeSnapshot | null;
-  sseConnectionState?: 'connecting' | 'connected' | 'reconnecting' | 'closed';
   liveTimelineState?: LiveBuildTimelineState | null;
   onRefreshLiveStatus?: () => void;
   onResumeLivePolling?: () => void;
@@ -63,7 +55,6 @@ export const WorkspaceConversation: React.FC<WorkspaceConversationProps> = ({
   uiMessages = [],
   chatStatus = 'ready',
   liveSnapshot = null,
-  sseConnectionState = 'closed',
   liveTimelineState = null,
   onRefreshLiveStatus,
   onResumeLivePolling,
@@ -135,56 +126,8 @@ export const WorkspaceConversation: React.FC<WorkspaceConversationProps> = ({
   );
 
   if (isLiveProject) {
-    const runActive = isTotalumRunActive(liveSnapshot?.state);
-    const stageLabel = formatTotalumStage(
-      liveSnapshot?.stage ?? liveTimelineState?.stage
-    );
-
     return (
       <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-        {/* Live Totalum Stage & Connection Header */}
-        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--color-divider)] bg-[var(--color-surface-subtle)] px-3.5 py-2">
-          <div className="flex min-w-0 items-center gap-2">
-            {runActive ? (
-              <>
-                <SpiralLoader size={14} />
-                <TextShimmer
-                  as="span"
-                  duration={1.4}
-                  className="truncate text-[12px] font-medium"
-                >
-                  {stageLabel}
-                </TextShimmer>
-              </>
-            ) : (
-              <span className="truncate text-[12px] font-medium text-[var(--color-text-secondary)]">
-                {stageLabel}
-              </span>
-            )}
-            {sseConnectionState === 'reconnecting' && (
-              <span className="rounded bg-[var(--color-warning-bg)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--color-warning)]">
-                Reconnecting
-              </span>
-            )}
-            {typeof liveSnapshot?.creditsSpent === 'number' && (
-              <span className="text-[11px] text-[var(--color-text-muted)] tabular-nums">
-                · {liveSnapshot.creditsSpent} credits
-              </span>
-            )}
-          </div>
-
-          <button
-            type="button"
-            onClick={() => onRefreshLiveStatus?.()}
-            title="Sync build status"
-            aria-label="Sync build status"
-            className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md border border-[var(--color-border)] bg-[var(--color-surface-elevated)] px-2 text-[11px] font-medium text-[var(--color-text-secondary)] transition-colors hover:border-[var(--color-accent)]/45 hover:text-[var(--color-text-primary)]"
-          >
-            <RefreshCw className="h-3 w-3" strokeWidth={1.85} />
-            <span>Sync</span>
-          </button>
-        </div>
-
         {/* Official AgentChat Message Stream */}
         <AgentChat
           messages={uiMessages}

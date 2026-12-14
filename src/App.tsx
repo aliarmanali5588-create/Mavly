@@ -4,6 +4,8 @@
  */
 
 import {
+  Suspense,
+  lazy,
   useCallback,
   useEffect,
   useRef,
@@ -18,25 +20,14 @@ import { Hero } from './components/Hero';
 import { IdeaToWebsite } from './components/IdeaToWebsite';
 import { DomainPublishingSection } from './components/DomainPublishingSection';
 import { FeaturesSection } from './components/FeaturesSection';
-import { DeveloperFriendlyCode } from './components/DeveloperFriendlyCode';
-import { ProductVideoShowcase } from './components/ProductVideoShowcase';
 import { PricingSection } from './components/PricingSection';
 import { FAQSection } from './components/FAQSection';
-import { Skiper39 } from './components/ui/skiper39';
 import { Footer, type LegalRoute } from './components/Footer';
-import { LegalPage } from './components/LegalPage';
-import { TermsPage } from './components/TermsPage';
-import { LoginPage } from './components/LoginPage';
-import { AuthCallbackPage } from './components/auth/AuthCallbackPage';
-import { DashboardLayout } from './components/dashboard/DashboardLayout';
 import type { DashboardRoute } from './components/dashboard/dashboardData';
-import { ProjectWorkspacePage } from './components/workspace/ProjectWorkspacePage';
-import { WorkspaceStandalonePreviewPage } from './components/workspace/WorkspaceStandalonePreviewPage';
 import {
   PROJECT_WORKSPACE_PREVIEW_ROUTE,
   PROJECT_WORKSPACE_ROUTE,
 } from './components/workspace/workspaceData';
-import { AdminRouter } from './components/admin/AdminRouter';
 import { PlatformAnnouncementBanner } from './components/announcements/PlatformAnnouncementBanner';
 import { MavlyCheckoutProvider } from './components/billing/MavlyCheckoutProvider';
 import {
@@ -50,9 +41,63 @@ import {
   AccountStatusProvider,
   useAccountStatus,
 } from './context/AccountStatusContext';
-import { SuspendedAccountPage } from './components/auth/SuspendedAccountPage';
 import { sanitizeRedirectPath } from './lib/authOAuth';
 import { MavlyLogo } from './components/MavlyLogo';
+
+// Route and below-fold sections load on demand so the landing page does not
+// parse dashboard, workspace, admin or auth code up front.
+const LoginPage = lazy(() =>
+  import('./components/LoginPage').then((m) => ({ default: m.LoginPage })),
+);
+const LegalPage = lazy(() =>
+  import('./components/LegalPage').then((m) => ({ default: m.LegalPage })),
+);
+const TermsPage = lazy(() =>
+  import('./components/TermsPage').then((m) => ({ default: m.TermsPage })),
+);
+const AuthCallbackPage = lazy(() =>
+  import('./components/auth/AuthCallbackPage').then((m) => ({
+    default: m.AuthCallbackPage,
+  })),
+);
+const SuspendedAccountPage = lazy(() =>
+  import('./components/auth/SuspendedAccountPage').then((m) => ({
+    default: m.SuspendedAccountPage,
+  })),
+);
+const DashboardLayout = lazy(() =>
+  import('./components/dashboard/DashboardLayout').then((m) => ({
+    default: m.DashboardLayout,
+  })),
+);
+const ProjectWorkspacePage = lazy(() =>
+  import('./components/workspace/ProjectWorkspacePage').then((m) => ({
+    default: m.ProjectWorkspacePage,
+  })),
+);
+const WorkspaceStandalonePreviewPage = lazy(() =>
+  import('./components/workspace/WorkspaceStandalonePreviewPage').then((m) => ({
+    default: m.WorkspaceStandalonePreviewPage,
+  })),
+);
+const AdminRouter = lazy(() =>
+  import('./components/admin/AdminRouter').then((m) => ({
+    default: m.AdminRouter,
+  })),
+);
+const DeveloperFriendlyCode = lazy(() =>
+  import('./components/DeveloperFriendlyCode').then((m) => ({
+    default: m.DeveloperFriendlyCode,
+  })),
+);
+const ProductVideoShowcase = lazy(() =>
+  import('./components/ProductVideoShowcase').then((m) => ({
+    default: m.ProductVideoShowcase,
+  })),
+);
+const Skiper39 = lazy(() =>
+  import('./components/ui/skiper39').then((m) => ({ default: m.Skiper39 })),
+);
 
 const OBSERVED_SECTION_IDS: HomepageSectionId[] = [
   'website-showcase',
@@ -64,6 +109,10 @@ const OBSERVED_SECTION_IDS: HomepageSectionId[] = [
 function isHomepageSectionId(value: string): value is HomepageSectionId {
   return (OBSERVED_SECTION_IDS as string[]).includes(value);
 }
+
+const RouteLoadingFallback: FC = () => (
+  <AuthGateScreen message="Loading\u2026" />
+);
 
 const AuthGateScreen: FC<{ message: string }> = ({ message }) => (
   <main className="flex min-h-[100dvh] w-full items-center justify-center bg-[var(--color-background)] px-4 py-10">
@@ -388,7 +437,9 @@ function AppRoutes() {
   if (normalizedPath === '/auth/callback') {
     return (
       <MotionConfig reducedMotion="user">
-        <AuthCallbackPage />
+        <Suspense fallback={<RouteLoadingFallback />}>
+          <AuthCallbackPage />
+        </Suspense>
       </MotionConfig>
     );
   }
@@ -399,12 +450,14 @@ function AppRoutes() {
   if (user && accountAccessStatus === 'suspended') {
     return (
       <MotionConfig reducedMotion="user">
-        <SuspendedAccountPage
-          reason={suspensionReason}
-          onSignOut={() => {
-            void signOut();
-          }}
-        />
+        <Suspense fallback={<RouteLoadingFallback />}>
+          <SuspendedAccountPage
+            reason={suspensionReason}
+            onSignOut={() => {
+              void signOut();
+            }}
+          />
+        </Suspense>
       </MotionConfig>
     );
   }
@@ -412,11 +465,13 @@ function AppRoutes() {
   if (normalizedPath === '/login' || normalizedPath === '/signup') {
     return (
       <MotionConfig reducedMotion="user">
-        <LoginPage
-          onNavigateHome={() => navigateTo('/')}
-          onNavigateDashboard={() => navigateTo('/dashboard')}
-          onNavigatePath={navigateTo}
-        />
+        <Suspense fallback={<RouteLoadingFallback />}>
+          <LoginPage
+            onNavigateHome={() => navigateTo('/')}
+            onNavigateDashboard={() => navigateTo('/dashboard')}
+            onNavigatePath={navigateTo}
+          />
+        </Suspense>
       </MotionConfig>
     );
   }
@@ -424,9 +479,9 @@ function AppRoutes() {
   if (normalizedPath === '/terms') {
     return (
       <MotionConfig reducedMotion="user">
-        <TermsPage
-          onNavigateHome={() => navigateTo('/')}
-        />
+        <Suspense fallback={<RouteLoadingFallback />}>
+          <TermsPage onNavigateHome={() => navigateTo('/')} />
+        </Suspense>
       </MotionConfig>
     );
   }
@@ -434,11 +489,13 @@ function AppRoutes() {
   if (normalizedPath === '/privacy' || normalizedPath === '/cookies') {
     return (
       <MotionConfig reducedMotion="user">
-        <LegalPage
-          route={normalizedPath as LegalRoute}
-          onNavigateHome={() => navigateTo('/')}
-          onNavigateLegal={(route) => navigateTo(route)}
-        />
+        <Suspense fallback={<RouteLoadingFallback />}>
+          <LegalPage
+            route={normalizedPath as LegalRoute}
+            onNavigateHome={() => navigateTo('/')}
+            onNavigateLegal={(route) => navigateTo(route)}
+          />
+        </Suspense>
       </MotionConfig>
     );
   }
@@ -504,10 +561,12 @@ function AppRoutes() {
     return (
       <RequireAuth nextPath={`${pathname}${search}`}>
         <MotionConfig reducedMotion="user">
-          <DashboardLayout
-            activeRoute={resolvedDashboardRoute}
-            onNavigate={navigateTo}
-          />
+          <Suspense fallback={<RouteLoadingFallback />}>
+            <DashboardLayout
+              activeRoute={resolvedDashboardRoute}
+              onNavigate={navigateTo}
+            />
+          </Suspense>
         </MotionConfig>
       </RequireAuth>
     );
@@ -516,7 +575,9 @@ function AppRoutes() {
   if (normalizedPath === PROJECT_WORKSPACE_PREVIEW_ROUTE) {
     return (
       <MotionConfig reducedMotion="user">
-        <WorkspaceStandalonePreviewPage />
+        <Suspense fallback={<RouteLoadingFallback />}>
+          <WorkspaceStandalonePreviewPage />
+        </Suspense>
       </MotionConfig>
     );
   }
@@ -528,10 +589,12 @@ function AppRoutes() {
     return (
       <RequireAuth nextPath={`${pathname}${search}`}>
         <MotionConfig reducedMotion="user">
-          <ProjectWorkspacePage
-            onNavigate={navigateTo}
-            liveProjectId={liveProjectId}
-          />
+          <Suspense fallback={<RouteLoadingFallback />}>
+            <ProjectWorkspacePage
+              onNavigate={navigateTo}
+              liveProjectId={liveProjectId}
+            />
+          </Suspense>
         </MotionConfig>
       </RequireAuth>
     );
@@ -540,11 +603,13 @@ function AppRoutes() {
   if (normalizedPath === '/adminsh' || normalizedPath.startsWith('/adminsh/')) {
     return (
       <MotionConfig reducedMotion="user">
-        <AdminRouter
-          normalizedPath={normalizedPath}
-          onNavigate={navigateTo}
-          onReplacePath={replacePathTo}
-        />
+        <Suspense fallback={<RouteLoadingFallback />}>
+          <AdminRouter
+            normalizedPath={normalizedPath}
+            onNavigate={navigateTo}
+            onReplacePath={replacePathTo}
+          />
+        </Suspense>
       </MotionConfig>
     );
   }
@@ -608,18 +673,24 @@ function AppRoutes() {
 
         <FeaturesSection onUsePrompt={handleSelectPromptPreset} />
 
-        <DeveloperFriendlyCode />
+        <Suspense fallback={null}>
+          <DeveloperFriendlyCode />
+        </Suspense>
 
-        <ProductVideoShowcase />
+        <Suspense fallback={null}>
+          <ProductVideoShowcase />
+        </Suspense>
 
         <PricingSection onNavigateToLogin={() => navigateTo('/login')} />
 
         <FAQSection />
 
-        <Skiper39
-          onNavigateToLogin={() => navigateTo('/login')}
-          onExploreFeatures={() => navigateToSection('features')}
-        />
+        <Suspense fallback={null}>
+          <Skiper39
+            onNavigateToLogin={() => navigateTo('/login')}
+            onExploreFeatures={() => navigateToSection('features')}
+          />
+        </Suspense>
 
         <Footer
           onResetHome={handleResetHome}

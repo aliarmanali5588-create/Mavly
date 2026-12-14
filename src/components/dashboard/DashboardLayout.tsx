@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useState } from 'react';
+import { Loader2 } from 'lucide-react';
 import {
   DEMO_USER_PROFILE,
   INITIAL_DEMO_WEBSITES,
@@ -14,27 +15,85 @@ import {
 } from '../../services/totalumApi';
 import { DashboardSidebar } from './DashboardSidebar';
 import { DashboardTopBar } from './DashboardTopBar';
-import { DashboardHomePage } from './DashboardHomePage';
-import { DashboardWebsitesPage } from './DashboardWebsitesPage';
-import { DashboardCreditsPage } from './DashboardCreditsPage';
-import { DashboardInvitePage } from './DashboardInvitePage';
 import {
   SettingsLayout,
   type SettingsRoute,
 } from './settings/SettingsLayout';
-import { SettingsAccountPage } from './settings/SettingsAccountPage';
-import { SettingsDomainsPage } from './settings/SettingsDomainsPage';
-import { SettingsBillingPage } from './settings/SettingsBillingPage';
-import { SettingsInvoicesPage } from './settings/SettingsInvoicesPage';
-import {
-  DashboardCommunityPage,
-  DashboardDocsPage,
-  DashboardPricingPage,
-} from './DashboardSecondaryPages';
-import { TemplatesGalleryPage } from './templates/TemplatesGalleryPage';
-import { TemplatePreviewPage } from './templates/TemplatePreviewPage';
 import { PlatformAnnouncementBanner } from '../announcements/PlatformAnnouncementBanner';
 import { useMavlyCheckout } from '../billing/MavlyCheckoutProvider';
+
+const DashboardHomePage = lazy(() =>
+  import('./DashboardHomePage').then((m) => ({ default: m.DashboardHomePage })),
+);
+const DashboardWebsitesPage = lazy(() =>
+  import('./DashboardWebsitesPage').then((m) => ({
+    default: m.DashboardWebsitesPage,
+  })),
+);
+const DashboardCreditsPage = lazy(() =>
+  import('./DashboardCreditsPage').then((m) => ({
+    default: m.DashboardCreditsPage,
+  })),
+);
+const DashboardInvitePage = lazy(() =>
+  import('./DashboardInvitePage').then((m) => ({
+    default: m.DashboardInvitePage,
+  })),
+);
+const DashboardPricingPage = lazy(() =>
+  import('./DashboardSecondaryPages').then((m) => ({
+    default: m.DashboardPricingPage,
+  })),
+);
+const DashboardDocsPage = lazy(() =>
+  import('./DashboardSecondaryPages').then((m) => ({
+    default: m.DashboardDocsPage,
+  })),
+);
+const DashboardCommunityPage = lazy(() =>
+  import('./DashboardSecondaryPages').then((m) => ({
+    default: m.DashboardCommunityPage,
+  })),
+);
+const TemplatesGalleryPage = lazy(() =>
+  import('./templates/TemplatesGalleryPage').then((m) => ({
+    default: m.TemplatesGalleryPage,
+  })),
+);
+const TemplatePreviewPage = lazy(() =>
+  import('./templates/TemplatePreviewPage').then((m) => ({
+    default: m.TemplatePreviewPage,
+  })),
+);
+const SettingsAccountPage = lazy(() =>
+  import('./settings/SettingsAccountPage').then((m) => ({
+    default: m.SettingsAccountPage,
+  })),
+);
+const SettingsDomainsPage = lazy(() =>
+  import('./settings/SettingsDomainsPage').then((m) => ({
+    default: m.SettingsDomainsPage,
+  })),
+);
+const SettingsBillingPage = lazy(() =>
+  import('./settings/SettingsBillingPage').then((m) => ({
+    default: m.SettingsBillingPage,
+  })),
+);
+const SettingsInvoicesPage = lazy(() =>
+  import('./settings/SettingsInvoicesPage').then((m) => ({
+    default: m.SettingsInvoicesPage,
+  })),
+);
+
+const DashboardPageFallback: React.FC = () => (
+  <div
+    aria-live="polite"
+    className="flex flex-1 items-center justify-center p-10 text-[var(--color-text-muted)]"
+  >
+    <Loader2 aria-hidden="true" className="h-6 w-6 animate-spin" strokeWidth={2} />
+  </div>
+);
 
 interface DashboardLayoutProps {
   activeRoute: DashboardRoute;
@@ -211,19 +270,21 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({
     const subPage = restSegments.length > 0 ? restSegments.join('/') : 'home';
 
     return (
-      <TemplatePreviewPage
-        templateId={templateId}
-        activeSubPage={subPage}
-        onSubPageChange={(nextPage) => {
-          const normalized = nextPage.trim().toLowerCase();
-          const targetRoute =
-            !normalized || normalized === 'home'
-              ? `/dashboard/templates/${templateId}`
-              : `/dashboard/templates/${templateId}/${normalized}`;
-          handleNavigateDashboard(targetRoute as DashboardRoute, null);
-        }}
-        onBack={() => handleNavigateDashboard('/dashboard/templates', null)}
-      />
+      <Suspense fallback={<DashboardPageFallback />}>
+        <TemplatePreviewPage
+          templateId={templateId}
+          activeSubPage={subPage}
+          onSubPageChange={(nextPage) => {
+            const normalized = nextPage.trim().toLowerCase();
+            const targetRoute =
+              !normalized || normalized === 'home'
+                ? `/dashboard/templates/${templateId}`
+                : `/dashboard/templates/${templateId}/${normalized}`;
+            handleNavigateDashboard(targetRoute as DashboardRoute, null);
+          }}
+          onBack={() => handleNavigateDashboard('/dashboard/templates', null)}
+        />
+      </Suspense>
     );
   }
 
@@ -258,6 +319,7 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({
         />
 
         <main className="flex flex-1 flex-col">
+          <Suspense fallback={<DashboardPageFallback />}>
           {activeRoute === '/dashboard' && (
             <DashboardHomePage
               onProjectLaunched={(projectId) => {
@@ -371,6 +433,7 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({
           )}
 
           {activeRoute === '/dashboard/community' && <DashboardCommunityPage />}
+          </Suspense>
         </main>
       </div>
       </div>

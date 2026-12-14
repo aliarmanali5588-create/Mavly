@@ -93,7 +93,11 @@ export interface VercelDomainConfig {
   expiresAt?: number | null;
   cnames?: string[];
   aRecords?: string[];
-  recommendedCNAME?: string | null;
+  /** Vercel returns a ranked list on current API versions; older plans returned a string. */
+  recommendedCNAME?:
+    | Array<{ rank?: number; value?: string }>
+    | string
+    | null;
   recommendedIPv4?: Array<{ rank?: number; value: string[] }>;
   verificationRecord?: { type?: string; name?: string; value?: string } | null;
 }

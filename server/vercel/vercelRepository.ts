@@ -91,6 +91,37 @@ export interface VercelDomainRecord {
   is_primary: boolean;
   verification: unknown;
   dns_records: unknown;
+  cloudflare_zone_id?: string | null;
+  cloudflare_record_id?: string | null;
+  dns_record_type?: string | null;
+  dns_record_content?: string | null;
+  dns_proxied?: boolean | null;
+  dns_ttl?: number | null;
+  dns_ownership_marker?: string | null;
+  cloudflare_status?: string | null;
+  vercel_verification_state?: string | null;
+  certificate_state?: string | null;
+  https_state?: string | null;
+  last_verified_at?: string | null;
+  last_provider_error_code?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface DnsOperationRecord {
+  id: string;
+  operation_id: string;
+  hostname: string;
+  mavly_project_id: string;
+  mavly_owner_id: string;
+  status: string;
+  action: string | null;
+  cloudflare_record_id: string | null;
+  dns_target: string | null;
+  attempt_count: number;
+  last_error_code: string | null;
+  last_error_message: string | null;
+  last_verified_at: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -344,10 +375,39 @@ export class VercelRepository {
     return data as VercelDomainRecord;
   }
 
+  async findDomainById(id: string): Promise<VercelDomainRecord | null> {
+    const { data, error } = await this.client
+      .from('mavly_vercel_domains')
+      .select('*')
+      .eq('id', id)
+      .maybeSingle();
+    if (error) dbError('Domain lookup by id', error);
+    return (data as VercelDomainRecord | null) ?? null;
+  }
+
   async updateDomain(
     id: string,
     patch: Partial<
-      Pick<VercelDomainRecord, 'verification_state' | 'is_primary' | 'verification' | 'dns_records'>
+      Pick<
+        VercelDomainRecord,
+        | 'verification_state'
+        | 'is_primary'
+        | 'verification'
+        | 'dns_records'
+        | 'cloudflare_zone_id'
+        | 'cloudflare_record_id'
+        | 'dns_record_type'
+        | 'dns_record_content'
+        | 'dns_proxied'
+        | 'dns_ttl'
+        | 'dns_ownership_marker'
+        | 'cloudflare_status'
+        | 'vercel_verification_state'
+        | 'certificate_state'
+        | 'https_state'
+        | 'last_verified_at'
+        | 'last_provider_error_code'
+      >
     >
   ): Promise<VercelDomainRecord | null> {
     const { data, error } = await this.client
@@ -358,6 +418,68 @@ export class VercelRepository {
       .maybeSingle();
     if (error) dbError('Domain update', error);
     return (data as VercelDomainRecord | null) ?? null;
+  }
+
+  async findDnsOperationByHostname(
+    hostname: string
+  ): Promise<DnsOperationRecord | null> {
+    const { data, error } = await this.client
+      .from('mavly_cloudflare_dns_operations')
+      .select('*')
+      .eq('hostname', hostname)
+      .order('created_at', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+    if (error) dbError('DNS operation lookup', error);
+    return (data as DnsOperationRecord | null) ?? null;
+  }
+
+  async insertDnsOperation(
+    row: Omit<DnsOperationRecord, 'id' | 'created_at' | 'updated_at'>
+  ): Promise<DnsOperationRecord> {
+    const { data, error } = await this.client
+      .from('mavly_cloudflare_dns_operations')
+      .insert(row)
+      .select('*')
+      .single();
+    if (error) dbError('DNS operation insert', error);
+    return data as DnsOperationRecord;
+  }
+
+  async updateDnsOperation(
+    id: string,
+    patch: Partial<
+      Pick<
+        DnsOperationRecord,
+        | 'status'
+        | 'action'
+        | 'cloudflare_record_id'
+        | 'dns_target'
+        | 'attempt_count'
+        | 'last_error_code'
+        | 'last_error_message'
+        | 'last_verified_at'
+      >
+    >
+  ): Promise<DnsOperationRecord | null> {
+    const { data, error } = await this.client
+      .from('mavly_cloudflare_dns_operations')
+      .update({ ...patch, updated_at: new Date().toISOString() })
+      .eq('id', id)
+      .select('*')
+      .maybeSingle();
+    if (error) dbError('DNS operation update', error);
+    return (data as DnsOperationRecord | null) ?? null;
+  }
+
+  async listDnsOperations(mavlyProjectId: string): Promise<DnsOperationRecord[]> {
+    const { data, error } = await this.client
+      .from('mavly_cloudflare_dns_operations')
+      .select('*')
+      .eq('mavly_project_id', mavlyProjectId)
+      .order('created_at', { ascending: false });
+    if (error) dbError('DNS operation list', error);
+    return (data as DnsOperationRecord[] | null) ?? [];
   }
 
   async deleteDomain(id: string): Promise<void> {

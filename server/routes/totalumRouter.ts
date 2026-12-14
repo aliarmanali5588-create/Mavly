@@ -64,6 +64,7 @@ import {
   type ServiceFailure,
 } from '../vercel/vercelDeploymentService.ts';
 import { VercelRepository } from '../vercel/vercelRepository.ts';
+import { createCloudflareDnsAutomation } from '../cloudflare/createCloudflareDnsAutomation.ts';
 import {
   createTotalumSourceAdapter,
   loadTotalumSource,
@@ -688,10 +689,19 @@ export function createTotalumRouter(config: ServerConfig): Router {
    */
   const buildVercelService = (req: AuthedRequest): VercelDeploymentService => {
     const client = req.supabaseAdmin!;
+    const vercel = new VercelClient(config.vercel);
+    const repo = new VercelRepository(client);
     return new VercelDeploymentService({
       config: config.vercel,
-      vercel: new VercelClient(config.vercel),
-      repo: new VercelRepository(client),
+      vercel,
+      repo,
+      dnsAutomation: config.cloudflare.enabled
+        ? createCloudflareDnsAutomation({
+            config: config.cloudflare,
+            repo,
+            vercel,
+          })
+        : undefined,
       loadSource: (totalumProjectId) =>
         loadTotalumSource(
           createTotalumSourceAdapter(config, totalumProjectId),

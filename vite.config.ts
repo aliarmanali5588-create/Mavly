@@ -19,8 +19,8 @@ export default defineConfig(() => {
           if (error) {
             return;
           }
-          const distDir = path.resolve(__dirname, 'dist');
-          const srcAssets = path.resolve(__dirname, 'src/assets');
+          const distDir = path.resolve(import.meta.dirname, 'dist');
+          const srcAssets = path.resolve(import.meta.dirname, 'src/assets');
           const distAssets = path.resolve(distDir, 'src/assets');
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
             fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
@@ -29,9 +29,20 @@ export default defineConfig(() => {
       },
     ],
     resolve: {
-      alias: {
-        '@': path.resolve(__dirname, '.'),
-      },
+      alias: [
+        {
+          find: /^lottie-web$/,
+          // The spiral loader animations use only shape paths, strokes, trim paths
+          // and keyframed transforms (no expressions, masks, images or text), which
+          // the light player supports. The full player evaluates animation
+          // expressions with direct eval; the light build contains no eval.
+          replacement: 'lottie-web/build/player/lottie_light.js',
+        },
+        {
+          find: '@',
+          replacement: path.resolve(import.meta.dirname, '.'),
+        },
+      ],
     },
     server: {
       host: '0.0.0.0',

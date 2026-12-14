@@ -21,6 +21,7 @@ import {
   type FrameworkBuildConfig,
 } from './vercelFramework.ts';
 import type { LoadedSource } from './totalumSource.ts';
+import type { DnsAutomation } from '../cloudflare/dnsAutomationTypes.ts';
 
 /**
  * Orchestrates one Mavly publish operation against Vercel.
@@ -66,6 +67,7 @@ export type DeploymentRepository = Pick<
   | 'listRecentDeployments'
   | 'markOnlyProduction'
   | 'findDomain'
+  | 'findDomainById'
   | 'listDomains'
   | 'insertDomain'
   | 'updateDomain'
@@ -78,6 +80,8 @@ export interface ServiceDeps {
   config: VercelConfig;
   vercel: DeploymentVercelClient;
   repo: DeploymentRepository;
+  /** Optional automatic DNS for Mavly-owned customer subdomains. */
+  dnsAutomation?: DnsAutomation;
   loadSource: (totalumProjectId: string) => Promise<
     { ok: true; source: LoadedSource } | { ok: false; code: string; message: string }
   >;
@@ -145,6 +149,17 @@ export interface DomainView {
   verification: unknown;
   dnsRecords: unknown;
   requiresDns: boolean;
+  cloudflareRecordId: string | null;
+  dnsRecordType: string | null;
+  dnsRecordContent: string | null;
+  dnsProxied: boolean | null;
+  dnsTtl: number | null;
+  cloudflareStatus: string | null;
+  vercelVerificationState: string | null;
+  certificateState: string | null;
+  httpsState: string | null;
+  lastVerifiedAt: string | null;
+  lastProviderErrorCode: string | null;
 }
 
 const ACTIVE_STATES = new Set<DeploymentState>([
@@ -298,16 +313,31 @@ export function summarizeBuildEvents(
   return messages.join('\n').slice(-4000);
 }
 
+function isVerifiedState(state: string): boolean {
+  return state === 'verified' || state === 'active';
+}
+
 function domainView(record: VercelDomainRecord): DomainView {
   return {
     hostname: record.hostname,
     domainType: record.domain_type,
     verificationState: record.verification_state,
-    verified: record.verification_state === 'verified',
+    verified: isVerifiedState(record.verification_state),
     isPrimary: record.is_primary,
     verification: record.verification,
     dnsRecords: record.dns_records,
-    requiresDns: record.verification_state !== 'verified',
+    requiresDns: !isVerifiedState(record.verification_state),
+    cloudflareRecordId: record.cloudflare_record_id ?? null,
+    dnsRecordType: record.dns_record_type ?? null,
+    dnsRecordContent: record.dns_record_content ?? null,
+    dnsProxied: record.dns_proxied ?? null,
+    dnsTtl: record.dns_ttl ?? null,
+    cloudflareStatus: record.cloudflare_status ?? null,
+    vercelVerificationState: record.vercel_verification_state ?? null,
+    certificateState: record.certificate_state ?? null,
+    httpsState: record.https_state ?? null,
+    lastVerifiedAt: record.last_verified_at ?? null,
+    lastProviderErrorCode: record.last_provider_error_code ?? null,
   };
 }
 
@@ -1026,8 +1056,25 @@ export class VercelDeploymentService {
     });
     await this.repo.markOnlyProduction(record.mavly_project_id, record.id);
 
+    // DNS automation runs only after the deployment is READY. A pending DNS
+    // result does not fail the deployment; the domain keeps an honest state.
+    if (mapping && this.deps.dnsAutomation?.enabled) {
+      try {
+        await this.deps.dnsAutomation.finalizeProject({
+          userId: record.mavly_owner_id,
+          mavlyProjectId: record.mavly_project_id,
+          mapping,
+        });
+        await this.promoteActivePrimary(record.mavly_project_id, mapping);
+      } catch (err) {
+        console.error('[cloudflare] DNS finalize after deployment failed:', {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+
     const primary = (await this.repo.listDomains(record.mavly_project_id)).find(
-      (domain) => domain.is_primary && domain.verification_state === 'verified'
+      (domain) => domain.is_primary && isVerifiedState(domain.verification_state)
     );
     const productionDomain = primary?.hostname ?? mapping?.production_domain ?? null;
     const productionUrl = productionDomain
@@ -1063,6 +1110,30 @@ export class VercelDeploymentService {
       mapping,
       deployment.id
     );
+  }
+
+  /** Promote the first truly active domain to primary after DNS verification. */
+  private async promoteActivePrimary(
+    mavlyProjectId: string,
+    mapping: VercelProjectMapping
+  ): Promise<string | null> {
+    const domains = await this.repo.listDomains(mavlyProjectId);
+    const active = domains.filter((domain) => isVerifiedState(domain.verification_state));
+    if (active.length === 0) return null;
+    const preferred =
+      active.find((domain) => domain.is_primary) ??
+      active.find((domain) => domain.domain_type === 'mavly_subdomain') ??
+      active[0];
+    if (!preferred.is_primary) {
+      await this.repo.clearPrimaryDomains(mavlyProjectId);
+      await this.repo.updateDomain(preferred.id, { is_primary: true });
+    }
+    if (preferred.hostname !== mapping.production_domain) {
+      await this.repo.updateProjectMapping(mapping.id, {
+        production_domain: preferred.hostname,
+      });
+    }
+    return preferred.hostname;
   }
 
   private async markDeploymentFailed(
@@ -1351,7 +1422,16 @@ export class VercelDeploymentService {
 
     const dns = await this.vercel.getDomainConfig(params.hostname);
     const dnsRecords = dns.ok ? dns.data : null;
-    const verificationState = verified ? 'verified' : 'pending_dns';
+    // With DNS automation, the subdomain is not live until Cloudflare, Vercel
+    // verification and HTTPS all pass. That runs after the deployment is READY.
+    const dnsManaged =
+      params.domainType === 'mavly_subdomain' &&
+      this.deps.dnsAutomation?.enabled === true;
+    const verificationState = dnsManaged
+      ? 'vercel_config_pending'
+      : verified
+        ? 'verified'
+        : 'pending_dns';
 
     let record = existing;
     if (!record) {
@@ -1394,7 +1474,7 @@ export class VercelDeploymentService {
     // The first verified domain becomes the primary production domain.
     const domains = await this.repo.listDomains(params.mavlyProjectId);
     const hasPrimary = domains.some((domain) => domain.is_primary);
-    if (verified && record && (!hasPrimary || params.domainType === 'custom')) {
+    if (!dnsManaged && verified && record && (!hasPrimary || params.domainType === 'custom')) {
       await this.repo.clearPrimaryDomains(params.mavlyProjectId);
       record =
         (await this.repo.updateDomain(record.id, { is_primary: true })) ?? record;
@@ -1459,6 +1539,24 @@ export class VercelDeploymentService {
         message: result.message,
       };
     }
+    if (
+      this.deps.dnsAutomation?.enabled &&
+      record.domain_type === 'mavly_subdomain'
+    ) {
+      try {
+        await this.deps.dnsAutomation.finalizeProject({
+          userId: params.userId,
+          mavlyProjectId: params.mavlyProjectId,
+          mapping,
+        });
+      } catch (err) {
+        console.error('[cloudflare] DNS verification retry failed:', {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+      const fresh = await this.repo.findDomainById(record.id);
+      if (fresh) return { ok: true, domain: domainView(fresh) };
+    }
     return result;
   }
 
@@ -1514,6 +1612,24 @@ export class VercelDeploymentService {
         code: 'DOMAIN_REMOVE_FAILED',
         message: 'Vercel could not remove the domain. Please retry.',
       };
+    }
+    if (
+      this.deps.dnsAutomation?.enabled &&
+      record.domain_type === 'mavly_subdomain'
+    ) {
+      const cleanup = await this.deps.dnsAutomation.removeDomain({
+        userId: params.userId,
+        mavlyProjectId: params.mavlyProjectId,
+        domain: record,
+      });
+      if (!cleanup.ok) {
+        return {
+          ok: false,
+          status: 502,
+          code: cleanup.code,
+          message: `${cleanup.message} The domain is removed from Vercel; the DNS cleanup was saved for a retry.`,
+        };
+      }
     }
     await this.repo.deleteDomain(record.id);
     return { ok: true };

@@ -12,6 +12,7 @@ import { resolveCreditEngineSettings } from '../server/credits/config.ts';
 import { resolveReferralConfig } from '../server/referrals/config.ts';
 import { resolveVercelConfig } from '../server/vercel/config.ts';
 import { resolveGitHubConfig } from '../server/github/config.ts';
+import { resolveCloudflareConfig } from '../server/cloudflare/config.ts';
 
 /**
  * Project-persistence regression tests for the workspace "Project not found"
@@ -217,12 +218,14 @@ async function withServer(
     ipInfoToken: '',
     vercel: resolveVercelConfig({}),
     github: resolveGitHubConfig({}),
+    cloudflare: resolveCloudflareConfig({}),
     dodo: {
       apiKey: '',
       webhookKey: '',
       environment: 'test_mode',
       baseUrl: 'https://test.dodopayments.com',
       productIds: { starter: '', pro: '', agency: '' },
+      yearlyProductIds: { starter: '', pro: '', agency: '' },
       creditPackProductIds: {
         mini: '',
         basic: '',

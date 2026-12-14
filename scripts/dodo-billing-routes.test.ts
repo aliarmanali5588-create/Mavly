@@ -4,6 +4,7 @@ import { createApiApp } from '../server/app.ts';
 import { resolveDodoConfig, type ServerConfig } from '../server/config.ts';
 import { resolveVercelConfig } from '../server/vercel/config.ts';
 import { resolveGitHubConfig } from '../server/github/config.ts';
+import { resolveCloudflareConfig } from '../server/cloudflare/config.ts';
 import { resolveCreditEngineSettings } from '../server/credits/config.ts';
 import { resolveReferralConfig } from '../server/referrals/config.ts';
 /**
@@ -21,6 +22,9 @@ process.env.DODO_PAYMENTS_ENVIRONMENT = 'test_mode';
 process.env.DODO_STARTER_PRODUCT_ID = 'pdt_test_starter';
 process.env.DODO_PRO_PRODUCT_ID = 'pdt_test_pro';
 process.env.DODO_AGENCY_PRODUCT_ID = 'pdt_test_agency';
+process.env.DODO_STARTER_YEARLY_PRODUCT_ID = 'pdt_test_starter_yearly';
+process.env.DODO_PRO_YEARLY_PRODUCT_ID = 'pdt_test_pro_yearly';
+process.env.DODO_AGENCY_YEARLY_PRODUCT_ID = 'pdt_test_agency_yearly';
 process.env.DODO_CREDIT_MINI_PRODUCT_ID = 'pdt_test_credit_mini';
 process.env.DODO_CREDIT_BASIC_PRODUCT_ID = 'pdt_test_credit_basic';
 process.env.DODO_CREDIT_GROWTH_PRODUCT_ID = 'pdt_test_credit_growth';
@@ -47,6 +51,7 @@ const config: ServerConfig = {
   dodo,
   vercel: resolveVercelConfig({}),
   github: resolveGitHubConfig({}),
+  cloudflare: resolveCloudflareConfig({}),
   credits: resolveCreditEngineSettings({} as NodeJS.ProcessEnv),
   referrals: resolveReferralConfig(false),
 };

@@ -28,9 +28,11 @@ import {
 } from '../../services/totalumApi';
 import {
   adaptTotalumSnapshotToUIMessages,
+  formatTotalumStage,
   isTotalumRunActive,
   mapSnapshotToChatStatus,
 } from './totalumMessageAdapter';
+import { WorkspaceAgentStatusBar } from './WorkspaceAgentStatusBar';
 import { WorkspaceComposer } from './WorkspaceComposer';
 import { TotalumWaitingExperience } from './TotalumWaitingExperience';
 import { WorkspaceConversation } from './WorkspaceConversation';
@@ -1156,7 +1158,6 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
                 uiMessages={uiMessages}
                 chatStatus={chatStatus}
                 liveSnapshot={liveSnapshot}
-                sseConnectionState={sseConnectionState}
                 liveTimelineState={isLiveProject ? timelineState : null}
                 onRefreshLiveStatus={() =>
                   void syncLiveProjectData({ probePreview: true })
@@ -1186,6 +1187,21 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
                 onSelectPalette={setSelectedPalette}
                 selectedFont={selectedFont}
                 onSelectFont={setSelectedFont}
+              />
+            )}
+
+            {/* Agent activity sits directly above the Ask Mavly composer. */}
+            {isLiveProject && leftView === 'conversation' && (
+              <WorkspaceAgentStatusBar
+                stageLabel={formatTotalumStage(
+                  liveSnapshot?.stage ?? timelineState.stage
+                )}
+                runActive={isTotalumRunActive(liveSnapshot?.state)}
+                sseConnectionState={sseConnectionState}
+                creditsSpent={liveSnapshot?.creditsSpent ?? null}
+                onRefresh={() =>
+                  void syncLiveProjectData({ probePreview: true })
+                }
               />
             )}
 
