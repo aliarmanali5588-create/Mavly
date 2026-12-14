@@ -49,6 +49,7 @@ const PRO = entitlements('pro', [
   'website.preview',
   'explorer.database',
   'explorer.code',
+  'github.integration',
 ]);
 
 test('a Free user is blocked from the Pro database explorer', () => {
@@ -62,6 +63,7 @@ test('a Free user is blocked from the Pro code explorer', () => {
 test('a Pro user gets no restriction on those sections', () => {
   assert.equal(blockedFeatureForTab('database', PRO), null);
   assert.equal(blockedFeatureForTab('code', PRO), null);
+  assert.equal(blockedFeatureForTab('versions', PRO), null);
 });
 
 test('sections included in every plan are never gated', () => {
@@ -80,10 +82,10 @@ test('a not-yet-loaded entitlement object never blocks the workspace', () => {
   assert.equal(blockedFeatureForTab('code', null), null);
 });
 
-test('only the two explorer sections carry a feature requirement', () => {
+test('only the explorer and GitHub sections carry a feature requirement', () => {
   assert.deepEqual(
     Object.keys(DASHBOARD_SECTION_FEATURES).sort(),
-    ['code', 'database']
+    ['code', 'database', 'versions']
   );
 });
 

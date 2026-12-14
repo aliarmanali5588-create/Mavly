@@ -62,6 +62,11 @@ export interface VercelDeploymentRecord {
   vercel_deployment_url: string | null;
   deployment_target: string;
   source_snapshot_hash: string | null;
+  source_commit_sha: string | null;
+  source_repository_id: string | null;
+  source_branch: string | null;
+  deployment_origin: string;
+  rollback_source_deployment_id: string | null;
   framework: string | null;
   build_config: Record<string, unknown> | null;
   state: DeploymentState;
@@ -260,6 +265,22 @@ export class VercelRepository {
       .maybeSingle();
     if (error) dbError('Latest successful deployment read', error);
     return (data as VercelDeploymentRecord | null) ?? null;
+  }
+
+  async listDeploymentsBySourceCommit(
+    mavlyProjectId: string,
+    commitSha: string,
+    limit = 5
+  ): Promise<VercelDeploymentRecord[]> {
+    const { data, error } = await this.client
+      .from('mavly_vercel_deployments')
+      .select('*')
+      .eq('mavly_project_id', mavlyProjectId)
+      .eq('source_commit_sha', commitSha)
+      .order('created_at', { ascending: false })
+      .limit(Math.min(Math.max(limit, 1), 20));
+    if (error) dbError('Deployments by commit read', error);
+    return (data as VercelDeploymentRecord[] | null) ?? [];
   }
 
   async listRecentDeployments(

@@ -81,6 +81,12 @@ export interface ServiceDeps {
   loadSource: (totalumProjectId: string) => Promise<
     { ok: true; source: LoadedSource } | { ok: false; code: string; message: string }
   >;
+  /** Loads one immutable GitHub source commit for a selected-version deploy. */
+  loadSourceForCommit?: (
+    commitSha: string
+  ) => Promise<
+    { ok: true; source: LoadedSource } | { ok: false; code: string; message: string }
+  >;
   now?: () => Date;
 }
 
@@ -91,6 +97,11 @@ export interface PublishInput {
   label: string;
   operationId: string;
   attachSubdomain: boolean;
+  /** Immutable GitHub commit this deployment must be built from. */
+  sourceCommitSha?: string | null;
+  sourceRepositoryId?: string | null;
+  sourceBranch?: string | null;
+  deploymentOrigin?: string | null;
 }
 
 export type ServiceFailure = {
@@ -540,6 +551,11 @@ export class VercelDeploymentService {
       vercel_deployment_url: null,
       deployment_target: 'production',
       source_snapshot_hash: null,
+      source_commit_sha: input.sourceCommitSha ?? null,
+      source_repository_id: input.sourceRepositoryId ?? null,
+      source_branch: input.sourceBranch ?? null,
+      deployment_origin: input.deploymentOrigin ?? 'mavly_publish',
+      rollback_source_deployment_id: null,
       framework: null,
       build_config: null,
       state: 'queued',
@@ -617,7 +633,10 @@ export class VercelDeploymentService {
       step: 'preparing_files',
     });
 
-    const source = await this.deps.loadSource(input.totalumProjectId);
+    const source =
+      input.sourceCommitSha && this.deps.loadSourceForCommit
+        ? await this.deps.loadSourceForCommit(input.sourceCommitSha)
+        : await this.deps.loadSource(input.totalumProjectId);
     if (!source.ok) {
       return fail({
         ok: false,

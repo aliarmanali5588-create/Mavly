@@ -6,6 +6,7 @@ export type WorkspaceMode = 'preview' | 'dashboard';
 export type WorkspaceDashboardTab =
   | 'database'
   | 'domains'
+  | 'versions'
   | 'analytics'
   | 'code'
   | 'connectors'

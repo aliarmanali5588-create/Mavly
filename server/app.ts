@@ -20,6 +20,8 @@ import { createAdminEntitlementsRouter } from './routes/adminEntitlementsRouter.
 import { createReferralsRouter } from './routes/referralsRouter.ts';
 import { createAdminReferralsRouter } from './routes/adminReferralsRouter.ts';
 import { createAdminVercelRouter } from './routes/adminVercelRouter.ts';
+import { createGitHubRouter } from './routes/githubRouter.ts';
+import { createGitHubWebhookRouter } from './routes/githubWebhookRouter.ts';
 import type { ServerConfig } from './config.ts';
 
 /**
@@ -41,7 +43,8 @@ export function createApiApp(config: ServerConfig): Express {
         // unparsed body kept on the request.
         if (
           path === '/api/security/auth/before-user-created' ||
-          path === '/api/billing/webhook'
+          path === '/api/billing/webhook' ||
+          path === '/api/github/webhook'
         ) {
           (req as Request & { rawBody?: Buffer }).rawBody = Buffer.from(body);
         }
@@ -56,6 +59,8 @@ export function createApiApp(config: ServerConfig): Express {
     });
   });
 
+  app.use('/api/github/webhook', createGitHubWebhookRouter(config));
+  app.use('/api/github', createGitHubRouter(config));
   app.use('/api/totalum', createTotalumRouter(config));
   app.use('/api/credits', createCreditsRouter(config));
   app.use('/api/entitlements', createEntitlementsRouter(config));

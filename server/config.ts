@@ -22,6 +22,7 @@ import {
   type ReferralConfig,
 } from './referrals/config.ts';
 import { resolveVercelConfig, type VercelConfig } from './vercel/config.ts';
+import { resolveGitHubConfig, type GitHubConfig } from './github/config.ts';
 
 export const VALID_AGENT_TIERS = [
   'auto',
@@ -71,6 +72,9 @@ export interface ServerConfig {
    * keeps publishing disabled until the pilot is verified.
    */
   vercel: VercelConfig;
+
+  /** GitHub App source version control. Server-side only. */
+  github: GitHubConfig;
 }
 
 export type DodoEnvironment = 'test_mode' | 'live_mode';
@@ -195,6 +199,20 @@ export function assertServerConfig(): ServerConfig {
   const credits = resolveCreditEngineSettings(process.env);
   const referrals = resolveReferralConfig(isProd);
   const vercel = resolveVercelConfig(process.env);
+  const github = resolveGitHubConfig(process.env);
+
+  for (const error of github.errors) {
+    console.error(`[mavly-server] GITHUB CONFIG: ${error}`);
+  }
+  if (!github.enabled) {
+    console.warn(
+      '[mavly-server] GITHUB: version control is disabled (GITHUB_VERSION_CONTROL_ENABLED=false).'
+    );
+  } else if (!github.configured) {
+    console.error(
+      '[mavly-server] GITHUB: version control is enabled but the App is not configured. Requests will fail closed.'
+    );
+  }
 
   for (const error of vercel.errors) {
     console.error(`[mavly-server] VERCEL CONFIG: ${error}`);
@@ -250,6 +268,7 @@ export function assertServerConfig(): ServerConfig {
     credits,
     referrals,
     vercel,
+    github,
   };
 }
 

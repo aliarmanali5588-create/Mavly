@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { createApiApp } from '../server/app.ts';
 import { resolveDodoConfig, type ServerConfig } from '../server/config.ts';
 import { resolveVercelConfig } from '../server/vercel/config.ts';
+import { resolveGitHubConfig } from '../server/github/config.ts';
 import { resolveCreditEngineSettings } from '../server/credits/config.ts';
 import { resolveReferralConfig } from '../server/referrals/config.ts';
 /**
@@ -45,6 +46,7 @@ const config: ServerConfig = {
   ipInfoToken: '',
   dodo,
   vercel: resolveVercelConfig({}),
+  github: resolveGitHubConfig({}),
   credits: resolveCreditEngineSettings({} as NodeJS.ProcessEnv),
   referrals: resolveReferralConfig(false),
 };
