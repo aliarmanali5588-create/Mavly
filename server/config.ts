@@ -21,6 +21,7 @@ import {
   resolveReferralConfig,
   type ReferralConfig,
 } from './referrals/config.ts';
+import { resolveVercelConfig, type VercelConfig } from './vercel/config.ts';
 
 export const VALID_AGENT_TIERS = [
   'auto',
@@ -64,6 +65,12 @@ export interface ServerConfig {
 
   /** Referral attribution and reward settings. Server-side only. */
   referrals: ReferralConfig;
+
+  /**
+   * Vercel customer-website hosting. Tokens stay server-side; the feature flag
+   * keeps publishing disabled until the pilot is verified.
+   */
+  vercel: VercelConfig;
 }
 
 export type DodoEnvironment = 'test_mode' | 'live_mode';
@@ -187,6 +194,21 @@ export function assertServerConfig(): ServerConfig {
   const dodo = resolveDodoConfig(isProd);
   const credits = resolveCreditEngineSettings(process.env);
   const referrals = resolveReferralConfig(isProd);
+  const vercel = resolveVercelConfig(process.env);
+
+  for (const error of vercel.errors) {
+    console.error(`[mavly-server] VERCEL CONFIG: ${error}`);
+  }
+  if (vercel.enabled && !vercel.configured) {
+    console.error(
+      '[mavly-server] VERCEL: customer deployments are enabled but Vercel is not configured. Publishing will fail closed.'
+    );
+  }
+  if (!vercel.enabled) {
+    console.warn(
+      '[mavly-server] VERCEL: customer deployments are disabled (VERCEL_CUSTOMER_DEPLOYMENTS_ENABLED=false).'
+    );
+  }
 
   if (!referrals.rewardsEnabled) {
     console.warn(
@@ -227,6 +249,7 @@ export function assertServerConfig(): ServerConfig {
     dodo,
     credits,
     referrals,
+    vercel,
   };
 }
 

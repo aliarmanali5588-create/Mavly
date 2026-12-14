@@ -215,7 +215,11 @@ export interface TotalumDeploymentStatusData {
   };
   liveUrl?: string | null;
   productionProjectUrl?: string | null;
+  deploymentUrl?: string | null;
   errorMessage?: string;
+  isDeploying?: boolean;
+  canRollback?: boolean;
+  lastSuccessfulDeploymentId?: string | null;
 }
 
 export class TotalumApiClientError extends Error {
@@ -800,14 +804,42 @@ export function deployTotalumProject(
   projectId: string,
   confirmDestructive = false
 ) {
-  return requestTotalumApi<{ status?: string; deploymentId?: string }>(
+  void confirmDestructive;
+  return requestTotalumApi<{
+    status?: string;
+    step?: string | null;
+    deploymentId?: string;
+    deploymentUrl?: string | null;
+    productionProjectUrl?: string | null;
+    duplicate?: boolean;
+    warnings?: string[];
+  }>(
     `/api/totalum/projects/${encodeURIComponent(projectId)}/deployments/deploy`,
     accessToken,
     {
       method: 'POST',
-      body: confirmDestructive ? { confirmDestructive: true } : {},
-      timeoutMs: 32000,
+      body: {
+        operationId: crypto.randomUUID(),
+      },
+      timeoutMs: 58000,
     }
+  );
+}
+
+export function rollbackTotalumDeployment(
+  accessToken: string,
+  projectId: string,
+  vercelDeploymentId: string
+) {
+  return requestTotalumApi<{
+    status?: string;
+    step?: string | null;
+    deploymentId?: string | null;
+    productionProjectUrl?: string | null;
+  }>(
+    `/api/totalum/projects/${encodeURIComponent(projectId)}/deployments/${encodeURIComponent(vercelDeploymentId)}/rollback`,
+    accessToken,
+    { method: 'POST', body: {}, timeoutMs: 32000 }
   );
 }
 

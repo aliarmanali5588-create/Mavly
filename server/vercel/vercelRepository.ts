@@ -1,0 +1,375 @@
+import type { SupabaseClient } from '@supabase/supabase-js';
+
+/**
+ * Persistence for Vercel customer projects, deployments and domains.
+ *
+ * Every read is scoped by owner. The browser never writes these tables: RLS
+ * grants SELECT to the owner only, and all writes run through the trusted
+ * server client. A unique constraint on each mapping is the final guard
+ * against duplicate projects and duplicate hostnames, even across retries or
+ * multiple server instances.
+ */
+
+export class VercelRepositoryError extends Error {
+  readonly code: string;
+  readonly dbCode: string | null;
+
+  constructor(message: string, code: string, dbCode: string | null = null) {
+    super(message);
+    this.name = 'VercelRepositoryError';
+    this.code = code;
+    this.dbCode = dbCode;
+  }
+}
+
+export type DeploymentState =
+  | 'queued'
+  | 'preparing_files'
+  | 'creating_vercel_project'
+  | 'uploading_files'
+  | 'creating_deployment'
+  | 'building'
+  | 'deployment_ready'
+  | 'domain_verifying'
+  | 'published'
+  | 'failed'
+  | 'cancelled'
+  | 'reconciliation_required';
+
+export interface VercelProjectMapping {
+  id: string;
+  mavly_project_id: string;
+  mavly_owner_id: string;
+  vercel_project_id: string;
+  vercel_project_name: string;
+  vercel_team_id: string | null;
+  framework: string | null;
+  production_domain: string | null;
+  vercel_project_url: string | null;
+  latest_successful_deployment_id: string | null;
+  deployment_status: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface VercelDeploymentRecord {
+  id: string;
+  operation_id: string;
+  mavly_project_id: string;
+  mavly_owner_id: string;
+  vercel_project_id: string;
+  vercel_deployment_id: string | null;
+  vercel_deployment_url: string | null;
+  deployment_target: string;
+  source_snapshot_hash: string | null;
+  framework: string | null;
+  build_config: Record<string, unknown> | null;
+  state: DeploymentState;
+  step: string | null;
+  error_message: string | null;
+  error_details: Record<string, unknown> | null;
+  previous_successful_deployment_id: string | null;
+  is_current_production: boolean;
+  created_at: string;
+  ready_at: string | null;
+  updated_at: string;
+}
+
+export interface VercelDomainRecord {
+  id: string;
+  hostname: string;
+  mavly_project_id: string;
+  mavly_owner_id: string;
+  vercel_project_id: string;
+  domain_type: 'mavly_subdomain' | 'custom';
+  verification_state: string;
+  is_primary: boolean;
+  verification: unknown;
+  dns_records: unknown;
+  created_at: string;
+  updated_at: string;
+}
+
+function dbError(context: string, err: { message?: string; code?: string } | null): never {
+  throw new VercelRepositoryError(
+    `${context} failed.`,
+    'DATABASE_ERROR',
+    err?.code ?? null
+  );
+}
+
+export class VercelRepository {
+  private readonly client: SupabaseClient;
+
+  constructor(client: SupabaseClient) {
+    this.client = client;
+  }
+
+  async findProjectMapping(
+    mavlyProjectId: string,
+    ownerId: string
+  ): Promise<VercelProjectMapping | null> {
+    const { data, error } = await this.client
+      .from('mavly_vercel_projects')
+      .select('*')
+      .eq('mavly_project_id', mavlyProjectId)
+      .eq('mavly_owner_id', ownerId)
+      .maybeSingle();
+    if (error) dbError('Vercel project mapping read', error);
+    return (data as VercelProjectMapping | null) ?? null;
+  }
+
+  async findProjectMappingByName(
+    vercelProjectName: string,
+    ownerId: string
+  ): Promise<VercelProjectMapping | null> {
+    const { data, error } = await this.client
+      .from('mavly_vercel_projects')
+      .select('*')
+      .eq('vercel_project_name', vercelProjectName)
+      .eq('mavly_owner_id', ownerId)
+      .maybeSingle();
+    if (error) dbError('Vercel project name lookup', error);
+    return (data as VercelProjectMapping | null) ?? null;
+  }
+
+  async findMappingByVercelProjectId(
+    vercelProjectId: string
+  ): Promise<VercelProjectMapping | null> {
+    const { data, error } = await this.client
+      .from('mavly_vercel_projects')
+      .select('*')
+      .eq('vercel_project_id', vercelProjectId)
+      .maybeSingle();
+    if (error) dbError('Vercel project id lookup', error);
+    return (data as VercelProjectMapping | null) ?? null;
+  }
+
+  async insertProjectMapping(
+    row: Omit<VercelProjectMapping, 'id' | 'created_at' | 'updated_at'>
+  ): Promise<VercelProjectMapping> {
+    const { data, error } = await this.client
+      .from('mavly_vercel_projects')
+      .insert(row)
+      .select('*')
+      .single();
+    if (error) dbError('Vercel project mapping insert', error);
+    return data as VercelProjectMapping;
+  }
+
+  async updateProjectMapping(
+    id: string,
+    patch: Partial<
+      Pick<
+        VercelProjectMapping,
+        | 'framework'
+        | 'production_domain'
+        | 'vercel_project_url'
+        | 'latest_successful_deployment_id'
+        | 'deployment_status'
+        | 'vercel_team_id'
+        | 'vercel_project_name'
+      >
+    >
+  ): Promise<VercelProjectMapping | null> {
+    const { data, error } = await this.client
+      .from('mavly_vercel_projects')
+      .update({ ...patch, updated_at: new Date().toISOString() })
+      .eq('id', id)
+      .select('*')
+      .maybeSingle();
+    if (error) dbError('Vercel project mapping update', error);
+    return (data as VercelProjectMapping | null) ?? null;
+  }
+
+  async findOperation(
+    mavlyProjectId: string,
+    operationId: string
+  ): Promise<VercelDeploymentRecord | null> {
+    const { data, error } = await this.client
+      .from('mavly_vercel_deployments')
+      .select('*')
+      .eq('mavly_project_id', mavlyProjectId)
+      .eq('operation_id', operationId)
+      .maybeSingle();
+    if (error) dbError('Deployment operation read', error);
+    return (data as VercelDeploymentRecord | null) ?? null;
+  }
+
+  async findDeploymentById(id: string): Promise<VercelDeploymentRecord | null> {
+    const { data, error } = await this.client
+      .from('mavly_vercel_deployments')
+      .select('*')
+      .eq('id', id)
+      .maybeSingle();
+    if (error) dbError('Deployment read', error);
+    return (data as VercelDeploymentRecord | null) ?? null;
+  }
+
+  async findDeploymentByVercelId(
+    vercelDeploymentId: string
+  ): Promise<VercelDeploymentRecord | null> {
+    const { data, error } = await this.client
+      .from('mavly_vercel_deployments')
+      .select('*')
+      .eq('vercel_deployment_id', vercelDeploymentId)
+      .maybeSingle();
+    if (error) dbError('Deployment id lookup', error);
+    return (data as VercelDeploymentRecord | null) ?? null;
+  }
+
+  async insertDeployment(
+    row: Omit<VercelDeploymentRecord, 'id' | 'created_at' | 'updated_at'>
+  ): Promise<VercelDeploymentRecord> {
+    const { data, error } = await this.client
+      .from('mavly_vercel_deployments')
+      .insert(row)
+      .select('*')
+      .single();
+    if (error) dbError('Deployment insert', error);
+    return data as VercelDeploymentRecord;
+  }
+
+  async updateDeployment(
+    id: string,
+    patch: Partial<
+      Omit<VercelDeploymentRecord, 'id' | 'created_at' | 'updated_at' | 'operation_id'>
+    >
+  ): Promise<VercelDeploymentRecord | null> {
+    const { data, error } = await this.client
+      .from('mavly_vercel_deployments')
+      .update({ ...patch, updated_at: new Date().toISOString() })
+      .eq('id', id)
+      .select('*')
+      .maybeSingle();
+    if (error) dbError('Deployment update', error);
+    return (data as VercelDeploymentRecord | null) ?? null;
+  }
+
+  async findLatestSuccessfulDeployment(
+    mavlyProjectId: string
+  ): Promise<VercelDeploymentRecord | null> {
+    const { data, error } = await this.client
+      .from('mavly_vercel_deployments')
+      .select('*')
+      .eq('mavly_project_id', mavlyProjectId)
+      .in('state', ['published', 'deployment_ready'])
+      .not('vercel_deployment_id', 'is', null)
+      .order('ready_at', { ascending: false, nullsFirst: false })
+      .limit(1)
+      .maybeSingle();
+    if (error) dbError('Latest successful deployment read', error);
+    return (data as VercelDeploymentRecord | null) ?? null;
+  }
+
+  async listRecentDeployments(
+    mavlyProjectId: string,
+    limit = 20
+  ): Promise<VercelDeploymentRecord[]> {
+    const { data, error } = await this.client
+      .from('mavly_vercel_deployments')
+      .select('*')
+      .eq('mavly_project_id', mavlyProjectId)
+      .order('created_at', { ascending: false })
+      .limit(Math.min(Math.max(limit, 1), 50));
+    if (error) dbError('Deployment list read', error);
+    return (data as VercelDeploymentRecord[] | null) ?? [];
+  }
+
+  async markOnlyProduction(mavlyProjectId: string, deploymentId: string): Promise<void> {
+    const clear = await this.client
+      .from('mavly_vercel_deployments')
+      .update({ is_current_production: false })
+      .eq('mavly_project_id', mavlyProjectId)
+      .eq('is_current_production', true);
+    if (clear.error) dbError('Production flag reset', clear.error);
+
+    const set = await this.client
+      .from('mavly_vercel_deployments')
+      .update({ is_current_production: true })
+      .eq('id', deploymentId);
+    if (set.error) dbError('Production flag set', set.error);
+  }
+
+  async findDomain(hostname: string): Promise<VercelDomainRecord | null> {
+    const { data, error } = await this.client
+      .from('mavly_vercel_domains')
+      .select('*')
+      .eq('hostname', hostname)
+      .maybeSingle();
+    if (error) dbError('Domain lookup', error);
+    return (data as VercelDomainRecord | null) ?? null;
+  }
+
+  async listDomains(mavlyProjectId: string): Promise<VercelDomainRecord[]> {
+    const { data, error } = await this.client
+      .from('mavly_vercel_domains')
+      .select('*')
+      .eq('mavly_project_id', mavlyProjectId)
+      .order('created_at', { ascending: true });
+    if (error) dbError('Domain list read', error);
+    return (data as VercelDomainRecord[] | null) ?? [];
+  }
+
+  async insertDomain(
+    row: Omit<VercelDomainRecord, 'id' | 'created_at' | 'updated_at'>
+  ): Promise<VercelDomainRecord> {
+    const { data, error } = await this.client
+      .from('mavly_vercel_domains')
+      .insert(row)
+      .select('*')
+      .single();
+    if (error) dbError('Domain insert', error);
+    return data as VercelDomainRecord;
+  }
+
+  async updateDomain(
+    id: string,
+    patch: Partial<
+      Pick<VercelDomainRecord, 'verification_state' | 'is_primary' | 'verification' | 'dns_records'>
+    >
+  ): Promise<VercelDomainRecord | null> {
+    const { data, error } = await this.client
+      .from('mavly_vercel_domains')
+      .update({ ...patch, updated_at: new Date().toISOString() })
+      .eq('id', id)
+      .select('*')
+      .maybeSingle();
+    if (error) dbError('Domain update', error);
+    return (data as VercelDomainRecord | null) ?? null;
+  }
+
+  async deleteDomain(id: string): Promise<void> {
+    const { error } = await this.client
+      .from('mavly_vercel_domains')
+      .delete()
+      .eq('id', id);
+    if (error) dbError('Domain delete', error);
+  }
+
+  async clearPrimaryDomains(mavlyProjectId: string): Promise<void> {
+    const { error } = await this.client
+      .from('mavly_vercel_domains')
+      .update({ is_primary: false })
+      .eq('mavly_project_id', mavlyProjectId)
+      .eq('is_primary', true);
+    if (error) dbError('Primary domain reset', error);
+  }
+
+  async updateMavlyProjectDeployment(
+    mavlyProjectId: string,
+    ownerId: string,
+    patch: {
+      deployment_status?: string;
+      production_url?: string | null;
+      last_build_error?: string | null;
+    }
+  ): Promise<void> {
+    const { error } = await this.client
+      .from('totalum_projects')
+      .update(patch)
+      .eq('project_id', mavlyProjectId)
+      .eq('owner_id', ownerId);
+    if (error) dbError('Mavly project deployment state update', error);
+  }
+}

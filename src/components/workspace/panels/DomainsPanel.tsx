@@ -81,10 +81,7 @@ export const DomainsPanel: React.FC<DomainsPanelProps> = ({
     };
   }, [accessToken, projectId, refreshKey]);
 
-  const defaultHost = projectId
-    ? `${projectId}.totalum-project.com`
-    : null;
-  const productionHost = productionUrl ?? defaultHost;
+  const productionHost = productionUrl;
 
   const dnsRecords = (() => {
     if (!domain) return [];
@@ -150,7 +147,7 @@ export const DomainsPanel: React.FC<DomainsPanelProps> = ({
             Domains
           </h1>
           <p className="mt-1 text-[14px] text-[var(--color-text-muted)]">
-            The real addresses Totalum serves for this project.
+            The real addresses Vercel serves for this project.
           </p>
         </div>
 

@@ -49,6 +49,9 @@ export interface WorkspaceDeployState {
   isDeploying: boolean;
   needsDestructiveConfirm: boolean;
   errorMessage: string | null;
+  deploymentUrl?: string | null;
+  canRollback?: boolean;
+  lastSuccessfulDeploymentId?: string | null;
 }
 
 export interface WorkspaceHeaderProps {
@@ -78,6 +81,7 @@ export interface WorkspaceHeaderProps {
   deployState?: WorkspaceDeployState;
   onTriggerDeploy?: (confirmDestructive?: boolean) => void;
   onRefreshDeployStatus?: () => void;
+  onRollbackDeploy?: () => void;
 }
 
 export const WorkspaceHeader: React.FC<WorkspaceHeaderProps> = ({
@@ -101,6 +105,7 @@ export const WorkspaceHeader: React.FC<WorkspaceHeaderProps> = ({
   deployState,
   onTriggerDeploy,
   onRefreshDeployStatus,
+  onRollbackDeploy,
 }) => {
   const shouldReduceMotion = useReducedMotion();
   const { theme, toggleTheme } = useTheme();
@@ -837,7 +842,7 @@ export const WorkspaceHeader: React.FC<WorkspaceHeaderProps> = ({
                   {isLiveProject ? (
                     <>
                       <p className="mt-3 text-[12.5px] leading-[1.55] text-[var(--color-text-secondary)]">
-                        Deploy your latest built application and apply database migrations to your live production site.
+                        Build and deploy your latest generated website to Vercel, then publish it on your production address.
                       </p>
 
                       {deployState && (
@@ -885,6 +890,26 @@ export const WorkspaceHeader: React.FC<WorkspaceHeaderProps> = ({
                           </a>
                         </div>
                       )}
+
+                      {deployState?.deploymentUrl &&
+                        deployState.deploymentUrl !== productionUrl && (
+                          <div className="mt-2 rounded-xl border border-[var(--color-divider)] bg-[var(--color-surface-subtle)] px-3 py-2 text-[12px]">
+                            <span className="block text-[10.5px] font-medium uppercase tracking-[0.05em] text-[var(--color-text-muted)]">
+                              Vercel deployment
+                            </span>
+                            <a
+                              href={deployState.deploymentUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="mt-0.5 flex items-center justify-between gap-2 font-medium text-[var(--color-accent)] hover:underline"
+                            >
+                              <span className="truncate">
+                                {deployState.deploymentUrl}
+                              </span>
+                              <ExternalLink className="h-3.5 w-3.5 shrink-0" />
+                            </a>
+                          </div>
+                        )}
 
                       {deployState?.needsDestructiveConfirm && (
                         <div
@@ -938,6 +963,16 @@ export const WorkspaceHeader: React.FC<WorkspaceHeaderProps> = ({
                         >
                           Open Domains →
                         </button>
+                        {deployState?.canRollback && onRollbackDeploy && (
+                          <button
+                            type="button"
+                            disabled={Boolean(deployState?.isDeploying)}
+                            onClick={onRollbackDeploy}
+                            className="mr-2 cursor-pointer text-[12px] font-medium text-[var(--color-text-muted)] transition-colors hover:text-[var(--color-text-primary)] disabled:cursor-not-allowed disabled:opacity-50"
+                          >
+                            Restore previous
+                          </button>
+                        )}
                         <MavlyButton
                           type="button"
                           variant="primary"

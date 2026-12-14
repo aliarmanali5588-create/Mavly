@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import test from 'node:test';
 import { createApiApp } from './app.ts';
 import type { ServerConfig } from './config.ts';
+import { resolveVercelConfig } from './vercel/config.ts';
 import { resolveCreditEngineSettings } from './credits/config.ts';
 import { resolveReferralConfig } from './referrals/config.ts';
 import {
@@ -158,6 +159,7 @@ test('the Supabase auth hook endpoint rejects unsigned requests before RPC acces
     supabaseServiceRoleKey: '',
     supabaseAuthHookSecret: 'v1,whsec_dGVzdC1zdGFuZGFyZC13ZWJob29rLXNlY3JldA==',
     ipInfoToken: '',
+    vercel: resolveVercelConfig({}),
     dodo: {
       apiKey: '',
       webhookKey: '',

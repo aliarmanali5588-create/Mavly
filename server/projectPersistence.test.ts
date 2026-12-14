@@ -10,6 +10,7 @@ import {
 } from '../server/config.ts';
 import { resolveCreditEngineSettings } from '../server/credits/config.ts';
 import { resolveReferralConfig } from '../server/referrals/config.ts';
+import { resolveVercelConfig } from '../server/vercel/config.ts';
 
 /**
  * Project-persistence regression tests for the workspace "Project not found"
@@ -213,6 +214,7 @@ async function withServer(
     supabaseServiceRoleKey: '',
     supabaseAuthHookSecret: '',
     ipInfoToken: '',
+    vercel: resolveVercelConfig({}),
     dodo: {
       apiKey: '',
       webhookKey: '',

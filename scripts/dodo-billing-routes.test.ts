@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import assert from 'node:assert/strict';
 import { createApiApp } from '../server/app.ts';
 import { resolveDodoConfig, type ServerConfig } from '../server/config.ts';
+import { resolveVercelConfig } from '../server/vercel/config.ts';
 import { resolveCreditEngineSettings } from '../server/credits/config.ts';
 import { resolveReferralConfig } from '../server/referrals/config.ts';
 /**
@@ -43,6 +44,7 @@ const config: ServerConfig = {
   supabaseAuthHookSecret: '',
   ipInfoToken: '',
   dodo,
+  vercel: resolveVercelConfig({}),
   credits: resolveCreditEngineSettings({} as NodeJS.ProcessEnv),
   referrals: resolveReferralConfig(false),
 };

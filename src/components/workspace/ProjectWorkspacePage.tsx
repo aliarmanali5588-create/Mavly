@@ -12,6 +12,7 @@ import {
   getTotalumDeploymentStatus,
   getTotalumPreviewStatus,
   getTotalumProject,
+  rollbackTotalumDeployment,
   startTotalumAgent,
   subscribeTotalumAgentEvents,
   TotalumApiClientError,
@@ -99,8 +100,14 @@ function isDeployStatusActive(status: string): boolean {
     norm === 'queued' ||
     norm === 'running' ||
     norm === 'build' ||
+    norm === 'building' ||
     norm === 'migration' ||
     norm === 'upload' ||
+    norm === 'uploading_files' ||
+    norm === 'preparing_files' ||
+    norm === 'creating_vercel_project' ||
+    norm === 'creating_deployment' ||
+    norm === 'domain_verifying' ||
     norm === 'probe' ||
     norm === 'fixing'
   );
@@ -420,6 +427,9 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
           isDeploying: isDeployStatusActive(st),
           needsDestructiveConfirm: false,
           errorMessage: dep.errorDetails?.message ?? dep.errorMessage ?? null,
+          deploymentUrl: dep.deploymentUrl ?? null,
+          canRollback: Boolean(dep.canRollback),
+          lastSuccessfulDeploymentId: dep.lastSuccessfulDeploymentId ?? null,
         });
       })
       .catch(() => {
@@ -625,6 +635,9 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
             isDeploying: stillDeploying,
             needsDestructiveConfirm: false,
             errorMessage: dep.errorDetails?.message ?? dep.errorMessage ?? null,
+            deploymentUrl: dep.deploymentUrl ?? null,
+            canRollback: Boolean(dep.canRollback),
+            lastSuccessfulDeploymentId: dep.lastSuccessfulDeploymentId ?? null,
           });
           if (dep.productionProjectUrl) {
             setLiveProject((prev) =>
@@ -853,11 +866,14 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
         confirmDestructive
       );
       setDeployState({
-        status: started.status || 'deploying',
-        step: null,
+        status: started.status || 'queued',
+        step: started.step ?? null,
         isDeploying: true,
         needsDestructiveConfirm: false,
         errorMessage: null,
+        deploymentUrl: started.deploymentUrl ?? null,
+        canRollback: false,
+        lastSuccessfulDeploymentId: null,
       });
     } catch (err) {
       if (
@@ -913,6 +929,57 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
         ...prev,
         errorMessage:
           err instanceof Error ? err.message : 'Unable to check deploy status.',
+      }));
+    }
+  };
+
+  const handleRollbackDeploy = async () => {
+    if (!isLiveProject || !liveProjectId || !accessToken) return;
+    const target = deployState.lastSuccessfulDeploymentId;
+    if (!target) {
+      setDeployState((prev) => ({
+        ...prev,
+        errorMessage: 'There is no previous successful deployment to restore.',
+      }));
+      return;
+    }
+    setDeployState((prev) => ({
+      ...prev,
+      isDeploying: true,
+      errorMessage: null,
+    }));
+    try {
+      const restored = await rollbackTotalumDeployment(
+        accessToken,
+        liveProjectId,
+        target
+      );
+      setDeployState((prev) => ({
+        ...prev,
+        status: restored.status || 'published',
+        step: restored.step ?? 'rollback',
+        isDeploying: false,
+        canRollback: false,
+        errorMessage: null,
+      }));
+      if (restored.productionProjectUrl) {
+        setLiveProject((prev) =>
+          prev
+            ? {
+                ...prev,
+                productionUrl: restored.productionProjectUrl ?? prev.productionUrl,
+                productionProjectUrl:
+                  restored.productionProjectUrl ?? prev.productionProjectUrl,
+              }
+            : prev
+        );
+      }
+    } catch (err) {
+      setDeployState((prev) => ({
+        ...prev,
+        isDeploying: false,
+        errorMessage:
+          err instanceof Error ? err.message : 'Unable to restore the deployment.',
       }));
     }
   };
@@ -1016,6 +1083,9 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
         onTriggerDeploy={isLiveProject ? handleTriggerDeploy : undefined}
         onRefreshDeployStatus={
           isLiveProject ? () => void handleRefreshDeployStatus() : undefined
+        }
+        onRollbackDeploy={
+          isLiveProject ? () => void handleRollbackDeploy() : undefined
         }
       />
 
