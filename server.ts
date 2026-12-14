@@ -3,10 +3,20 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { assertServerConfig } from './server/config.ts';
 import { createApiApp } from './server/app.ts';
+import { getCreditEngine } from './server/credits/creditEngine.ts';
+import { startGenerationReconciler } from './server/credits/generationReconciler.ts';
 
 async function startServer() {
   const config = assertServerConfig();
   const app = createApiApp(config);
+
+  if (config.credits.enabled && config.credits.active) {
+    startGenerationReconciler({
+      config,
+      engine: getCreditEngine(config),
+      intervalMs: 60_000,
+    });
+  }
 
   if (!config.isProd) {
     const { createServer: createViteServer } = await import('vite');

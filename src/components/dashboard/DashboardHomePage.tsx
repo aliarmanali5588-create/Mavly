@@ -24,6 +24,10 @@ import {
   savePendingPrompt,
 } from '../../lib/pendingPrompt';
 import {
+  clearGenerationOperationId,
+  generationOperationId,
+} from '../../lib/generationOperation';
+import {
   launchTotalumProject,
   TotalumApiClientError,
   type AgentTier,
@@ -179,11 +183,13 @@ export const DashboardHomePage: React.FC<DashboardHomePageProps> = ({
       const launched = await launchTotalumProject(accessToken, {
         prompt: combinedPrompt,
         tier: selectedTier,
+        operationId: generationOperationId(user?.id ?? null, combinedPrompt),
       });
 
       // The prompt is now a real project, so the local draft is no longer
       // needed. A failed launch keeps it for recovery.
       clearPendingPrompt();
+      clearGenerationOperationId();
 
       if (onProjectLaunched) {
         onProjectLaunched(launched.projectId);
@@ -191,6 +197,9 @@ export const DashboardHomePage: React.FC<DashboardHomePageProps> = ({
     } catch (err) {
       let msg =
         err instanceof Error ? err.message : 'Unable to launch project.';
+      if (err instanceof TotalumApiClientError && err.status > 0 && err.status < 500) {
+        clearGenerationOperationId();
+      }
       if (err instanceof TotalumApiClientError && err.retryAfterSeconds) {
         msg = `${msg} Please retry in ${err.retryAfterSeconds}s.`;
       }

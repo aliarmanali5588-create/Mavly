@@ -109,6 +109,14 @@ export const DashboardCreditsPage: React.FC<DashboardCreditsPageProps> = ({
   const purchasedAvailable = summary
     ? Number(summary.availablePurchasedCredits)
     : 0;
+  const referralAvailable = summary
+    ? Number(summary.availableReferralCredits ?? 0)
+    : 0;
+  const bucketLabel = `Sub ${formatCredits(subscriptionAvailable)} · Admin ${formatCredits(adminPlanAvailable)} · Bought ${formatCredits(purchasedAvailable)}${
+    referralAvailable > 0
+      ? ` · Referral ${formatCredits(referralAvailable)}`
+      : ''
+  }`;
   const allocatedCredits = summary
     ? Number(summary.periodAllocatedCredits)
     : 0;
@@ -300,7 +308,7 @@ export const DashboardCreditsPage: React.FC<DashboardCreditsPageProps> = ({
                 <p className="mt-1 text-[12px] text-[var(--color-text-muted)]">
                   {summary?.pendingSettlement
                     ? 'A settlement is pending confirmation'
-                    : `Sub ${formatCredits(subscriptionAvailable)} · Admin ${formatCredits(adminPlanAvailable)} · Bought ${formatCredits(purchasedAvailable)}`}
+                    : bucketLabel}
                 </p>
               </div>
             </div>
@@ -362,7 +370,7 @@ export const DashboardCreditsPage: React.FC<DashboardCreditsPageProps> = ({
           <p className="mt-1.5 text-[12px] text-[var(--color-accent)]">
             {showError
               ? 'Balance unavailable'
-              : `Sub ${formatCredits(subscriptionAvailable)} · Admin ${formatCredits(adminPlanAvailable)} · Bought ${formatCredits(purchasedAvailable)}`}
+              : bucketLabel}
           </p>
         </div>
 

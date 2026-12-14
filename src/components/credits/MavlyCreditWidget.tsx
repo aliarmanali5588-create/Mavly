@@ -47,6 +47,8 @@ interface MavlyCreditCardProps {
   subscriptionCredits?: number;
   adminPlanCredits?: number;
   purchasedCredits?: number;
+  /** Referral rewards included in the purchased bucket (display only). */
+  referralCredits?: number;
   onOpenCredits: () => void;
   onUpgrade: () => void;
 }
@@ -67,6 +69,7 @@ export const MavlyCreditCard: React.FC<MavlyCreditCardProps> = ({
   subscriptionCredits = 0,
   adminPlanCredits = 0,
   purchasedCredits = 0,
+  referralCredits = 0,
   onOpenCredits,
   onUpgrade,
 }) => {
@@ -149,6 +152,7 @@ export const MavlyCreditCard: React.FC<MavlyCreditCardProps> = ({
             <span>Sub {subscriptionCredits}</span>
             <span>Admin {adminPlanCredits}</span>
             <span>Bought {purchasedCredits}</span>
+            {referralCredits > 0 && <span>Referral {referralCredits}</span>}
           </div>
         )}
       </button>

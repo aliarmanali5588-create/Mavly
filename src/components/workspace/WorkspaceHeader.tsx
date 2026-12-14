@@ -639,6 +639,11 @@ export const WorkspaceHeader: React.FC<WorkspaceHeaderProps> = ({
                         creditSummary?.availablePurchasedCredits ?? 0
                       )
                     )}
+                    referralCredits={Number(
+                      formatCredits(
+                        creditSummary?.availableReferralCredits ?? 0
+                      )
+                    )}
                     onOpenCredits={() => {
                       setCreditsOpen(false);
                       onNavigateExternal('/dashboard/credits');

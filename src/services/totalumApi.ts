@@ -380,6 +380,8 @@ export function launchTotalumProject(
     label?: string;
     description?: string;
     tier?: AgentTier;
+    /** Stable idempotency key for reserve + submit + settle. */
+    operationId?: string;
   }
 ) {
   return requestTotalumApi<{
@@ -493,6 +495,8 @@ export function startTotalumAgent(
     tier?: AgentTier;
     mode?: AgentMode;
     attachmentIds?: string[];
+    /** Stable idempotency key for reserve + submit + settle. */
+    operationId?: string;
   }
 ) {
   return requestTotalumApi<{

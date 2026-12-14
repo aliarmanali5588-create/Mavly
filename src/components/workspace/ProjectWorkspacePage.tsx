@@ -3,6 +3,10 @@ import { motion, useReducedMotion } from 'motion/react';
 import { Eye, MessageSquare } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import {
+  clearGenerationOperationId,
+  generationOperationId,
+} from '../../lib/generationOperation';
+import {
   deployTotalumProject,
   getTotalumAgentHistory,
   getTotalumDeploymentStatus,
@@ -794,7 +798,13 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
         tier: selectedTier,
         mode: requestedMode,
         attachmentIds: attachments?.map((a) => a.id),
+        operationId: generationOperationId(
+          null,
+          `${liveProjectId}:${content}`
+        ),
       });
+
+      clearGenerationOperationId();
 
       codeRefreshPendingRef.current = true;
       pollingStartRef.current = Date.now();
@@ -811,6 +821,13 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
       setSseSessionKey((k) => k + 1);
     } catch (err) {
       setPendingUserMessages((prev) => prev.filter((p) => p.id !== pendingId));
+      if (
+        err instanceof TotalumApiClientError &&
+        err.status > 0 &&
+        err.status < 500
+      ) {
+        clearGenerationOperationId();
+      }
       const msg =
         err instanceof Error ? err.message : 'Unable to send prompt to agent.';
       setComposerError(msg);

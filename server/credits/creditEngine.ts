@@ -44,6 +44,13 @@ export interface CreditSummary {
   availableSubscriptionCredits: string;
   availableAdminPlanCredits: string;
   availablePurchasedCredits: string;
+  /**
+   * Non-expiring referral reward credits. They live inside the purchased
+   * bucket (the existing ledger design) and are reported here for display
+   * only; they are never added to the total a second time.
+   */
+  referralCredits: string;
+  availableReferralCredits: string;
   totalAvailableCredits: string;
   currency: string;
   /** Entitlement values, read from the user's billing record. */
@@ -68,6 +75,105 @@ export interface CreditSummary {
 export type Result<T> =
   | ({ ok: true } & T)
   | { ok: false; code: string; message: string; details?: unknown };
+
+export interface GenerationOperation {
+  id: string;
+  user_id: string;
+  project_id: string;
+  totalum_project_id: string;
+  client_operation_id: string;
+  state: string;
+  reservation_key: string | null;
+  reserved_credits: string;
+  conversion_rate: string | null;
+  totalum_run_id: string | null;
+  actual_totalum_credits: string | null;
+  mavly_credits: string | null;
+  authorized_credits: string | null;
+  unbilled_credits: string;
+  overrun_resolved_at: string | null;
+  overrun_resolved_by: string | null;
+  overrun_note: string | null;
+  submission_attempts: number;
+  submitted_at: string | null;
+  last_observed_at: string | null;
+  settled_at: string | null;
+  failure_code: string | null;
+  failure_message: string | null;
+  metadata: Record<string, unknown>;
+  created_at: string;
+  updated_at: string;
+}
+
+function toGenerationOperation(row: unknown): GenerationOperation | null {
+  const record = (row ?? null) as Record<string, unknown> | null;
+  if (!record || typeof record.id !== 'string') return null;
+  return {
+    id: record.id,
+    user_id: String(record.user_id ?? ''),
+    project_id: String(record.project_id ?? ''),
+    totalum_project_id: String(record.totalum_project_id ?? ''),
+    client_operation_id: String(record.client_operation_id ?? ''),
+    state: String(record.state ?? 'created'),
+    reservation_key:
+      typeof record.reservation_key === 'string'
+        ? record.reservation_key
+        : null,
+    reserved_credits: String(record.reserved_credits ?? '0'),
+    conversion_rate:
+      record.conversion_rate === null || record.conversion_rate === undefined
+        ? null
+        : String(record.conversion_rate),
+    totalum_run_id:
+      typeof record.totalum_run_id === 'string' ? record.totalum_run_id : null,
+    actual_totalum_credits:
+      record.actual_totalum_credits === null ||
+      record.actual_totalum_credits === undefined
+        ? null
+        : String(record.actual_totalum_credits),
+    mavly_credits:
+      record.mavly_credits === null || record.mavly_credits === undefined
+        ? null
+        : String(record.mavly_credits),
+    authorized_credits:
+      record.authorized_credits === null ||
+      record.authorized_credits === undefined
+        ? null
+        : String(record.authorized_credits),
+    unbilled_credits: String(record.unbilled_credits ?? '0'),
+    overrun_resolved_at:
+      typeof record.overrun_resolved_at === 'string'
+        ? record.overrun_resolved_at
+        : null,
+    overrun_resolved_by:
+      typeof record.overrun_resolved_by === 'string'
+        ? record.overrun_resolved_by
+        : null,
+    overrun_note:
+      typeof record.overrun_note === 'string' ? record.overrun_note : null,
+    submission_attempts: Number(record.submission_attempts ?? 0),
+    submitted_at:
+      typeof record.submitted_at === 'string' ? record.submitted_at : null,
+    last_observed_at:
+      typeof record.last_observed_at === 'string'
+        ? record.last_observed_at
+        : null,
+    settled_at:
+      typeof record.settled_at === 'string' ? record.settled_at : null,
+    failure_code:
+      typeof record.failure_code === 'string' ? record.failure_code : null,
+    failure_message:
+      typeof record.failure_message === 'string'
+        ? record.failure_message
+        : null,
+    metadata:
+      record.metadata && typeof record.metadata === 'object'
+        ? (record.metadata as Record<string, unknown>)
+        : {},
+    created_at: String(record.created_at ?? ''),
+    updated_at: String(record.updated_at ?? ''),
+  };
+}
 
 export function createCreditEngine(config: ServerConfig): CreditEngineHandle {
   const { client } = getSupabaseAdminClient(config);
@@ -218,35 +324,45 @@ export class CreditEngine {
     }
     const account = data as AccountRow;
 
-    const [entitlementRes, usageRes, pendingRes] = await Promise.all([
-      db
-        .from('mavly_billing_entitlements')
-        .select(
-          'plan, status, current_period_start, current_period_end, billing_cycle'
-        )
-        .eq('mavly_user_id', userId)
-        .maybeSingle(),
-      db
-        .from('credit_transactions')
-        .select(
-          'mavly_credits, totalum_credits, description, created_at'
-        )
-        .eq('user_id', userId)
-        .in('transaction_type', [
-          'actual_usage',
-          'fixed_action_usage',
-          'infrastructure_usage',
-        ])
-        .order('created_at', { ascending: false })
-        .limit(1)
-        .maybeSingle(),
-      db
-        .from('credit_transactions')
-        .select('id', { count: 'exact', head: true })
-        .eq('user_id', userId)
-        .eq('transaction_type', 'reservation')
-        .eq('status', 'pending'),
-    ]);
+    const [entitlementRes, usageRes, pendingRes, referralRes] =
+      await Promise.all([
+        db
+          .from('mavly_billing_entitlements')
+          .select(
+            'plan, status, current_period_start, current_period_end, billing_cycle'
+          )
+          .eq('mavly_user_id', userId)
+          .maybeSingle(),
+        db
+          .from('credit_transactions')
+          .select(
+            'mavly_credits, totalum_credits, description, created_at'
+          )
+          .eq('user_id', userId)
+          .in('transaction_type', [
+            'actual_usage',
+            'fixed_action_usage',
+            'infrastructure_usage',
+          ])
+          .order('created_at', { ascending: false })
+          .limit(1)
+          .maybeSingle(),
+        db
+          .from('credit_transactions')
+          .select('id', { count: 'exact', head: true })
+          .eq('user_id', userId)
+          .eq('transaction_type', 'reservation')
+          .eq('status', 'pending'),
+        db
+          .from('credit_transactions')
+          .select('mavly_credits, transaction_type')
+          .eq('user_id', userId)
+          .in('transaction_type', [
+            'referral_reward',
+            'referral_reversal',
+            'referral_restore',
+          ]),
+      ]);
 
     const usageRow = usageRes.data as
       | {
@@ -339,6 +455,19 @@ export class CreditEngine {
       Decimal.max(purchased.minus(purchasedReservedOverflow), 0)
     );
 
+    // Referral rewards are stored in the purchased bucket. This is a derived
+    // display value from the immutable ledger, never a second balance.
+    const referralBalance = ((referralRes.data ?? []) as Array<{
+      mavly_credits: number | string;
+    }>).reduce(
+      (sum, row) => sum.plus(toDecimal(row.mavly_credits ?? 0)),
+      toDecimal(0)
+    );
+    const referralCredits = toDecimal(Decimal.max(referralBalance, 0));
+    const availableReferral = toDecimal(
+      Decimal.max(Decimal.min(referralCredits, availablePurchased), 0)
+    );
+
     return {
       ok: true,
       summary: {
@@ -350,6 +479,8 @@ export class CreditEngine {
         availableSubscriptionCredits: toLedgerString(availableSubscription),
         availableAdminPlanCredits: toLedgerString(availableAdminPlan),
         availablePurchasedCredits: toLedgerString(availablePurchased),
+        referralCredits: toLedgerString(referralCredits),
+        availableReferralCredits: toLedgerString(availableReferral),
         totalAvailableCredits: toLedgerString(account.totalAvailableCredits),
         currency: account.currency ?? 'CREDITS',
         planName: entitlement?.plan ?? 'Free',
@@ -752,6 +883,598 @@ export class CreditEngine {
     const result = data as { released?: number | string };
     return { ok: true, released: toLedgerString(result.released ?? 0) };
   }
+
+  // -------------------------------------------------------------------------
+  // Persistent generation operations (migration 018)
+  // -------------------------------------------------------------------------
+
+  /**
+   * Server-only database client. Never returned to a request handler; used by
+   * the upstream budget and reconciler modules.
+   */
+  serviceClient(): SupabaseClient | null {
+    return this.admin();
+  }
+
+  private generationActiveError():
+    | { ok: false; code: string; message: string }
+    | null {
+    if (!this.active) {
+      return {
+        ok: false,
+        code: 'CREDIT_ENGINE_INACTIVE',
+        message:
+          this.configError ??
+          'The credit engine is disabled. No generation was started.',
+      };
+    }
+    if (!this.admin()) {
+      return {
+        ok: false,
+        code: 'CREDIT_ENGINE_UNAVAILABLE',
+        message: 'The credit database is not configured.',
+      };
+    }
+    return null;
+  }
+
+  /** Creates or resumes the persistent operation for one client operation id. */
+  async beginGenerationOperation(input: {
+    userId: string;
+    projectId: string;
+    totalumProjectId: string;
+    operationId: string;
+    reservedCredits: string;
+    authorizedCredits?: string | null;
+  }): Promise<
+    Result<{ duplicate: boolean; operation: GenerationOperation }>
+  > {
+    const inactive = this.generationActiveError();
+    if (inactive) return inactive;
+    const admin = this.admin()!;
+
+    const { data, error } = await admin.rpc('generation_operation_begin', {
+      p_user_id: input.userId,
+      p_project_id: input.projectId,
+      p_totalum_project_id: input.totalumProjectId,
+      p_client_operation_id: input.operationId,
+      p_reserved_credits: toLedgerString(input.reservedCredits),
+      p_conversion_rate: this.engineSettings.conversionRate,
+      p_authorized_credits: input.authorizedCredits ?? null,
+    });
+    if (error || !data) {
+      return {
+        ok: false,
+        code: 'GENERATION_OPERATION_FAILED',
+        message: rpcError(error),
+      };
+    }
+    const result = data as {
+      ok?: boolean;
+      duplicate?: boolean;
+      operation?: unknown;
+      error?: string;
+    };
+    if (result.ok !== true) {
+      return {
+        ok: false,
+        code: result.error ?? 'GENERATION_OPERATION_FAILED',
+        message: 'The generation operation could not be recorded.',
+      };
+    }
+    const operation = toGenerationOperation(result.operation);
+    if (!operation) {
+      return {
+        ok: false,
+        code: 'GENERATION_OPERATION_INVALID',
+        message: 'The generation operation record is invalid.',
+      };
+    }
+    return {
+      ok: true,
+      duplicate: Boolean(result.duplicate),
+      operation,
+    };
+  }
+
+  /** Records the authoritative Totalum project id (often corrected on launch). */
+  async setGenerationOperationProject(
+    operationId: string,
+    totalumProjectId: string
+  ): Promise<GenerationOperation | null> {
+    const admin = this.admin();
+    if (!admin) return null;
+    const { data, error } = await admin.rpc(
+      'generation_operation_set_project',
+      {
+        p_operation_id: operationId,
+        p_totalum_project_id: totalumProjectId,
+      }
+    );
+    if (error) return null;
+    return toGenerationOperation(
+      (data as { operation?: unknown } | null)?.operation
+    );
+  }
+
+  /** Persists the deterministic ledger reservation key for an operation. */
+  async setGenerationReservation(input: {
+    operationId: string;
+    reservationKey: string;
+    reservedCredits: string;
+  }): Promise<Result<{ operation: GenerationOperation }>> {
+    const admin = this.admin();
+    if (!admin) {
+      return {
+        ok: false,
+        code: 'CREDIT_ENGINE_UNAVAILABLE',
+        message: 'The credit database is not configured.',
+      };
+    }
+    const { data, error } = await admin.rpc(
+      'generation_operation_set_reservation',
+      {
+        p_operation_id: input.operationId,
+        p_reservation_key: input.reservationKey,
+        p_reserved_credits: input.reservedCredits,
+      }
+    );
+    const operation = toGenerationOperation(
+      (data as { operation?: unknown } | null)?.operation
+    );
+    if (error || !operation) {
+      return {
+        ok: false,
+        code: 'GENERATION_STATE_FAILED',
+        message: rpcError(error),
+      };
+    }
+    return { ok: true, operation };
+  }
+
+  /** Exactly one concurrent request can claim the Totalum submission. */
+  async claimGenerationSubmission(operationId: string): Promise<
+    Result<{ claimed: boolean; operation: GenerationOperation }>
+  > {
+    const inactive = this.generationActiveError();
+    if (inactive) return inactive;
+    const admin = this.admin()!;
+    const { data, error } = await admin.rpc('generation_claim_submission', {
+      p_operation_id: operationId,
+    });
+    if (error || !data) {
+      return {
+        ok: false,
+        code: 'GENERATION_CLAIM_FAILED',
+        message: rpcError(error),
+      };
+    }
+    const result = data as {
+      ok?: boolean;
+      claimed?: boolean;
+      operation?: unknown;
+      error?: string;
+    };
+    const operation = toGenerationOperation(result.operation);
+    if (result.ok !== true || !operation) {
+      return {
+        ok: false,
+        code: result.error ?? 'GENERATION_CLAIM_FAILED',
+        message: 'The generation submission could not be claimed.',
+      };
+    }
+    return { ok: true, claimed: Boolean(result.claimed), operation };
+  }
+
+  async markGenerationSubmitted(input: {
+    operationId: string;
+    runId: string;
+    state?: 'submitted' | 'running';
+  }): Promise<Result<{ operation: GenerationOperation }>> {
+    const admin = this.admin();
+    if (!admin) {
+      return {
+        ok: false,
+        code: 'CREDIT_ENGINE_UNAVAILABLE',
+        message: 'The credit database is not configured.',
+      };
+    }
+    const { data, error } = await admin.rpc('generation_mark_submitted', {
+      p_operation_id: input.operationId,
+      p_totalum_run_id: input.runId,
+      p_state: input.state ?? 'submitted',
+    });
+    const operation = toGenerationOperation(
+      (data as { operation?: unknown } | null)?.operation
+    );
+    if (error || !operation) {
+      return {
+        ok: false,
+        code: 'GENERATION_STATE_FAILED',
+        message: rpcError(error),
+      };
+    }
+    return { ok: true, operation };
+  }
+
+  async markGenerationSubmissionUnknown(
+    operationId: string,
+    reason: string
+  ): Promise<Result<{ operation: GenerationOperation }>> {
+    const admin = this.admin();
+    if (!admin) {
+      return {
+        ok: false,
+        code: 'CREDIT_ENGINE_UNAVAILABLE',
+        message: 'The credit database is not configured.',
+      };
+    }
+    const { data, error } = await admin.rpc(
+      'generation_mark_submission_unknown',
+      { p_operation_id: operationId, p_reason: reason }
+    );
+    const operation = toGenerationOperation(
+      (data as { operation?: unknown } | null)?.operation
+    );
+    if (error || !operation) {
+      return {
+        ok: false,
+        code: 'GENERATION_STATE_FAILED',
+        message: rpcError(error),
+      };
+    }
+    return { ok: true, operation };
+  }
+
+  async markGenerationUsagePending(input: {
+    operationId: string;
+    runId: string | null;
+    reason: string;
+  }): Promise<Result<{ operation: GenerationOperation }>> {
+    const admin = this.admin();
+    if (!admin) {
+      return {
+        ok: false,
+        code: 'CREDIT_ENGINE_UNAVAILABLE',
+        message: 'The credit database is not configured.',
+      };
+    }
+    const { data, error } = await admin.rpc(
+      'generation_mark_usage_pending',
+      {
+        p_operation_id: input.operationId,
+        p_totalum_run_id: input.runId,
+        p_reason: input.reason,
+      }
+    );
+    const operation = toGenerationOperation(
+      (data as { operation?: unknown } | null)?.operation
+    );
+    if (error || !operation) {
+      return {
+        ok: false,
+        code: 'GENERATION_STATE_FAILED',
+        message: rpcError(error),
+      };
+    }
+    return { ok: true, operation };
+  }
+
+  async adoptGenerationRun(
+    operationId: string,
+    runId: string
+  ): Promise<Result<{ operation: GenerationOperation }>> {
+    const admin = this.admin();
+    if (!admin) {
+      return {
+        ok: false,
+        code: 'CREDIT_ENGINE_UNAVAILABLE',
+        message: 'The credit database is not configured.',
+      };
+    }
+    const { data, error } = await admin.rpc('generation_adopt_run', {
+      p_operation_id: operationId,
+      p_totalum_run_id: runId,
+    });
+    const operation = toGenerationOperation(
+      (data as { operation?: unknown } | null)?.operation
+    );
+    if (error || !operation) {
+      return {
+        ok: false,
+        code: 'GENERATION_STATE_FAILED',
+        message: rpcError(error),
+      };
+    }
+    return { ok: true, operation };
+  }
+
+  /** Marks an operation as running after a non-terminal observation. */
+  async markGenerationRunning(
+    operationId: string,
+    runId: string | null
+  ): Promise<Result<{ operation: GenerationOperation }>> {
+    const admin = this.admin();
+    if (!admin) {
+      return {
+        ok: false,
+        code: 'CREDIT_ENGINE_UNAVAILABLE',
+        message: 'The credit database is not configured.',
+      };
+    }
+    const { data, error } = await admin.rpc('generation_mark_running', {
+      p_operation_id: operationId,
+      p_totalum_run_id: runId,
+    });
+    const operation = toGenerationOperation(
+      (data as { operation?: unknown } | null)?.operation
+    );
+    if (error || !operation) {
+      return {
+        ok: false,
+        code: 'GENERATION_STATE_FAILED',
+        message: rpcError(error),
+      };
+    }
+    return { ok: true, operation };
+  }
+
+  /** True while this customer has an unreviewed unbilled overrun. */
+  async readOverrunStatus(userId: string): Promise<{
+    pending: boolean;
+    count: number;
+    credits: string;
+  }> {
+    const admin = this.admin();
+    if (!admin) return { pending: false, count: 0, credits: '0.00000000' };
+    const { data, error } = await admin.rpc('generation_overrun_pending', {
+      p_user_id: userId,
+    });
+    if (error || !data) {
+      return { pending: false, count: 0, credits: '0.00000000' };
+    }
+    const result = data as {
+      pending?: boolean;
+      count?: number;
+      credits?: number | string;
+    };
+    return {
+      pending: result.pending === true,
+      count: Number(result.count ?? 0),
+      credits: toLedgerString(result.credits ?? 0),
+    };
+  }
+
+  async markGenerationReconciliationRequired(
+    operationId: string,
+    reason: string
+  ): Promise<Result<{ ok: true }>> {
+    const admin = this.admin();
+    if (!admin) {
+      return {
+        ok: false,
+        code: 'CREDIT_ENGINE_UNAVAILABLE',
+        message: 'The credit database is not configured.',
+      };
+    }
+    const { error } = await admin.rpc(
+      'generation_mark_reconciliation_required',
+      { p_operation_id: operationId, p_reason: reason }
+    );
+    if (error) {
+      return {
+        ok: false,
+        code: 'GENERATION_STATE_FAILED',
+        message: rpcError(error),
+      };
+    }
+    return { ok: true };
+  }
+
+  /**
+   * Settles authoritative Totalum usage for one persistent operation.
+   * Missing usage keeps the operation pending; it never settles zero.
+   */
+  async settleGenerationOperation(input: {
+    operationId: string;
+    userId: string;
+    runId: string | null;
+    totalumCredits: unknown;
+    description?: string;
+    metadata?: Record<string, unknown>;
+  }): Promise<
+    Result<{
+      charged: string;
+      duplicate: boolean;
+      pending: boolean;
+      unbilled: string;
+      state: string;
+    }>
+  > {
+    if (!this.active) {
+      return {
+        ok: false,
+        code: 'CREDIT_ENGINE_INACTIVE',
+        message:
+          this.configError ??
+          'The credit engine is disabled. Usage was not settled.',
+      };
+    }
+    const admin = this.admin();
+    if (!admin) {
+      return {
+        ok: false,
+        code: 'CREDIT_ENGINE_UNAVAILABLE',
+        message: 'The credit database is not configured.',
+      };
+    }
+
+    const parsed = readTotalumCredits(input.totalumCredits);
+    if (input.totalumCredits !== null && input.totalumCredits !== undefined && !parsed) {
+      return {
+        ok: false,
+        code: 'INVALID_TOTALUM_USAGE',
+        message: 'Totalum reported an invalid usage value.',
+      };
+    }
+
+    const rate = this.conversionRate();
+    const mavlyCredits = parsed
+      ? convertTotalumToMavly(parsed, rate)
+      : null;
+    const authorized = this.engineSettings.generationMaxAuthorizedCredits;
+
+    const { data, error } = await admin.rpc(
+      'credit_engine_settle_generation',
+      {
+        p_operation_id: input.operationId,
+        p_user_id: input.userId,
+        p_totalum_run_id: input.runId,
+        p_totalum_credits: parsed ? toLedgerString(parsed) : null,
+        p_mavly_credits: mavlyCredits ? toLedgerString(mavlyCredits) : null,
+        p_conversion_rate: rate,
+        p_description:
+          input.description ??
+          (parsed
+            ? `Generation run ${input.runId ?? ''} (${parsed.toString()} Totalum credits)`
+            : 'Generation usage pending'),
+        p_metadata: input.metadata ?? {},
+        p_authorized_credits: authorized,
+      }
+    );
+    if (error || !data) {
+      return {
+        ok: false,
+        code: 'SETTLEMENT_FAILED',
+        message: rpcError(error),
+      };
+    }
+    const result = data as {
+      ok?: boolean;
+      error?: string;
+      duplicate?: boolean;
+      pending?: boolean;
+      charged?: number | string;
+      unbilled?: number | string;
+      state?: string;
+    };
+    if (result.ok !== true) {
+      return {
+        ok: false,
+        code: result.error ?? 'SETTLEMENT_REJECTED',
+        message: 'The settlement was rejected by the database.',
+      };
+    }
+    return {
+      ok: true,
+      charged: toLedgerString(result.charged ?? 0),
+      duplicate: Boolean(result.duplicate),
+      pending: Boolean(result.pending),
+      unbilled: toLedgerString(result.unbilled ?? 0),
+      state: String(result.state ?? 'settled'),
+    };
+  }
+
+  /** Releases an operation whose authoritative usage is zero/not accepted. */
+  async releaseGenerationOperation(input: {
+    operationId: string;
+    userId: string;
+    reason: string;
+    state?: 'released' | 'failed';
+  }): Promise<
+    Result<{ released: string; duplicate: boolean; state: string }>
+  > {
+    const admin = this.admin();
+    if (!admin) {
+      return {
+        ok: false,
+        code: 'CREDIT_ENGINE_UNAVAILABLE',
+        message: 'The credit database is not configured.',
+      };
+    }
+    const { data, error } = await admin.rpc(
+      'credit_engine_release_generation',
+      {
+        p_operation_id: input.operationId,
+        p_user_id: input.userId,
+        p_reason: input.reason,
+        p_state: input.state ?? 'released',
+      }
+    );
+    if (error || !data) {
+      return {
+        ok: false,
+        code: 'RELEASE_FAILED',
+        message: rpcError(error),
+      };
+    }
+    const result = data as {
+      ok?: boolean;
+      error?: string;
+      released?: number | string;
+      duplicate?: boolean;
+      state?: string;
+    };
+    if (result.ok !== true) {
+      return {
+        ok: false,
+        code: result.error ?? 'RELEASE_REJECTED',
+        message: 'The release was rejected by the database.',
+      };
+    }
+    return {
+      ok: true,
+      released: toLedgerString(result.released ?? 0),
+      duplicate: Boolean(result.duplicate),
+      state: String(result.state ?? 'released'),
+    };
+  }
+
+  async getGenerationOperation(
+    userId: string,
+    operationId: string
+  ): Promise<GenerationOperation | null> {
+    const admin = this.admin();
+    if (!admin) return null;
+    const { data, error } = await admin.rpc('generation_operation_get', {
+      p_user_id: userId,
+      p_client_operation_id: operationId,
+    });
+    if (error) return null;
+    return toGenerationOperation(data);
+  }
+
+  async getGenerationOperationForRun(input: {
+    userId: string;
+    totalumProjectId: string;
+    runId: string;
+  }): Promise<GenerationOperation | null> {
+    const admin = this.admin();
+    if (!admin) return null;
+    const { data, error } = await admin.rpc('generation_operation_for_run', {
+      p_user_id: input.userId,
+      p_totalum_project_id: input.totalumProjectId,
+      p_totalum_run_id: input.runId,
+    });
+    if (error) return null;
+    return toGenerationOperation(data);
+  }
+
+  /** Ops that still need observation/settlement (reconciler input). */
+  async listPendingGenerationOperations(
+    limit = 100
+  ): Promise<GenerationOperation[]> {
+    const admin = this.admin();
+    if (!admin) return [];
+    const { data, error } = await admin.rpc('generation_operations_pending', {
+      p_limit: limit,
+    });
+    if (error || !Array.isArray(data)) return [];
+    return data
+      .map((row) => toGenerationOperation(row))
+      .filter((row): row is GenerationOperation => row !== null);
+  }
+
 
   private async settleFixedLike(input: {
     userId: string;

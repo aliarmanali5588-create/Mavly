@@ -113,6 +113,9 @@ export const DashboardSidebar: React.FC<DashboardSidebarProps> = ({
   const purchasedCredits = creditSummary
     ? Number(creditSummary.purchasedCredits)
     : 0;
+  const referralCredits = creditSummary
+    ? Number(creditSummary.availableReferralCredits ?? 0)
+    : 0;
   const creditTotal = creditSummary
     ? Number(creditSummary.periodAllocatedCredits)
     : 0;
@@ -422,6 +425,7 @@ export const DashboardSidebar: React.FC<DashboardSidebarProps> = ({
               subscriptionCredits={Number(formatCredits(subscriptionCredits))}
               adminPlanCredits={Number(formatCredits(adminPlanCredits))}
               purchasedCredits={Number(formatCredits(purchasedCredits))}
+              referralCredits={Number(formatCredits(referralCredits))}
               isActive={activeRoute === '/dashboard/credits'}
               variant="sidebar"
               onOpenCredits={() => {

@@ -17,6 +17,10 @@ import {
   savePendingPrompt,
 } from '../lib/pendingPrompt';
 import {
+  clearGenerationOperationId,
+  generationOperationId,
+} from '../lib/generationOperation';
+import {
   launchTotalumProject,
   TotalumApiClientError,
 } from '../services/totalumApi';
@@ -257,6 +261,7 @@ export const IdeaComposer: React.FC<IdeaComposerProps> = ({
       const launched = await launchTotalumProject(accessToken, {
         prompt: trimmed,
         tier: 'auto',
+        operationId: generationOperationId(user?.id ?? null, trimmed),
       });
 
       const projectId = launched.projectId?.trim();
@@ -267,17 +272,25 @@ export const IdeaComposer: React.FC<IdeaComposerProps> = ({
       }
 
       clearPendingPrompt();
+      clearGenerationOperationId();
       onNavigateToWorkspace(projectId);
     } catch (err) {
       // Keep the composer text and the stored prompt for a safe retry.
       savePendingPrompt(prompt, user.id);
 
       if (err instanceof TotalumApiClientError && err.status === 401) {
+        clearGenerationOperationId();
         setValidationError(
           'Your session expired. Sign in again to create the project.'
         );
         onNavigateToLogin();
         return;
+      }
+
+      // A definitive rejection will never produce a run, so a retry should use
+      // a fresh operation id. Ambiguous failures keep it for idempotent retry.
+      if (err instanceof TotalumApiClientError && err.status > 0 && err.status < 500) {
+        clearGenerationOperationId();
       }
 
       setValidationError(

@@ -15,6 +15,9 @@ export interface CreditSummary {
   availableSubscriptionCredits: string;
   availableAdminPlanCredits: string;
   availablePurchasedCredits: string;
+  /** Derived referral reward credits inside the purchased bucket (display only). */
+  referralCredits?: string;
+  availableReferralCredits?: string;
   totalAvailableCredits: string;
   currency: string;
   planName: string;

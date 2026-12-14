@@ -652,6 +652,86 @@ test('config: an invalid conversion rate is rejected', () => {
   assert.equal(result.conversionRate, null);
 });
 
+test('config: generation requires an upstream floor unless explicitly unmetered', () => {
+  const noFloor = resolveCreditEngineSettings({
+    CREDIT_ENGINE_ENABLED: 'true',
+    MAVLY_CREDIT_CONVERSION_APPROVED: 'true',
+    MAVLY_CREDIT_CONVERSION_RATE: '1',
+  } as NodeJS.ProcessEnv);
+  assert.equal(noFloor.upstreamConfigured, false);
+  assert.ok(noFloor.upstreamErrors.length > 0);
+  assert.equal(noFloor.allowUnmeteredGeneration, false);
+
+  const unmetered = resolveCreditEngineSettings({
+    CREDIT_ENGINE_ENABLED: 'true',
+    MAVLY_CREDIT_CONVERSION_APPROVED: 'true',
+    MAVLY_CREDIT_CONVERSION_RATE: '1',
+    MAVLY_GENERATION_UNMETERED_ALLOWED: 'true',
+  } as NodeJS.ProcessEnv);
+  assert.equal(unmetered.allowUnmeteredGeneration, true);
+
+  const floor = resolveCreditEngineSettings({
+    CREDIT_ENGINE_ENABLED: 'true',
+    MAVLY_CREDIT_CONVERSION_APPROVED: 'true',
+    MAVLY_CREDIT_CONVERSION_RATE: '1',
+    TOTALUM_MIN_AVAILABLE_CREDITS: '50',
+  } as NodeJS.ProcessEnv);
+  assert.equal(floor.upstreamConfigured, true);
+  assert.equal(floor.upstreamMinAvailableCredits, '50');
+
+  const disabledPreflight = resolveCreditEngineSettings({
+    CREDIT_ENGINE_ENABLED: 'true',
+    MAVLY_CREDIT_CONVERSION_APPROVED: 'true',
+    MAVLY_CREDIT_CONVERSION_RATE: '1',
+    TOTALUM_PREFLIGHT_ENABLED: 'false',
+  } as NodeJS.ProcessEnv);
+  assert.equal(disabledPreflight.upstreamConfigured, true);
+});
+
+test('config: the authorized ceiling is optional and malformed values fail closed', () => {
+  const base = {
+    CREDIT_ENGINE_ENABLED: 'true',
+    MAVLY_CREDIT_CONVERSION_APPROVED: 'true',
+    MAVLY_CREDIT_CONVERSION_RATE: '1',
+    TOTALUM_MIN_AVAILABLE_CREDITS: '50',
+  } as NodeJS.ProcessEnv;
+
+  assert.equal(resolveCreditEngineSettings(base).generationMaxAuthorizedCredits, null);
+
+  const explicit = resolveCreditEngineSettings({
+    ...base,
+    MAVLY_GENERATION_MAX_AUTHORIZED_CREDITS: '25',
+  } as NodeJS.ProcessEnv);
+  assert.equal(explicit.generationMaxAuthorizedCredits, '25');
+  assert.equal(explicit.active, true);
+
+  const malformed = resolveCreditEngineSettings({
+    ...base,
+    MAVLY_GENERATION_MAX_AUTHORIZED_CREDITS: 'twenty',
+  } as NodeJS.ProcessEnv);
+  assert.equal(malformed.generationMaxAuthorizedCredits, null);
+  assert.equal(malformed.active, false);
+});
+
+test('config: the upstream budget derives from the approved conversion rate', () => {
+  const base = {
+    CREDIT_ENGINE_ENABLED: 'true',
+    MAVLY_CREDIT_CONVERSION_APPROVED: 'true',
+    MAVLY_CREDIT_CONVERSION_RATE: '0.5',
+    TOTALUM_MIN_AVAILABLE_CREDITS: '50',
+    MAVLY_GENERATION_RESERVATION_CREDITS: '10',
+  } as NodeJS.ProcessEnv;
+
+  const derived = resolveCreditEngineSettings(base);
+  assert.equal(derived.upstreamReservationCredits, '20');
+
+  const explicit = resolveCreditEngineSettings({
+    ...base,
+    TOTALUM_UPSTREAM_RESERVATION_CREDITS: '3',
+  } as NodeJS.ProcessEnv);
+  assert.equal(explicit.upstreamReservationCredits, '3');
+});
+
 test('billing: plan allowances match the approved monthly credits', async () => {
   const { monthlyCreditsForPlan } = await import(
     '../server/credits/allowances.ts'

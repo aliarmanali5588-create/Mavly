@@ -10,6 +10,8 @@ import {
   reconcileProjectUsage,
   reconcileSpendingAnalytics,
 } from '../credits/reconciliation.ts';
+import { readUpstreamHealth } from '../credits/upstreamBudget.ts';
+import { reconcileGenerationOperations } from '../credits/generationReconciler.ts';
 
 /**
  * Admin-only credit monitoring. All values come from the real ledger and the
@@ -72,6 +74,22 @@ export function createAdminCreditsRouter(config: ServerConfig): Router {
         fetchTotalumCreditCosts(config),
       ]);
 
+    const [
+      generationSummaryRes,
+      generationOperationsRes,
+      upstreamHealth,
+    ] = await Promise.all([
+      adminClient.rpc('admin_generation_billing_summary'),
+      serviceClient
+        .from('generation_operations')
+        .select(
+          'id, user_id, project_id, totalum_project_id, client_operation_id, state, reserved_credits, authorized_credits, totalum_run_id, actual_totalum_credits, mavly_credits, unbilled_credits, overrun_resolved_at, failure_code, failure_message, submission_attempts, created_at, updated_at, settled_at'
+        )
+        .order('created_at', { ascending: false })
+        .limit(50),
+      readUpstreamHealth(serviceClient, config),
+    ]);
+
     if (summaryRes.error) {
       sendAdminError(
         res,
@@ -103,6 +121,15 @@ export function createAdminCreditsRouter(config: ServerConfig): Router {
         pendingReservations: pendingRes.data ?? [],
         unmatchedUsage: unmatchedRes.data ?? [],
         reconciliation: reconciliationRes.data ?? [],
+        generationBilling: {
+          available:
+            !generationOperationsRes.error && !generationSummaryRes.error,
+          summary: generationSummaryRes.error
+            ? null
+            : generationSummaryRes.data,
+          operations: generationOperationsRes.data ?? [],
+          upstreamHealth,
+        },
       },
     });
   });
@@ -152,6 +179,85 @@ export function createAdminCreditsRouter(config: ServerConfig): Router {
       'scope must be account, project or analytics.'
     );
   });
+
+  /**
+   * Runs one bounded reconciliation pass over unresolved generation
+   * operations. Suitable for an external scheduler on serverless deployments.
+   */
+  router.post('/generation/reconcile', async (_req: AdminRequest, res) => {
+    if (!engine.active) {
+      sendAdminError(
+        res,
+        503,
+        'CREDIT_ENGINE_INACTIVE',
+        'Generation reconciliation requires an active, approved credit engine.'
+      );
+      return;
+    }
+    const result = await reconcileGenerationOperations({
+      config,
+      engine,
+      limit: 200,
+    });
+    res.json({ errors: null, data: result });
+  });
+
+  /** Clears the operational block on a reviewed unbilled overrun. */
+  router.post(
+    '/generation/:operationId/resolve-overrun',
+    async (req: AdminRequest, res) => {
+      const adminClient = req.mavlyAdminSupabase;
+      if (!adminClient) {
+        sendAdminError(
+          res,
+          503,
+          'CREDIT_ADMIN_UNAVAILABLE',
+          'Credit data is not configured.'
+        );
+        return;
+      }
+      const operationId =
+        typeof req.params.operationId === 'string'
+          ? req.params.operationId.trim()
+          : '';
+      if (!operationId) {
+        sendAdminError(
+          res,
+          400,
+          'OPERATION_ID_REQUIRED',
+          'operationId is required.'
+        );
+        return;
+      }
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const note = typeof body.note === 'string' ? body.note : null;
+
+      const { data, error } = await adminClient.rpc(
+        'admin_resolve_generation_overrun',
+        { p_operation_id: operationId, p_note: note }
+      );
+      if (error) {
+        sendAdminError(
+          res,
+          500,
+          'OVERRUN_RESOLUTION_FAILED',
+          'The overrun could not be resolved.'
+        );
+        return;
+      }
+      const result = data as { ok?: boolean; error?: string } | null;
+      if (!result || result.ok !== true) {
+        sendAdminError(
+          res,
+          404,
+          result?.error ?? 'OVERRUN_NOT_FOUND',
+          'No unresolved overrun was found for that operation.'
+        );
+        return;
+      }
+      res.json({ errors: null, data: result });
+    }
+  );
 
   return router;
 }

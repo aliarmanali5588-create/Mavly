@@ -40,6 +40,14 @@ import {
 import { readAccountStatus } from '../accountStatus.ts';
 import { getCreditEngine } from '../credits/creditEngine.ts';
 import {
+  beginGenerationBilling,
+  completeGenerationSubmission,
+  failGenerationSubmission,
+  settleObservedGeneration,
+  type BeginGenerationResult,
+} from '../credits/generationBilling.ts';
+import { reconcileGenerationOperations } from '../credits/generationReconciler.ts';
+import {
   checkLimit,
   requireEntitlement,
   type EntitledRequest,
@@ -622,28 +630,80 @@ export function createTotalumRouter(config: ServerConfig): Router {
       creditsSpent: number | null;
     }
   ) => {
-    if (!creditEngine.active) return null;
-    if (!snapshot.runId) return null;
-    if (!isTerminalAgentState(snapshot.state)) return null;
-    if (snapshot.creditsSpent === null) return null;
-
-    const result = await creditEngine.settleGeneration({
+    const outcome = await settleObservedGeneration({
+      engine: creditEngine,
       userId,
       projectId,
       totalumProjectId: projectId,
       runId: snapshot.runId,
-      totalumCredits: snapshot.creditsSpent,
+      state: snapshot.state,
+      creditsSpent: snapshot.creditsSpent,
     });
-    if (!result.ok) {
-      console.error('[totalum] credit settlement failed:', {
-        projectId,
-        runId: snapshot.runId,
-        code: result.code,
-        message: result.message,
-      });
-      return null;
+    if (!outcome) return null;
+    const charged = outcome.charged ?? '0.00000000';
+    return {
+      ok: true as const,
+      charged,
+      pending: Boolean(outcome.pending),
+      // A repeated observation of an already-settled run charges nothing.
+      duplicate: outcome.state === 'settled' && charged === '0.00000000',
+      unbilled: outcome.unbilled ?? '0.00000000',
+    };
+  };
+
+  /**
+   * Handles an idempotent replay: another attempt already submitted this
+   * operation. If Totalum confirms a run, adopt it; otherwise report that the
+   * previous submission is still being verified instead of submitting again.
+   */
+  const recoverExistingGeneration = async (
+    billing: Extract<BeginGenerationResult, { ok: true }>,
+    userId: string
+  ): Promise<{
+    runId: string | null;
+    state: string | null;
+    status: string | null;
+  } | null> => {
+    const operation = billing.operation;
+    if (!operation) return null;
+    if (operation.totalum_run_id) {
+      return {
+        runId: operation.totalum_run_id,
+        state: operation.state,
+        status: operation.state,
+      };
     }
-    return result;
+
+    const snapshot = await fetchAndBuildAgentSnapshot(
+      config,
+      operation.totalum_project_id
+    );
+    if (snapshot.ok && snapshot.snapshot?.runId) {
+      const adopted = await creditEngine.adoptGenerationRun(
+        operation.id,
+        snapshot.snapshot.runId
+      );
+      if (adopted.ok) {
+        return {
+          runId: snapshot.snapshot.runId,
+          state: snapshot.snapshot.state,
+          status: snapshot.snapshot.state,
+        };
+      }
+    }
+
+    const refreshed = await creditEngine.getGenerationOperation(
+      userId,
+      operation.client_operation_id
+    );
+    if (refreshed?.totalum_run_id) {
+      return {
+        runId: refreshed.totalum_run_id,
+        state: refreshed.state,
+        status: refreshed.state,
+      };
+    }
+    return null;
   };
 
   router.get('/health', (_req, res) => {
@@ -1106,38 +1166,86 @@ export function createTotalumRouter(config: ServerConfig): Router {
       }
 
       // The launch starts the first generation run, so it is billable. The
-      // reservation is keyed by the client operation id, which makes a retried
-      // submission idempotent.
-      let launchReservation: { reservationKey: string } | null = null;
-      if (creditEngine.settings.enabled) {
-        if (!creditEngine.active) {
-          sendError(
-            res,
-            503,
-            'CREDIT_ENGINE_CONFIG_ERROR',
-            creditEngine.configError ??
-              'The credit engine is not configured correctly. No credits were reserved.'
-          );
-          return;
-        }
-        const reserved = await creditEngine.reserveGeneration({
-          userId: user.id,
-          projectId: launchProjectId,
-          totalumProjectId: launchProjectId,
-          operationId: launchOperationId,
-        });
-        if (!reserved.ok) {
-          sendError(
-            res,
-            reserved.code === 'INSUFFICIENT_CREDITS' ? 402 : 503,
-            reserved.code,
-            reserved.message,
-            reserved.details
-          );
-          return;
-        }
-        launchReservation = { reservationKey: reserved.reservationKey };
+      // operation id makes a retried submission idempotent: beginGenerationBilling
+      // reserves once, claims the submission once and replays a submitted run.
+      const billing = await beginGenerationBilling({
+        config,
+        engine: creditEngine,
+        userId: user.id,
+        projectId: launchProjectId,
+        totalumProjectId: launchProjectId,
+        operationId: launchOperationId,
+      });
+      if (!billing.ok) {
+        sendError(
+          res,
+          billing.status,
+          billing.code,
+          billing.message,
+          billing.details
+        );
+        return;
       }
+
+      if (!billing.shouldSubmit) {
+        const recovered = await recoverExistingGeneration(billing, user.id);
+        if (recovered?.runId) {
+          const existing = await getOwnedProjectFromDb(
+            client,
+            billing.operation!.totalum_project_id,
+            user.id,
+            config.hmacSecret
+          );
+          if (!existing) {
+            sendError(
+              res,
+              409,
+              'PROJECT_NOT_PERSISTED',
+              'That launch already started but its project is still being saved. Retry shortly.'
+            );
+            return;
+          }
+          res.json({
+            errors: null,
+            data: {
+              project: normalizeRemoteProjectSnapshot(null, existing),
+              projectId: existing.project_id,
+              requestedProjectId,
+              label: existing.label,
+              agent: {
+                started: true,
+                status: recovered.status ?? existing.agent_status,
+                runId: recovered.runId,
+                expectedMinutes: null,
+              },
+              agentRunId: recovered.runId,
+              tier,
+              creditLimits: existing.credit_limits,
+              idempotentReplay: true,
+            },
+          });
+          return;
+        }
+        if (billing.replay) {
+          sendError(
+            res,
+            409,
+            'GENERATION_ALREADY_PROCESSED',
+            'That launch was already processed. Open your projects to continue.'
+          );
+          return;
+        }
+        sendError(
+          res,
+          409,
+          'GENERATION_SUBMISSION_PENDING',
+          'A previous launch attempt is still being verified. Please wait a moment and retry.',
+          { retryAfterSeconds: 10 }
+        );
+        return;
+      }
+
+      const launchOperation = billing.operation;
 
       const totalumRes = await callTotalumApi<Record<string, unknown>>(
         config,
@@ -1159,30 +1267,17 @@ export function createTotalumRouter(config: ServerConfig): Router {
       );
 
       if (!totalumRes.ok || !totalumRes.data) {
-        if (launchReservation) {
+        if (launchOperation) {
           const rejectedBeforeStart =
             totalumRes.status >= 400 && totalumRes.status < 500;
-          if (rejectedBeforeStart) {
-            await creditEngine.releaseReservation(
-              user.id,
-              launchReservation.reservationKey,
-              'Project launch was rejected before execution'
-            );
-          } else {
-            await creditEngine.recordPendingUsage({
-              userId: user.id,
-              projectId: launchProjectId,
-              totalumProjectId: launchProjectId,
-              operationId: launchOperationId,
-              eventType: 'fixed_action',
-              idempotencyKey: `launch-ambiguous:${launchProjectId}:${launchOperationId}`,
-              sourceEndpoint: '/projects/launch',
-              sourcePayload: {
-                ambiguousStatus: totalumRes.status,
-                reservationKey: launchReservation.reservationKey,
-              },
-            });
-          }
+          await failGenerationSubmission({
+            engine: creditEngine,
+            operation: launchOperation,
+            reason:
+              totalumRes.error?.errorMessage ??
+              'Project launch failed before execution',
+            definitive: rejectedBeforeStart,
+          });
         }
         forwardTotalumFailure(res, totalumRes);
         return;
@@ -1195,6 +1290,12 @@ export function createTotalumRouter(config: ServerConfig): Router {
         '';
 
       if (!isValidTotalumProjectId(authorativeProjectId)) {
+        if (launchOperation) {
+          await creditEngine.markGenerationSubmissionUnknown(
+            launchOperation.id,
+            'Totalum launch returned an invalid project id'
+          );
+        }
         sendError(
           res,
           502,
@@ -1234,33 +1335,13 @@ export function createTotalumRouter(config: ServerConfig): Router {
         }
       }
 
-      if (launchReservation) {
-        if (agentSnapshot.runId) {
-          await creditEngine.registerPendingGeneration({
-            userId: user.id,
-            projectId: authorativeProjectId,
-            totalumProjectId: authorativeProjectId,
-            runId: agentSnapshot.runId,
-            operationId: launchOperationId,
-            reservationKey: launchReservation.reservationKey,
-          });
-        } else {
-          await creditEngine.releaseReservation(
-            user.id,
-            launchReservation.reservationKey,
-            'Launch did not return a runId; usage left pending for reconciliation'
-          );
-          await creditEngine.recordPendingUsage({
-            userId: user.id,
-            projectId: authorativeProjectId,
-            totalumProjectId: authorativeProjectId,
-            operationId: launchOperationId,
-            eventType: 'fixed_action',
-            idempotencyKey: `launch-pending-run:${authorativeProjectId}:${launchOperationId}`,
-            sourceEndpoint: '/projects/launch',
-            sourcePayload: { reason: 'missing_run_id' },
-          });
-        }
+      if (launchOperation) {
+        await completeGenerationSubmission({
+          engine: creditEngine,
+          operation: launchOperation,
+          runId: agentSnapshot.runId,
+          totalumProjectId: authorativeProjectId,
+        });
       }
 
       const ownershipHmac = computeOwnershipHmac(
@@ -1591,38 +1672,65 @@ export function createTotalumRouter(config: ServerConfig): Router {
             ? body.operationId.trim().slice(0, 120)
             : randomUUID();
 
-        // Reserve the configured minimum before any paid operation starts.
-        // A retry with the same operationId can never reserve twice.
-        let generationReservation: { reservationKey: string } | null = null;
-        if (creditEngine.settings.enabled) {
-          if (!creditEngine.active) {
-            sendError(
-              res,
-              503,
-              'CREDIT_ENGINE_CONFIG_ERROR',
-              creditEngine.configError ??
-                'The credit engine is not configured correctly. No credits were reserved.'
-            );
-            return;
-          }
-          const reserved = await creditEngine.reserveGeneration({
-            userId: user.id,
-            projectId,
-            totalumProjectId: projectId,
-            operationId,
-          });
-          if (!reserved.ok) {
-            sendError(
-              res,
-              reserved.code === 'INSUFFICIENT_CREDITS' ? 402 : 503,
-              reserved.code,
-              reserved.message,
-              reserved.details
-            );
-            return;
-          }
-          generationReservation = { reservationKey: reserved.reservationKey };
+        // Reserve once, claim the submission once, and replay an already
+        // submitted run. A retry with the same operationId can never submit
+        // a second Totalum run or take a second reservation.
+        const billing = await beginGenerationBilling({
+          config,
+          engine: creditEngine,
+          userId: user.id,
+          projectId,
+          totalumProjectId: projectId,
+          operationId,
+        });
+        if (!billing.ok) {
+          sendError(
+            res,
+            billing.status,
+            billing.code,
+            billing.message,
+            billing.details
+          );
+          return;
         }
+
+        if (!billing.shouldSubmit) {
+          const recovered = await recoverExistingGeneration(billing, user.id);
+          if (recovered?.runId) {
+            res.json({
+              errors: null,
+              data: {
+                projectId,
+                status: recovered.status ?? 'init',
+                runId: recovered.runId,
+                tier,
+                mode: 'agent',
+                idempotentReplay: true,
+                attachments: [],
+              },
+            });
+            return;
+          }
+          if (billing.replay) {
+            sendError(
+              res,
+              409,
+              'GENERATION_ALREADY_COMPLETED',
+              'That generation request was already processed. Open the project to see its result.'
+            );
+            return;
+          }
+          sendError(
+            res,
+            409,
+            'GENERATION_SUBMISSION_PENDING',
+            'A previous attempt is still being verified. Please wait a moment and retry.',
+            { retryAfterSeconds: 10 }
+          );
+          return;
+        }
+
+        const generationOperation = billing.operation;
 
         const remoteRes = await callTotalumApi<Record<string, unknown>>(
           config,
@@ -1635,30 +1743,17 @@ export function createTotalumRouter(config: ServerConfig): Router {
         );
 
         if (!remoteRes.ok) {
-          if (generationReservation) {
+          if (generationOperation) {
             const rejectedBeforeStart =
               remoteRes.status >= 400 && remoteRes.status < 500;
-            if (rejectedBeforeStart) {
-              await creditEngine.releaseReservation(
-                user.id,
-                generationReservation.reservationKey,
-                'Agent start was rejected before execution'
-              );
-            } else {
-              await creditEngine.recordPendingUsage({
-                userId: user.id,
-                projectId,
-                totalumProjectId: projectId,
-                operationId,
-                eventType: 'fixed_action',
-                idempotencyKey: `gen-start-ambiguous:${projectId}:${operationId}`,
-                sourceEndpoint: '/projects/:projectId/agent/start',
-                sourcePayload: {
-                  ambiguousStatus: remoteRes.status,
-                  reservationKey: generationReservation.reservationKey,
-                },
-              });
-            }
+            await failGenerationSubmission({
+              engine: creditEngine,
+              operation: generationOperation,
+              reason:
+                remoteRes.error?.errorMessage ??
+                'Agent start failed before execution',
+              definitive: rejectedBeforeStart,
+            });
           }
           forwardTotalumFailure(res, remoteRes);
           return;
@@ -1668,33 +1763,13 @@ export function createTotalumRouter(config: ServerConfig): Router {
         const runId = asString(startedData.runId);
         const startedStatus = asString(startedData.status) ?? 'init';
 
-        if (generationReservation) {
-          if (runId) {
-            await creditEngine.registerPendingGeneration({
-              userId: user.id,
-              projectId,
-              totalumProjectId: projectId,
-              runId,
-              operationId,
-              reservationKey: generationReservation.reservationKey,
-            });
-          } else {
-            await creditEngine.releaseReservation(
-              user.id,
-              generationReservation.reservationKey,
-              'Agent started without a runId; usage left pending for reconciliation'
-            );
-            await creditEngine.recordPendingUsage({
-              userId: user.id,
-              projectId,
-              totalumProjectId: projectId,
-              operationId,
-              eventType: 'fixed_action',
-              idempotencyKey: `gen-pending-run:${projectId}:${operationId}`,
-              sourceEndpoint: '/projects/:projectId/agent/start',
-              sourcePayload: { reason: 'missing_run_id' },
-            });
-          }
+        if (generationOperation) {
+          await completeGenerationSubmission({
+            engine: creditEngine,
+            operation: generationOperation,
+            runId,
+            totalumProjectId: projectId,
+          });
         }
 
         await updateOwnedProjectInDb(client, projectId, user.id, {
