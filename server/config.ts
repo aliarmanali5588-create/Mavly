@@ -154,18 +154,27 @@ export function isDodoProductId(value: unknown): value is string {
  * reported without echoing the value and treated as unset, so checkout for
  * that plan or pack stays disabled instead of sending Dodo an id it will
  * reject at payment time.
+ *
+ * `legacyVars` are alternative names for the same product. They exist because
+ * deployments were configured with a different convention
+ * (`DODO_PRODUCT_<PLAN>_<CYCLE>`) than the one this file originally read. The
+ * canonical name wins when both are set, so correcting Vercel cannot be
+ * undone by a stale duplicate. No value is ever logged, only variable names.
  */
-function readProductId(envVar: string): string {
-  const raw = process.env[envVar]?.trim() ?? '';
-  if (!raw) return '';
-  if (!isDodoProductId(raw)) {
-    console.warn(
-      `[mavly-server] WARNING: ${envVar} is not a Dodo product id (expected the form pdt_...). ` +
-        'Checkout for that product stays disabled until the value is corrected.'
-    );
-    return '';
+function readProductId(envVar: string, legacyVars: readonly string[] = []): string {
+  for (const name of [envVar, ...legacyVars]) {
+    const raw = process.env[name]?.trim() ?? '';
+    if (!raw) continue;
+    if (!isDodoProductId(raw)) {
+      console.warn(
+        `[mavly-server] WARNING: ${name} is not a Dodo product id (expected the form pdt_...). ` +
+          'Checkout for that product stays disabled until the value is corrected.'
+      );
+      continue;
+    }
+    return raw;
   }
-  return raw;
+  return '';
 }
 
 /**
@@ -363,15 +372,25 @@ export function resolveDodoConfig(isProd: boolean): DodoPaymentsConfig {
   }
 
   const productIds = {
-    starter: readProductId('DODO_STARTER_PRODUCT_ID'),
-    pro: readProductId('DODO_PRO_PRODUCT_ID'),
-    agency: readProductId('DODO_AGENCY_PRODUCT_ID'),
+    starter: readProductId('DODO_STARTER_PRODUCT_ID', [
+      'DODO_PRODUCT_STARTER_MONTHLY',
+    ]),
+    pro: readProductId('DODO_PRO_PRODUCT_ID', ['DODO_PRODUCT_PRO_MONTHLY']),
+    agency: readProductId('DODO_AGENCY_PRODUCT_ID', [
+      'DODO_PRODUCT_AGENCY_MONTHLY',
+    ]),
   } satisfies Record<MavlyPlanId, string>;
 
   const yearlyProductIds = {
-    starter: readProductId('DODO_STARTER_YEARLY_PRODUCT_ID'),
-    pro: readProductId('DODO_PRO_YEARLY_PRODUCT_ID'),
-    agency: readProductId('DODO_AGENCY_YEARLY_PRODUCT_ID'),
+    starter: readProductId('DODO_STARTER_YEARLY_PRODUCT_ID', [
+      'DODO_PRODUCT_STARTER_YEARLY',
+    ]),
+    pro: readProductId('DODO_PRO_YEARLY_PRODUCT_ID', [
+      'DODO_PRODUCT_PRO_YEARLY',
+    ]),
+    agency: readProductId('DODO_AGENCY_YEARLY_PRODUCT_ID', [
+      'DODO_PRODUCT_AGENCY_YEARLY',
+    ]),
   } satisfies Record<MavlyPlanId, string>;
 
   const creditPackProductIds = Object.fromEntries(

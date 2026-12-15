@@ -46,6 +46,19 @@ create table if not exists public.mavly_payment_provider_events (
     unique (provider, provider_event_id)
 );
 
+-- Explicit processing states, derived from the columns above:
+--   received          processed_at is null and processing_error is null
+--   signature_verified  the router verified the signature before this row
+--   processing        a worker is applying it now (in-process only)
+--   processed         processed_at is not null and processing_error is null
+--   retry_pending     processed_at is null and processing_error is not null
+--   failed            retry_pending after the retry budget is exhausted
+--   ignored_duplicate the unique (provider, provider_event_id) constraint
+--                     rejected a redelivery; no second row is ever written
+create index if not exists idx_mavly_provider_events_pending
+    on public.mavly_payment_provider_events (provider, received_at)
+    where processed_at is null;
+
 create index if not exists idx_mavly_provider_events_type
     on public.mavly_payment_provider_events (event_type, processed_at desc);
 
@@ -231,6 +244,11 @@ create trigger trg_mavly_dodo_customers_updated_at
 
 -- Records a provider event. Returns true when this caller must process it,
 -- false when the event was already recorded (a duplicate delivery).
+--
+-- A row is inserted with `processed_at` NULL: 'received' means durable but
+-- not yet applied. Only finish_provider_event may set processed_at, so a
+-- process that dies mid-apply leaves a recoverable row rather than an event
+-- that looks processed while nothing was granted.
 create or replace function public.record_provider_event(
     p_provider text,
     p_event_id text,
@@ -252,9 +270,11 @@ begin
     end if;
 
     insert into public.mavly_payment_provider_events as e (
-        provider, provider_event_id, event_type, event_timestamp, payload
+        provider, provider_event_id, event_type, event_timestamp, payload,
+        processed_at
     ) values (
-        p_provider, p_event_id, p_event_type, p_event_timestamp, p_payload
+        p_provider, p_event_id, p_event_type, p_event_timestamp, p_payload,
+        null
     )
     on conflict (provider, provider_event_id) do nothing;
 
@@ -269,6 +289,11 @@ grant execute on function public.record_provider_event(text, text, text, timesta
 to service_role;
 
 -- Marks a provider event as processed (or failed) without losing the payload.
+--
+-- A non-null p_error means the apply failed: the event stays recoverable
+-- (processed_at stays NULL, processing_error records a sanitized message) so a
+-- redelivery or the retry sweep can apply it later. A null p_error means the
+-- apply completed and the event is closed.
 create or replace function public.finish_provider_event(
     p_provider text,
     p_event_id text,
@@ -281,7 +306,7 @@ set search_path = ''
 as $$
 begin
     update public.mavly_payment_provider_events
-       set processed_at = now(),
+       set processed_at = case when p_error is null then now() else null end,
            processing_error = p_error
      where provider = p_provider
        and provider_event_id = p_event_id;

@@ -54,8 +54,8 @@ const PHASE_COPY: Record<Exclude<CheckoutPhase, 'idle'>, { heading: string; deta
     detail: 'Opening the secure Dodo Payments checkout page.',
   },
   success: {
-    heading: 'Payment successful',
-    detail: 'Your subscription is active. This page will refresh your plan.',
+    heading: 'Payment received',
+    detail: 'Confirming your payment with our provider. Your plan updates as soon as it is verified.',
   },
   failed: {
     heading: 'Payment failed',
@@ -76,7 +76,10 @@ export const MavlyCheckoutProvider: React.FC<MavlyCheckoutProviderProps> = ({
   const [message, setMessage] = useState<string | null>(null);
 
   // A completed or cancelled checkout returns to the site with a query flag.
-  // This only decides what banner to show; it never grants a plan.
+  // This only decides what banner to show; it never grants a plan, and it does
+  // not claim the subscription is active: only a verified provider event can
+  // do that, and the webhook may still be in flight. The banner says the
+  // payment is being confirmed and the plan follows verification.
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const result = params.get('payment');

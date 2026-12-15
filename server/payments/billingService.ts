@@ -296,7 +296,13 @@ export class BillingService {
     }
 
     if (inserted !== true) {
-      return 'duplicate';
+      // A redelivery of an event this deployment already recorded. If the
+      // first attempt never finished (a crash, or an apply error), the row is
+      // still recoverable: re-apply it here rather than discarding it. The
+      // apply path is idempotent per subscription period and per provider
+      // payment id, so a replay cannot double-grant.
+      const recovered = await this.reprocessPending(admin, webhookId, eventType);
+      return recovered ? 'applied' : 'duplicate';
     }
 
     try {
@@ -326,6 +332,135 @@ export class BillingService {
       await this.finish(admin, webhookId, message);
       return 'error';
     }
+  }
+
+  /**
+   * Re-applies a recorded event whose first attempt never completed.
+   *
+   * Returns true when the event was applied by this call. The event id is
+   * already recorded, so `handleVerifiedEvent` cannot be re-entered; the apply
+   * helpers are called directly. Everything they do is keyed by the provider
+   * subscription period or the provider payment id, so a replay is a no-op
+   * when the first attempt actually succeeded.
+   */
+  private async reprocessPending(
+    admin: SupabaseClient,
+    webhookId: string,
+    eventType: string
+  ): Promise<boolean> {
+    const { data: rows, error } = await admin
+      .from('mavly_payment_provider_events')
+      .select('payload, processed_at, processing_error')
+      .eq('provider', 'dodo')
+      .eq('provider_event_id', webhookId)
+      .maybeSingle();
+
+    if (error) {
+      this.logger.error('pending event read failed', {
+        message: error.message,
+        code: error.code,
+      });
+      return false;
+    }
+
+    const row = asRecord(rows);
+    // Already closed: a genuine duplicate, nothing to do.
+    if (row.processed_at) return false;
+
+    const payload = asRecord(row.payload);
+    const data = asRecord(payload.data);
+    const subscriptionEvent = HANDLED_SUBSCRIPTION_EVENTS.has(eventType);
+    const paymentEvent = HANDLED_PAYMENT_EVENTS.has(eventType);
+    if (!subscriptionEvent && !paymentEvent) {
+      await this.finish(admin, webhookId, null);
+      return false;
+    }
+
+    try {
+      if (subscriptionEvent) {
+        await this.applySubscriptionEvent(admin, eventType, data);
+      } else if (isCreditPackPayment(data)) {
+        await this.applyCreditPackPayment(admin, eventType, data);
+      } else {
+        await this.applyPaymentEvent(admin, eventType, data);
+      }
+      await this.finish(admin, webhookId, null);
+      this.logger.info('pending event recovered', { webhookId, eventType });
+      return true;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.logger.error('pending event re-apply failed', { eventType, message });
+      await this.finish(admin, webhookId, message);
+      return false;
+    }
+  }
+
+  /**
+   * Lists events that were recorded but never applied, oldest first.
+   *
+   * These are the recoverable failures: the provider was acknowledged, so it
+   * will not retry, and only this sweep can close the gap.
+   */
+  async listPendingEvents(
+    admin: SupabaseClient,
+    limit = 50
+  ): Promise<Array<{ webhookId: string; eventType: string; receivedAt: string | null }>> {
+    const bounded = Math.min(Math.max(1, Math.round(limit)), 200);
+    const { data, error } = await admin
+      .from('mavly_payment_provider_events')
+      .select('provider_event_id, event_type, received_at, processed_at')
+      .eq('provider', 'dodo')
+      .is('processed_at', null)
+      .order('received_at', { ascending: true })
+      .limit(bounded);
+
+    if (error) {
+      this.logger.error('pending event listing failed', {
+        message: error.message,
+        code: error.code,
+      });
+      return [];
+    }
+
+    return (Array.isArray(data) ? data : []).map((raw) => {
+      const item = asRecord(raw);
+      return {
+        webhookId: asString(item.provider_event_id) ?? '',
+        eventType: asString(item.event_type) ?? '',
+        receivedAt: asString(item.received_at),
+      };
+    });
+  }
+
+  /**
+   * Re-applies every event still waiting, bounded by `limit`.
+   *
+   * Safe to run repeatedly: each event is applied through the same idempotent
+   * path a webhook uses. Returns the number of events recovered.
+   */
+  async retryPendingEvents(
+    admin: SupabaseClient,
+    limit = 50
+  ): Promise<{ recovered: number; failed: number }> {
+    const pending = await this.listPendingEvents(admin, limit);
+    let recovered = 0;
+    let failed = 0;
+
+    for (const item of pending) {
+      if (!item.webhookId) continue;
+      const applied = await this.reprocessPending(
+        admin,
+        item.webhookId,
+        item.eventType
+      );
+      if (applied) recovered += 1;
+      else failed += 1;
+    }
+
+    if (recovered > 0 || failed > 0) {
+      this.logger.info('pending event sweep complete', { recovered, failed });
+    }
+    return { recovered, failed };
   }
 
   private async finish(
@@ -477,7 +612,10 @@ export class BillingService {
       : mappedStatus ?? undefined;
 
     if (resolved.userId && planId) {
-      await admin.rpc('upsert_provider_subscription', {
+      // Every write below must be checked. Supabase reports an RPC failure as
+      // { error } rather than throwing, so an unchecked call would let a
+      // failed entitlement write look like a successful, closed event.
+      const subscriptionWrite = await admin.rpc('upsert_provider_subscription', {
         p_provider: 'dodo',
         p_subscription_id: subscriptionId,
         p_user_id: resolved.userId,
@@ -496,14 +634,24 @@ export class BillingService {
         p_product_id: asString(data.product_id),
         p_cancel_at_next_billing_date: cancelAtNext,
       });
+      if (subscriptionWrite.error) {
+        throw new Error(
+          `upsert_provider_subscription failed: ${subscriptionWrite.error.message}`
+        );
+      }
 
-      await admin.rpc('link_dodo_customer', {
+      const customerWrite = await admin.rpc('link_dodo_customer', {
         p_user_id: resolved.userId,
         p_customer_id:
           asString(data.customer_id) ??
           asString(asRecord(data.customer).customer_id) ??
           `sub:${subscriptionId}`,
       });
+      if (customerWrite.error) {
+        throw new Error(
+          `link_dodo_customer failed: ${customerWrite.error.message}`
+        );
+      }
 
       // Grant only for statuses that mean "paid and entitled".
       const grantStatus = isTerminalFailure
@@ -512,7 +660,7 @@ export class BillingService {
           ? 'cancelled'
           : mappedStatus;
 
-      await admin.rpc('apply_billing_entitlement', {
+      const entitlementWrite = await admin.rpc('apply_billing_entitlement', {
         p_user_id: resolved.userId,
         p_plan: planRecordName(planId),
         p_status: grantStatus ?? null,
@@ -526,6 +674,11 @@ export class BillingService {
         p_period_end: periodEnd,
         p_cancel_at_next_billing_date: cancelAtNext,
       });
+      if (entitlementWrite.error) {
+        throw new Error(
+          `apply_billing_entitlement failed: ${entitlementWrite.error.message}`
+        );
+      }
 
       // Grant the plan allowance for this billing period into the
       // authoritative credit ledger. The period start makes the grant
@@ -741,7 +894,7 @@ export class BillingService {
       ? purchaseRow.pack_id
       : null;
 
-    await admin.rpc('record_provider_payment', {
+    const paymentWrite = await admin.rpc('record_provider_payment', {
       p_provider: 'dodo',
       p_provider_payment_id: paymentId,
       p_user_id: asString(purchaseRow.mavly_user_id),
@@ -761,6 +914,11 @@ export class BillingService {
       p_checkout_session_id: asString(purchaseRow.provider_session_id),
       p_charge_type: null,
     });
+    if (paymentWrite.error) {
+      throw new Error(
+        `record_provider_payment failed: ${paymentWrite.error.message}`
+      );
+    }
 
     if (mappedStatus !== 'succeeded') {
       // Failed, cancelled and pending payments never grant credits.
@@ -816,7 +974,9 @@ export class BillingService {
         message: grantError.message,
         code: grantError.code,
       });
-      return;
+      // The credits were not granted: keep the event open so the sweep retries
+      // instead of closing a paid pack as done.
+      throw new Error(`grant_pack_credits failed: ${grantError.message}`);
     }
 
     // Mirror the grant into the authoritative credit ledger. The provider
