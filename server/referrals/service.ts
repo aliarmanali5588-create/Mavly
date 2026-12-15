@@ -124,10 +124,13 @@ export interface TrackClickInput {
 }
 
 export class ReferralService {
-  constructor(
-    private readonly config: ReferralConfig,
-    private readonly hmacSecret: string
-  ) {}
+  private readonly config: ReferralConfig;
+  private readonly hmacSecret: string;
+
+  constructor(config: ReferralConfig, hmacSecret: string) {
+    this.config = config;
+    this.hmacSecret = hmacSecret;
+  }
 
   get enabled(): boolean {
     return this.config.rewardsEnabled;

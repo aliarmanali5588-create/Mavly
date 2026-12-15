@@ -1,5 +1,5 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
-import Decimal from 'decimal.js';
+import { Decimal } from 'decimal.js';
 import type { ServerConfig } from '../config.ts';
 import { getSupabaseAdminClient } from '../supabaseAdmin.ts';
 import {
@@ -247,7 +247,7 @@ export class CreditEngine {
   private readonly engineActive: boolean;
   private readonly engineConfigError: string | null;
 
-  constructor(private readonly handle: CreditEngineHandle) {
+  constructor(handle: CreditEngineHandle) {
     this.engineSettings = handle.settings;
     this.adminClient = handle.admin;
     this.dbClient = handle.db ?? handle.admin;

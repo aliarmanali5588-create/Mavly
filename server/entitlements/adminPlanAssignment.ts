@@ -1,5 +1,5 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
-import Decimal from 'decimal.js';
+import { Decimal } from 'decimal.js';
 import {
   LIMIT_RESOURCES,
   PLAN_FEATURES,

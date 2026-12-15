@@ -26,7 +26,7 @@ import {
   purchaseGrantKey,
   subscriptionGrantKey,
 } from '../credits/allowances.ts';
-import Decimal from 'decimal.js';
+import { Decimal } from 'decimal.js';
 import { toDecimal, toLedgerString } from '../credits/creditMath.ts';
 
 /**

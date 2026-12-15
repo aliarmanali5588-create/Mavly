@@ -1,7 +1,7 @@
 import type { ServerConfig } from '../config.ts';
 import { callTotalumApi } from '../totalumClient.ts';
 import { readTotalumCredits } from './creditMath.ts';
-import type Decimal from 'decimal.js';
+import type { Decimal } from 'decimal.js';
 
 /**
  * Read-only Totalum metering endpoints used by the credit engine.

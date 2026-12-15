@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import Decimal from 'decimal.js';
+import { Decimal } from 'decimal.js';
 import {
   availableCredits,
   convertTotalumToMavly,

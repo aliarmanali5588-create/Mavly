@@ -1,5 +1,5 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
-import Decimal from 'decimal.js';
+import { Decimal } from 'decimal.js';
 import type { ServerConfig } from '../config.ts';
 import { fetchTotalumAccount } from './totalumMetering.ts';
 import { readTotalumCredits, toLedgerString, toDecimal } from './creditMath.ts';
