@@ -456,7 +456,7 @@ export function productIdForCycle(
   cycle: MavlyBillingCycle
 ): string {
   if (cycle === 'yearly') {
-    return config.yearlyProductIds[planId] || config.productIds[planId];
+    return config.yearlyProductIds[planId];
   }
   return config.productIds[planId];
 }

@@ -115,6 +115,12 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({
   const checkout = useMavlyCheckout();
   // Falls back to the sign-in route when the provider is not mounted.
   const startCheckout = checkout?.startCheckout ?? (({ plan: _plan, cycle: _cycle }) => onNavigate('/login'));
+  const startPlanChange =
+    checkout?.startPlanChange ??
+    (async ({ plan: _plan }) => {
+      onNavigate('/login');
+      return false;
+    });
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [profileOverride, setProfileOverride] = useState<
@@ -389,6 +395,10 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({
             <DashboardPricingPage
               onNavigateToLogin={() => onNavigate('/login')}
               onSelectPlan={startCheckout}
+              onChangePlan={startPlanChange}
+              onManageBilling={() =>
+                handleNavigateDashboard('/dashboard/settings/billing', null)
+              }
               onResumeWork={(jobId, projectId) =>
                 onNavigate(
                   `/projectworkspace?project=${encodeURIComponent(

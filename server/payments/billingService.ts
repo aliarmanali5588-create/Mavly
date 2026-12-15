@@ -434,7 +434,20 @@ export class BillingService {
     limit = 50
   ): Promise<Array<Record<string, unknown>>> {
     const bounded = Math.min(Math.max(1, Math.round(limit)), 200);
-    const { data, error } = await client
+    const extended = await client
+      .from('mavly_payments')
+      .select(
+        'id, provider_payment_id, plan, amount_minor, currency, status, description, paid_at, created_at, provider_subscription_id, charge_type, tax_minor, subtotal_minor, settlement_currency, payment_method_type'
+      )
+      .eq('user_id', userId)
+      .order('created_at', { ascending: false })
+      .limit(bounded);
+
+    if (!extended.error) {
+      return Array.isArray(extended.data) ? extended.data : [];
+    }
+
+    const fallback = await client
       .from('mavly_payments')
       .select(
         'id, provider_payment_id, plan, amount_minor, currency, status, description, paid_at, created_at, provider_subscription_id'
@@ -443,11 +456,13 @@ export class BillingService {
       .order('created_at', { ascending: false })
       .limit(bounded);
 
-    if (error) {
-      this.logger.error('payment history read failed', { message: error.message });
+    if (fallback.error) {
+      this.logger.error('payment history read failed', {
+        message: fallback.error.message,
+      });
       return [];
     }
-    return Array.isArray(data) ? data : [];
+    return Array.isArray(fallback.data) ? fallback.data : [];
   }
 
   /**
@@ -1018,7 +1033,9 @@ export class BillingService {
 
     // Grant the plan allowance for this billing period into the authoritative
     // credit ledger. The period start makes the grant idempotent: a retried
-    // webhook or an extra event in the same period cannot grant twice.
+    // webhook or an extra event in the same period cannot grant twice, and a
+    // mid-cycle upgrade grants only the allowance differential (e.g. Starter 100
+    // -> Pro 150 grants +50, never +150 on top of +100).
     //
     // This grant is REQUIRED. A failure must keep the event open, because the
     // UI balance is read from this ledger: closing the event while the grant
@@ -1031,32 +1048,165 @@ export class BillingService {
           `no monthly allowance configured for plan ${planRecordName(planId)}`
         );
       }
-      const grant = await this.credits.grantSubscriptionCredits({
-        userId: resolved.userId,
-        amount: allowance,
-        idempotencyKey: subscriptionGrantKey({
-          subscriptionId,
-          periodStart,
-        }),
-        description: `${planRecordName(planId)} plan monthly allowance`,
-        metadata: {
-          provider: 'dodo',
-          subscriptionId,
-          billingCycle: resolved.cycle,
-          periodStart,
-        },
-      });
-      if (!grant.ok) {
-        throw new Error(
-          `subscription credit grant failed: ${grant.code} ${grant.message}`
-        );
+
+      const targetDecimal = toDecimal(allowance);
+      const periodStartMs = Date.parse(periodStart);
+      const cycleKey = subscriptionGrantKey({ subscriptionId, periodStart });
+
+      // Inspect recent subscription ledger entries using `.eq().order().limit()`
+      // so both Supabase and in-memory test stubs execute cleanly.
+      const { data: recentTxRows } = await admin
+        .from('credit_transactions')
+        .select(
+          'idempotency_key, mavly_credits, transaction_type, credit_source, metadata, created_at'
+        )
+        .eq('user_id', resolved.userId)
+        .order('created_at', { ascending: false })
+        .limit(50);
+
+      let ledgerAllocatedInPeriod = toDecimal(0);
+      let exactPeriodKeyExists = false;
+      const rows = Array.isArray(recentTxRows) ? recentTxRows : [];
+      for (const rawTx of rows) {
+        const tx = asRecord(rawTx);
+        const txType = asString(tx.transaction_type);
+        const txSource = asString(tx.credit_source);
+        const txMeta = asRecord(tx.metadata);
+        const txKey = asString(tx.idempotency_key) ?? '';
+        const isSubGrant = txType === 'subscription_grant';
+        const isUpgradeDiff =
+          txType === 'adjustment' &&
+          txSource === 'subscription' &&
+          asString(txMeta.source) === 'subscription_upgrade_diff';
+        if (!isSubGrant && !isUpgradeDiff) continue;
+
+        if (txKey === cycleKey) {
+          exactPeriodKeyExists = true;
+        }
+
+        const metaPeriodStart =
+          asDate(txMeta.periodStart) ?? asDate(txMeta.cycleStart);
+        const txSubId = asString(txMeta.subscriptionId);
+        const samePeriodByDate =
+          metaPeriodStart !== null &&
+          metaPeriodStart.slice(0, 10) === periodStart.slice(0, 10);
+
+        // If a mid-cycle plan change shifted `previous_billing_date` slightly
+        // (< 25 days since the prior grant), treat that active cycle as already
+        // partially funded rather than stacking a full second monthly grant.
+        let recentMidCycleGrant = false;
+        if (
+          eventType !== 'subscription.renewed' &&
+          Number.isFinite(periodStartMs) &&
+          (txSubId === subscriptionId ||
+            (resolved.storedPlan !== null && resolved.storedPlan !== planId))
+        ) {
+          const refDate = metaPeriodStart ?? asDate(tx.created_at);
+          const refMs = refDate ? Date.parse(refDate) : NaN;
+          if (Number.isFinite(refMs)) {
+            const ageDays = (periodStartMs - refMs) / (1000 * 60 * 60 * 24);
+            if (ageDays >= -1 && ageDays < 25) {
+              recentMidCycleGrant = true;
+            }
+          }
+        }
+
+        if (samePeriodByDate || recentMidCycleGrant || txKey === cycleKey) {
+          const rawCredits =
+            typeof tx.mavly_credits === 'number'
+              ? String(tx.mavly_credits)
+              : (asString(tx.mavly_credits) ?? '0');
+          const amt = toDecimal(rawCredits);
+          if (amt.gt(0)) {
+            ledgerAllocatedInPeriod = ledgerAllocatedInPeriod.plus(amt);
+          }
+        }
       }
-      this.logger.info('subscription credit grant applied', {
-        subscriptionId,
-        planId,
-        allowance,
-        granted: grant.granted,
-      });
+
+      const isPlanChangeWithinPeriod =
+        resolved.storedPlan !== null &&
+        resolved.storedPlan !== planId &&
+        eventType !== 'subscription.renewed' &&
+        (resolved.storedStatus === 'active' ||
+          resolved.storedStatus === 'trialing' ||
+          resolved.storedStatus === 'past_due');
+
+      const priorPlanAllowance =
+        isPlanChangeWithinPeriod && resolved.storedPlan
+          ? toDecimal(monthlyCreditsForPlan(resolved.storedPlan) ?? '0')
+          : toDecimal(0);
+
+      const effectiveAlreadyAllocated = Decimal.max(
+        ledgerAllocatedInPeriod,
+        priorPlanAllowance
+      );
+
+      if (
+        (isPlanChangeWithinPeriod ||
+          exactPeriodKeyExists ||
+          ledgerAllocatedInPeriod.gt(0)) &&
+        this.credits.adjust
+      ) {
+        const diff = targetDecimal.minus(effectiveAlreadyAllocated);
+        if (diff.gt(0)) {
+          const fromPlanName = resolved.storedPlan
+            ? planRecordName(resolved.storedPlan)
+            : 'Previous';
+          const upgradeKey = `sub_upgrade:${subscriptionId}:${periodStart.slice(0, 10)}:${planId}`;
+          const adj = await this.credits.adjust({
+            userId: resolved.userId,
+            source: 'subscription',
+            delta: toLedgerString(diff),
+            idempotencyKey: upgradeKey,
+            description: `${planRecordName(planId)} plan upgrade credit differential (${fromPlanName} → ${planRecordName(planId)})`,
+            metadata: {
+              provider: 'dodo',
+              subscriptionId,
+              fromPlan: resolved.storedPlan,
+              toPlan: planId,
+              billingCycle: resolved.cycle,
+              periodStart,
+              source: 'subscription_upgrade_diff',
+            },
+          });
+          if (!adj.ok) {
+            throw new Error(
+              `subscription upgrade credit adjustment failed: ${adj.code} ${adj.message}`
+            );
+          }
+          this.logger.info('subscription upgrade credit differential applied', {
+            subscriptionId,
+            fromPlan: resolved.storedPlan,
+            toPlan: planId,
+            delta: toLedgerString(diff),
+          });
+        }
+      } else {
+        const grant = await this.credits.grantSubscriptionCredits({
+          userId: resolved.userId,
+          amount: allowance,
+          idempotencyKey: cycleKey,
+          description: `${planRecordName(planId)} plan monthly allowance`,
+          metadata: {
+            provider: 'dodo',
+            subscriptionId,
+            plan: planRecordName(planId),
+            billingCycle: resolved.cycle,
+            periodStart,
+          },
+        });
+        if (!grant.ok) {
+          throw new Error(
+            `subscription credit grant failed: ${grant.code} ${grant.message}`
+          );
+        }
+        this.logger.info('subscription credit grant applied', {
+          subscriptionId,
+          planId,
+          allowance,
+          granted: grant.granted,
+        });
+      }
     }
 
     // Link the checkout session that started this subscription. The webhook
@@ -1069,18 +1219,27 @@ export class BillingService {
       // abandoned checkout for a different plan is never marked completed.
       let query = admin
         .from('mavly_checkout_sessions')
-        .select('id')
+        .select('id, status')
         .eq('mavly_user_id', resolved.userId)
-        .eq('plan', planRecordName(planId))
-        .eq('status', 'created');
+        .eq('plan', planRecordName(planId));
       if (resolved.cycle) {
         query = query.eq('billing_cycle', resolved.cycle);
       }
       const { data: openSessions } = await query
         .order('created_at', { ascending: false })
-        .limit(1);
-      if (Array.isArray(openSessions) && openSessions.length > 0) {
-        checkoutId = asString(asRecord(openSessions[0]).id);
+        .limit(10);
+      const openSession = (Array.isArray(openSessions) ? openSessions : []).find(
+        (item) => {
+          const s = asString(asRecord(item).status);
+          return (
+            s === 'created' ||
+            s === 'processing' ||
+            s === 'requires_payment_action'
+          );
+        }
+      );
+      if (openSession) {
+        checkoutId = asString(asRecord(openSession).id);
       }
     }
     if (checkoutId) {
@@ -1311,6 +1470,8 @@ export class BillingService {
         `record_provider_payment failed: ${paymentWrite.error.message}`
       );
     }
+
+    await this.recordPaymentDetails(admin, paymentId, data);
 
     if (mappedStatus !== 'succeeded') {
       // Failed, cancelled and pending payments never grant credits.
@@ -1639,6 +1800,8 @@ export class BillingService {
       );
     }
 
+    await this.recordPaymentDetails(admin, paymentId, data);
+
     // A paid subscription payment links the customer even when the separate
     // `subscription.active` webhook was lost. This is what makes the billing
     // portal work for that customer.
@@ -1664,7 +1827,9 @@ export class BillingService {
               ? 'completed'
               : mappedStatus === 'failed'
                 ? 'failed'
-                : undefined,
+                : mappedStatus === 'cancelled'
+                  ? 'cancelled'
+                  : undefined,
           provider_payment_id: paymentId,
           ...(subscriptionId
             ? { provider_subscription_id: subscriptionId }
@@ -1679,20 +1844,62 @@ export class BillingService {
       }
     }
 
-    // A successful payment for a subscription that Mavly has never activated
-    // means the subscription webhook was lost. Pull the authoritative
-    // subscription from the provider and apply it now, so a paid customer is
-    // never left on Free because one webhook went missing.
+    // Also resolve any open checkout / plan_change attempt linked by payment id.
+    if (mappedStatus && (mappedStatus === 'succeeded' || mappedStatus === 'failed' || mappedStatus === 'cancelled')) {
+      const nextSessionStatus =
+        mappedStatus === 'succeeded'
+          ? 'completed'
+          : mappedStatus === 'failed'
+            ? 'failed'
+            : 'cancelled';
+      await admin
+        .from('mavly_checkout_sessions')
+        .update({
+          status: nextSessionStatus,
+          provider_payment_id: paymentId,
+          ...(subscriptionId ? { provider_subscription_id: subscriptionId } : {}),
+        })
+        .eq('provider_session_id', paymentId);
+    }
+
+    // Reconcile the subscription from Dodo whenever a subscription payment
+    // succeeds and either (a) the subscription wasn't active yet, or (b) the
+    // payment carries a different plan (plan-change payment link) or an open
+    // plan-change attempt exists for this user/subscription.
     const alreadyActive =
       resolved.storedPlan !== null &&
       (resolved.storedStatus === 'active' ||
         resolved.storedStatus === 'trialing' ||
         resolved.storedStatus === 'past_due');
 
+    const planMismatch =
+      resolved.storedPlan !== null &&
+      planId !== null &&
+      resolved.storedPlan !== planId;
+
+    let openPlanChange = false;
+    if (mappedStatus === 'succeeded' && subscriptionId && resolved.userId && alreadyActive && !planMismatch) {
+      const { data: pcRows } = await admin
+        .from('mavly_checkout_sessions')
+        .select('id, status, checkout_kind, target_subscription_id')
+        .eq('mavly_user_id', resolved.userId)
+        .order('created_at', { ascending: false })
+        .limit(10);
+      openPlanChange = (Array.isArray(pcRows) ? pcRows : []).some((r) => {
+        const rec = asRecord(r);
+        const s = asString(rec.status);
+        return (
+          asString(rec.checkout_kind) === 'plan_change' &&
+          asString(rec.target_subscription_id) === subscriptionId &&
+          (s === 'created' || s === 'requires_payment_action' || s === 'processing')
+        );
+      });
+    }
+
     if (
       mappedStatus === 'succeeded' &&
       subscriptionId &&
-      !alreadyActive
+      (!alreadyActive || planMismatch || openPlanChange)
     ) {
       if (!this.dodo) {
         throw new Error(
@@ -1702,7 +1909,7 @@ export class BillingService {
       const remote = await this.dodo.getSubscription(subscriptionId);
       await this.applySubscriptionEvent(
         admin,
-        'subscription.active',
+        remoteEventType(remote.status),
         {
           subscription_id: remote.subscription_id,
           status: remote.status,
@@ -1720,7 +1927,8 @@ export class BillingService {
           cancel_at_next_billing_date: remote.cancel_at_next_billing_date,
           cancelled_at: remote.cancelled_at,
         },
-        asDate(data.created_at)
+        asDate(data.created_at),
+        resolved.userId
       );
     }
 
@@ -1735,6 +1943,48 @@ export class BillingService {
         mappedStatus === 'succeeded' && subscriptionId && !alreadyActive
       ),
     });
+  }
+
+  private async recordPaymentDetails(
+    admin: SupabaseClient,
+    paymentId: string,
+    data: Record<string, unknown>
+  ): Promise<void> {
+    const taxMinor = asMinor(data.tax);
+    const totalMinor = asMinor(data.total_amount);
+    const subtotalMinor =
+      totalMinor !== null && taxMinor !== null
+        ? Math.max(0, totalMinor - taxMinor)
+        : null;
+    const settlementCurrency = asString(data.settlement_currency)?.toUpperCase() ?? null;
+    const paymentMethodType = asString(data.payment_method_type);
+    if (
+      taxMinor === null &&
+      settlementCurrency === null &&
+      paymentMethodType === null
+    ) {
+      return;
+    }
+
+    const { error } = await admin.rpc('update_provider_payment_details', {
+      p_provider_payment_id: paymentId,
+      p_tax_minor: taxMinor,
+      p_subtotal_minor: subtotalMinor,
+      p_settlement_currency: settlementCurrency,
+      p_payment_method_type: paymentMethodType,
+      p_provider_metadata: {
+        settlement_amount: asMinor(data.settlement_amount),
+        settlement_currency: settlementCurrency,
+        tax: taxMinor,
+      },
+    });
+    if (error) {
+      // Non-fatal: older schemas before migration 027 lack this RPC.
+      this.logger.warn('update_provider_payment_details skipped', {
+        paymentId,
+        message: error.message,
+      });
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -2214,6 +2464,426 @@ export class BillingService {
     // a no-op. The boolean tells us whether this call closed the gap.
     return this.applyCreditPackPayment(admin, 'payment.succeeded', data);
   }
+
+  /**
+   * Authoritatively verifies one checkout, plan-change payment link, or credit
+   * pack attempt belonging to the signed-in user. Never trusts URL parameters
+   * or existing unrelated subscriptions to report "succeeded".
+   */
+  async verifyCheckoutAttemptStatus(
+    admin: SupabaseClient,
+    userId: string,
+    input: {
+      attemptId?: string | null;
+      sessionId?: string | null;
+      paymentId?: string | null;
+      subscriptionId?: string | null;
+    }
+  ): Promise<{
+    found: boolean;
+    status:
+      | 'pending'
+      | 'processing'
+      | 'succeeded'
+      | 'failed'
+      | 'cancelled'
+      | 'expired'
+      | 'not_found';
+    kind: 'subscription' | 'plan_change' | 'credit_pack' | null;
+    attemptId: string | null;
+    sessionId: string | null;
+    paymentId: string | null;
+    subscriptionId: string | null;
+    targetPlan: string | null;
+    targetBillingCycle: string | null;
+    packId: string | null;
+    amountMinor: number | null;
+    currency: string | null;
+    message: string;
+  }> {
+    const attemptId = asString(input.attemptId ?? null);
+    const sessionId = asString(input.sessionId ?? null);
+    const queryPaymentId = asString(input.paymentId ?? null);
+    const querySubscriptionId = asString(input.subscriptionId ?? null);
+
+    // 1. Find matching session or pack purchase owned strictly by this user.
+    const [sessionsRes, packsRes] = await Promise.all([
+      admin
+        .from('mavly_checkout_sessions')
+        .select('*')
+        .eq('mavly_user_id', userId)
+        .order('created_at', { ascending: false })
+        .limit(25),
+      admin
+        .from('mavly_credit_pack_purchases')
+        .select('*')
+        .eq('mavly_user_id', userId)
+        .order('created_at', { ascending: false })
+        .limit(25),
+    ]);
+
+    const sessions = Array.isArray(sessionsRes.data)
+      ? sessionsRes.data.map(asRecord)
+      : [];
+    const packs = Array.isArray(packsRes.data)
+      ? packsRes.data.map(asRecord)
+      : [];
+
+    const matchedSession = sessions.find((s) => {
+      if (attemptId && asString(s.attempt_id) === attemptId) return true;
+      if (sessionId && asString(s.provider_session_id) === sessionId) return true;
+      if (queryPaymentId && asString(s.provider_payment_id) === queryPaymentId) return true;
+      if (
+        !attemptId &&
+        !sessionId &&
+        querySubscriptionId &&
+        asString(s.provider_subscription_id) === querySubscriptionId
+      ) {
+        return true;
+      }
+      return false;
+    });
+
+    const matchedPack = packs.find((p) => {
+      if (attemptId && asString(p.attempt_id) === attemptId) return true;
+      if (sessionId && asString(p.provider_session_id) === sessionId) return true;
+      if (queryPaymentId && asString(p.provider_payment_id) === queryPaymentId) return true;
+      return false;
+    });
+
+    if (matchedPack && (!matchedSession || asString(matchedPack.attempt_id) === attemptId)) {
+      const packId = asString(matchedPack.pack_id);
+      const packSessionId = asString(matchedPack.provider_session_id);
+      let paymentId = asString(matchedPack.provider_payment_id) ?? queryPaymentId;
+      let rawStatus = asString(matchedPack.status) ?? 'created';
+      let paymentStatus: string | null = null;
+      let amountMinor = asMinor(matchedPack.amount_minor);
+      let currency = asString(matchedPack.currency) ?? 'USD';
+
+      if (matchedPack.granted_at || rawStatus === 'completed') {
+        return {
+          found: true,
+          status: 'succeeded',
+          kind: 'credit_pack',
+          attemptId: asString(matchedPack.attempt_id) ?? attemptId,
+          sessionId: packSessionId,
+          paymentId,
+          subscriptionId: null,
+          targetPlan: null,
+          targetBillingCycle: null,
+          packId,
+          amountMinor,
+          currency,
+          message: 'Your credit pack payment has been verified and credits were added.',
+        };
+      }
+
+      if (this.dodo) {
+        if (!paymentId && packSessionId) {
+          try {
+            const remoteSession = await this.dodo.getCheckoutSession(packSessionId);
+            if (remoteSession.payment_id) {
+              paymentId = remoteSession.payment_id;
+              paymentStatus = remoteSession.payment_status;
+            }
+          } catch {
+            // Fall through with existing status
+          }
+        }
+        if (paymentId) {
+          try {
+            const remotePayment = await this.dodo.getPayment(paymentId);
+            paymentStatus = remotePayment.status;
+            amountMinor = remotePayment.total_amount ?? amountMinor;
+            currency = remotePayment.currency ?? currency;
+            const mapped = mapDodoPaymentStatus(remotePayment.status);
+            if (mapped === 'succeeded') {
+              await this.applyCreditPackPayment(
+                admin,
+                'payment.succeeded',
+                paymentEventData(remotePayment)
+              );
+              return {
+                found: true,
+                status: 'succeeded',
+                kind: 'credit_pack',
+                attemptId: asString(matchedPack.attempt_id) ?? attemptId,
+                sessionId: packSessionId,
+                paymentId,
+                subscriptionId: null,
+                targetPlan: null,
+                targetBillingCycle: null,
+                packId,
+                amountMinor,
+                currency,
+                message: 'Your credit pack payment has been verified and credits were added.',
+              };
+            }
+            if (mapped === 'failed' || mapped === 'cancelled') {
+              rawStatus = mapped;
+            } else if (mapped === 'pending') {
+              rawStatus = 'processing';
+            }
+          } catch {
+            // Keep processing/pending status
+          }
+        }
+      }
+
+      const finalStatus =
+        rawStatus === 'failed'
+          ? 'failed'
+          : rawStatus === 'cancelled' || rawStatus === 'canceled'
+            ? 'cancelled'
+            : rawStatus === 'expired'
+              ? 'expired'
+              : paymentId || rawStatus === 'processing'
+                ? 'processing'
+                : 'pending';
+
+      return {
+        found: true,
+        status: finalStatus,
+        kind: 'credit_pack',
+        attemptId: asString(matchedPack.attempt_id) ?? attemptId,
+        sessionId: packSessionId,
+        paymentId,
+        subscriptionId: null,
+        targetPlan: null,
+        targetBillingCycle: null,
+        packId,
+        amountMinor,
+        currency,
+        message:
+          finalStatus === 'failed'
+            ? 'The payment did not succeed. No credits were added.'
+            : finalStatus === 'cancelled'
+              ? 'Checkout was cancelled before payment completed.'
+              : finalStatus === 'processing'
+                ? 'We are verifying your payment with Dodo Payments.'
+                : 'Checkout has not received payment details yet.',
+      };
+    }
+
+    if (!matchedSession) {
+      return {
+        found: false,
+        status: 'not_found',
+        kind: null,
+        attemptId,
+        sessionId,
+        paymentId: queryPaymentId,
+        subscriptionId: querySubscriptionId,
+        targetPlan: null,
+        targetBillingCycle: null,
+        packId: null,
+        amountMinor: null,
+        currency: null,
+        message: 'No matching checkout attempt was found for your account.',
+      };
+    }
+
+    const kindRaw = asString(matchedSession.checkout_kind);
+    const kind: 'subscription' | 'plan_change' =
+      kindRaw === 'plan_change' ? 'plan_change' : 'subscription';
+    const sessionRowId = asString(matchedSession.id);
+    const providerSessionId = asString(matchedSession.provider_session_id);
+    const targetPlan = asString(matchedSession.plan);
+    const targetCycle = asString(matchedSession.billing_cycle);
+    let paymentId =
+      asString(matchedSession.provider_payment_id) ??
+      (kind === 'plan_change' && providerSessionId?.startsWith('pay_')
+        ? providerSessionId
+        : null) ??
+      queryPaymentId;
+    let subscriptionId =
+      asString(matchedSession.provider_subscription_id) ??
+      asString(matchedSession.target_subscription_id) ??
+      querySubscriptionId;
+    let amountMinor = asMinor(matchedSession.amount_minor);
+    let currency = asString(matchedSession.currency) ?? 'USD';
+    let sessionStatus = asString(matchedSession.status) ?? 'created';
+    let paymentMapped: 'pending' | 'succeeded' | 'failed' | 'cancelled' | null = null;
+
+    if (this.dodo) {
+      if (
+        kind === 'subscription' &&
+        providerSessionId &&
+        !providerSessionId.startsWith('pay_') &&
+        !paymentId
+      ) {
+        try {
+          const remoteSession = await this.dodo.getCheckoutSession(providerSessionId);
+          if (remoteSession.payment_id) {
+            paymentId = remoteSession.payment_id;
+            paymentMapped = mapDodoPaymentStatus(remoteSession.payment_status);
+          }
+        } catch {
+          // Session lookup error keeps pending state
+        }
+      }
+
+      if (paymentId) {
+        try {
+          const remotePayment = await this.dodo.getPayment(paymentId);
+          paymentMapped = mapDodoPaymentStatus(remotePayment.status);
+          amountMinor = remotePayment.total_amount ?? amountMinor;
+          currency = remotePayment.currency ?? currency;
+          if (!subscriptionId && remotePayment.subscription_id) {
+            subscriptionId = remotePayment.subscription_id;
+          }
+          await this.applyPaymentEvent(
+            admin,
+            paymentMapped === 'succeeded'
+              ? 'payment.succeeded'
+              : paymentMapped === 'failed'
+                ? 'payment.failed'
+                : paymentMapped === 'cancelled'
+                  ? 'payment.cancelled'
+                  : 'payment.processing',
+            paymentEventData(remotePayment)
+          );
+        } catch {
+          // Keep current state for retry
+        }
+      }
+
+      if (subscriptionId && paymentMapped !== 'failed' && paymentMapped !== 'cancelled') {
+        try {
+          await this.reconcileSubscription(admin, subscriptionId, userId);
+        } catch {
+          // Keep processing state for retry
+        }
+      }
+    }
+
+    const entitlement = await this.readEntitlement(admin, userId);
+    const targetPlanId = planIdFromRecordName(targetPlan);
+    const entitledPlanId = planIdFromRecordName(entitlement.plan);
+    const entitlementMatchesTarget =
+      (entitlement.status === 'active' || entitlement.status === 'trialing') &&
+      targetPlanId !== null &&
+      entitledPlanId === targetPlanId &&
+      (!subscriptionId ||
+        !entitlement.subscriptionId ||
+        entitlement.subscriptionId === subscriptionId);
+
+    if (paymentMapped === 'failed' || sessionStatus === 'failed') {
+      if (sessionRowId && sessionStatus !== 'failed') {
+        await admin
+          .from('mavly_checkout_sessions')
+          .update({
+            status: 'failed',
+            ...(paymentId ? { provider_payment_id: paymentId } : {}),
+          })
+          .eq('id', sessionRowId);
+      }
+      return {
+        found: true,
+        status: 'failed',
+        kind,
+        attemptId: asString(matchedSession.attempt_id) ?? attemptId,
+        sessionId: providerSessionId,
+        paymentId,
+        subscriptionId,
+        targetPlan,
+        targetBillingCycle: targetCycle,
+        packId: null,
+        amountMinor,
+        currency,
+        message: 'Payment failed or was declined. Your subscription was not changed.',
+      };
+    }
+
+    if (
+      paymentMapped === 'cancelled' ||
+      sessionStatus === 'cancelled' ||
+      sessionStatus === 'canceled'
+    ) {
+      if (sessionRowId && sessionStatus !== 'cancelled') {
+        await admin
+          .from('mavly_checkout_sessions')
+          .update({
+            status: 'cancelled',
+            ...(paymentId ? { provider_payment_id: paymentId } : {}),
+          })
+          .eq('id', sessionRowId);
+      }
+      return {
+        found: true,
+        status: 'cancelled',
+        kind,
+        attemptId: asString(matchedSession.attempt_id) ?? attemptId,
+        sessionId: providerSessionId,
+        paymentId,
+        subscriptionId,
+        targetPlan,
+        targetBillingCycle: targetCycle,
+        packId: null,
+        amountMinor,
+        currency,
+        message: 'Checkout was cancelled before payment completed.',
+      };
+    }
+
+    if (
+      entitlementMatchesTarget &&
+      (sessionStatus === 'completed' || paymentMapped === 'succeeded' || (kind === 'plan_change' && paymentMapped !== 'pending'))
+    ) {
+      if (sessionRowId && sessionStatus !== 'completed') {
+        await admin
+          .from('mavly_checkout_sessions')
+          .update({
+            status: 'completed',
+            ...(paymentId ? { provider_payment_id: paymentId } : {}),
+            ...(subscriptionId ? { provider_subscription_id: subscriptionId } : {}),
+          })
+          .eq('id', sessionRowId);
+      }
+      return {
+        found: true,
+        status: 'succeeded',
+        kind,
+        attemptId: asString(matchedSession.attempt_id) ?? attemptId,
+        sessionId: providerSessionId,
+        paymentId,
+        subscriptionId: entitlement.subscriptionId ?? subscriptionId,
+        targetPlan: entitlement.plan,
+        targetBillingCycle: entitlement.billingCycle ?? targetCycle,
+        packId: null,
+        amountMinor,
+        currency,
+        message:
+          kind === 'plan_change'
+            ? `Your plan has been updated to ${entitlement.plan}.`
+            : `Your ${entitlement.plan} subscription is active.`,
+      };
+    }
+
+    const isProcessing =
+      Boolean(paymentId) ||
+      paymentMapped === 'pending' ||
+      paymentMapped === 'succeeded' ||
+      sessionStatus === 'processing';
+
+    return {
+      found: true,
+      status: isProcessing ? 'processing' : 'pending',
+      kind,
+      attemptId: asString(matchedSession.attempt_id) ?? attemptId,
+      sessionId: providerSessionId,
+      paymentId,
+      subscriptionId,
+      targetPlan,
+      targetBillingCycle: targetCycle,
+      packId: null,
+      amountMinor,
+      currency,
+      message: isProcessing
+        ? 'We are waiting for Dodo Payments to finish confirming your payment.'
+        : 'Checkout has not been completed yet. Enter your payment details on Dodo checkout to finish.',
+    };
+  }
 }
 
 /** Maps a provider subscription status to the webhook event that describes it. */
@@ -2255,7 +2925,11 @@ function paymentEventData(payment: DodoPayment): Record<string, unknown> {
     payment_id: payment.payment_id,
     status: payment.status,
     total_amount: payment.total_amount,
+    tax: payment.tax,
     currency: payment.currency,
+    settlement_amount: payment.settlement_amount,
+    settlement_currency: payment.settlement_currency,
+    payment_method_type: payment.payment_method_type,
     created_at: payment.created_at,
     checkout_session_id: payment.checkout_session_id,
     subscription_id: payment.subscription_id,

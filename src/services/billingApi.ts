@@ -37,6 +37,7 @@ export interface CreditPackCatalog {
 export interface CreditPurchase {
   checkoutUrl: string;
   sessionId: string;
+  attemptId?: string;
   packId: MavlyCreditPackId;
   priceMinor: number;
   credits: number;
@@ -60,6 +61,11 @@ export interface BillingPaymentRecord {
   plan: string | null;
   amount_minor: number;
   currency: string;
+  tax_minor?: number | null;
+  subtotal_minor?: number | null;
+  settlement_currency?: string | null;
+  payment_method_type?: string | null;
+  charge_type?: string | null;
   status: string;
   description: string | null;
   paid_at: string | null;
@@ -70,10 +76,83 @@ export interface BillingPaymentRecord {
 export interface BillingCheckout {
   checkoutUrl: string;
   sessionId: string;
+  attemptId?: string;
   plan: MavlyPlanId;
   billingCycle: MavlyBillingCycle;
   amountMinor: number;
   currency: string;
+}
+
+export interface ChangePlanPreview {
+  currentPlan: string;
+  targetPlan: string;
+  targetPlanId: MavlyPlanId;
+  billingCycle: MavlyBillingCycle;
+  isUpgrade: boolean;
+  prorationBillingMode: string;
+  currentAmountMinor: number;
+  targetAmountMinor: number;
+  currentCredits: number;
+  targetCredits: number;
+  previewAvailable: boolean;
+  immediateCharge: {
+    totalAmountMinor: number;
+    currency: string;
+    taxMinor: number | null;
+    settlementAmountMinor: number | null;
+    settlementCurrency: string | null;
+  } | null;
+}
+
+export type ChangePlanResult =
+  | {
+      requiresPaymentAction: true;
+      checkoutUrl: string;
+      paymentId: string | null;
+      expiresOn: string | null;
+      attemptId: string;
+      subscriptionId: string;
+      targetPlan: string;
+      billingCycle: MavlyBillingCycle;
+    }
+  | {
+      requiresPaymentAction: false;
+      attemptId?: string;
+      plan: string;
+      status: string;
+      billingCycle: string | null;
+      currentPeriodEnd: string | null;
+    };
+
+export interface CheckoutStatusResult {
+  found: boolean;
+  status:
+    | 'pending'
+    | 'processing'
+    | 'succeeded'
+    | 'failed'
+    | 'cancelled'
+    | 'expired'
+    | 'not_found';
+  kind: 'subscription' | 'plan_change' | 'credit_pack' | null;
+  attemptId: string | null;
+  sessionId: string | null;
+  paymentId: string | null;
+  subscriptionId: string | null;
+  targetPlan: string | null;
+  targetBillingCycle: string | null;
+  packId: string | null;
+  amountMinor: number | null;
+  currency: string | null;
+  message: string;
+  entitlement: {
+    plan: string;
+    status: string;
+    currentPeriodEnd: string | null;
+    billingCycle: string | null;
+    subscriptionId: string | null;
+  };
+  credits: number | null;
 }
 
 export class BillingApiError extends Error {
@@ -135,6 +214,7 @@ export async function createBillingCheckout(
   input: {
     plan: MavlyPlanId;
     cycle: MavlyBillingCycle;
+    attemptId?: string;
     returnContext?: CheckoutReturnContext;
   }
 ): Promise<BillingCheckout> {
@@ -147,6 +227,7 @@ export async function createBillingCheckout(
     body: JSON.stringify({
       plan: input.plan,
       cycle: input.cycle,
+      ...(input.attemptId ? { attemptId: input.attemptId } : {}),
       ...(input.returnContext ? { returnContext: input.returnContext } : {}),
     }),
   });
@@ -161,6 +242,28 @@ export async function fetchBillingSubscription(
     cache: 'no-store',
   });
   return unwrap<BillingSubscription>(await readPayload(response), response);
+}
+
+export async function fetchCheckoutStatus(
+  accessToken: string,
+  params: {
+    attemptId?: string | null;
+    sessionId?: string | null;
+    paymentId?: string | null;
+    subscriptionId?: string | null;
+  }
+): Promise<CheckoutStatusResult> {
+  const search = new URLSearchParams();
+  if (params.attemptId) search.set('attemptId', params.attemptId);
+  if (params.sessionId) search.set('sessionId', params.sessionId);
+  if (params.paymentId) search.set('paymentId', params.paymentId);
+  if (params.subscriptionId) search.set('subscriptionId', params.subscriptionId);
+
+  const response = await fetch(`/api/billing/checkout-status?${search.toString()}`, {
+    headers: authHeaders(accessToken),
+    cache: 'no-store',
+  });
+  return unwrap<CheckoutStatusResult>(await readPayload(response), response);
 }
 
 export interface BillingSyncResult {
@@ -181,10 +284,6 @@ export interface BillingSyncResult {
 /**
  * Asks the server to verify this user's purchases with the payment provider
  * and repair anything the webhook has not applied yet.
- *
- * Used after a checkout returns, so a lost webhook cannot leave a paying
- * customer looking at the free plan. The server decides everything; this only
- * triggers the check and reads back the result.
  */
 export async function syncBilling(
   accessToken: string
@@ -235,22 +334,43 @@ export async function cancelBillingSubscription(
   );
 }
 
-export async function changeBillingPlan(
+export async function previewBillingPlanChange(
   accessToken: string,
   plan: MavlyPlanId
-): Promise<{ plan: string; status: string; currentPeriodEnd: string | null }> {
+): Promise<ChangePlanPreview> {
+  const response = await fetch('/api/billing/change-plan/preview', {
+    method: 'POST',
+    headers: {
+      ...authHeaders(accessToken),
+      'Content-Type': 'application/json',
+    },
+    cache: 'no-store',
+    body: JSON.stringify({ plan }),
+  });
+  return unwrap<ChangePlanPreview>(await readPayload(response), response);
+}
+
+export async function changeBillingPlan(
+  accessToken: string,
+  plan: MavlyPlanId,
+  input?: {
+    attemptId?: string;
+    returnContext?: CheckoutReturnContext;
+  }
+): Promise<ChangePlanResult> {
   const response = await fetch('/api/billing/change-plan', {
     method: 'POST',
     headers: {
       ...authHeaders(accessToken),
       'Content-Type': 'application/json',
     },
-    body: JSON.stringify({ plan }),
+    body: JSON.stringify({
+      plan,
+      ...(input?.attemptId ? { attemptId: input.attemptId } : {}),
+      ...(input?.returnContext ? { returnContext: input.returnContext } : {}),
+    }),
   });
-  return unwrap<{ plan: string; status: string; currentPeriodEnd: string | null }>(
-    await readPayload(response),
-    response
-  );
+  return unwrap<ChangePlanResult>(await readPayload(response), response);
 }
 
 /** True when the server says a paid plan is currently in force. */
@@ -269,6 +389,7 @@ export function formatRenewalDate(iso: string | null): string | null {
     day: 'numeric',
   });
 }
+
 /**
  * Reads the authoritative pack catalog. Prices, credit counts and the default
  * selection all come from the server; the browser never hardcodes them.
@@ -287,7 +408,8 @@ export async function fetchCreditPackCatalog(
 export async function createCreditPackPurchase(
   accessToken: string,
   packId: MavlyCreditPackId,
-  returnContext?: CheckoutReturnContext
+  returnContext?: CheckoutReturnContext,
+  attemptId?: string
 ): Promise<CreditPurchase> {
   const response = await fetch('/api/billing/credit-packs/checkout', {
     method: 'POST',
@@ -297,6 +419,7 @@ export async function createCreditPackPurchase(
     },
     body: JSON.stringify({
       packId,
+      ...(attemptId ? { attemptId } : {}),
       ...(returnContext ? { returnContext } : {}),
     }),
   });

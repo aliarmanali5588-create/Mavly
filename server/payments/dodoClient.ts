@@ -59,8 +59,11 @@ export interface DodoPayment {
   payment_id: string;
   status: string | null;
   total_amount: number | null;
+  tax: number | null;
   refunded_amount: number | null;
   currency: string | null;
+  settlement_amount: number | null;
+  settlement_currency: string | null;
   payment_method_type: string | null;
   subscription_id: string | null;
   /** The checkout session that produced this payment (our purchase key). */
@@ -78,6 +81,27 @@ export interface DodoCheckoutStatus {
   session_id: string | null;
   payment_id: string | null;
   payment_status: string | null;
+}
+
+export interface DodoChangePlanPreview {
+  immediate_charge: {
+    summary: {
+      total_amount: number;
+      currency: string;
+      tax: number | null;
+      settlement_amount: number | null;
+      settlement_currency: string | null;
+    };
+  };
+  new_plan?: DodoSubscription | null;
+}
+
+export interface DodoChangePlanResult {
+  subscription: DodoSubscription | null;
+  payment_id: string | null;
+  payment_link: string | null;
+  client_secret: string | null;
+  expires_on: string | null;
 }
 
 const REQUEST_TIMEOUT_MS = 20000;
@@ -165,8 +189,11 @@ function normalizePayment(raw: unknown): DodoPayment {
     payment_id: paymentId,
     status: asString(row.status),
     total_amount: asNumber(row.total_amount),
+    tax: asNumber(row.tax),
     refunded_amount: asNumber(row.refunded_amount),
     currency: asString(row.currency),
+    settlement_amount: asNumber(row.settlement_amount),
+    settlement_currency: asString(row.settlement_currency),
     payment_method_type:
       asString(row.payment_method_type) ?? asString(row.payment_method),
     subscription_id:
@@ -274,24 +301,30 @@ export class DodoClient {
    */
   async createSubscriptionCheckout(input: {
     productId: string;
+    customerId?: string | null;
     customerEmail: string;
     customerName?: string | null;
     /** Server-derived metadata, e.g. the Mavly user id. */
     metadata: Record<string, unknown>;
     /** Stable per checkout attempt, so retries cannot open two sessions. */
     idempotencyKey: string;
-    /** Optional server-validated return URL preserving job context. */
+    /** Optional server-validated return URL preserving job/attempt context. */
     returnUrl?: string;
+    /** Optional explicit billing currency; otherwise Dodo Adaptive Currency applies. */
+    billingCurrency?: string | null;
   }): Promise<DodoCheckoutSession> {
-    const body = {
+    const body: Record<string, unknown> = {
       product_cart: [{ product_id: input.productId, quantity: 1 }],
-      customer: {
-        email: input.customerEmail,
-        ...(input.customerName ? { name: input.customerName } : {}),
-      },
+      customer: input.customerId
+        ? { customer_id: input.customerId }
+        : {
+            email: input.customerEmail,
+            ...(input.customerName ? { name: input.customerName } : {}),
+          },
+      confirm: false,
       metadata: input.metadata,
       return_url: input.returnUrl ?? this.config.successUrl,
-      cancel_url: this.config.cancelUrl,
+      ...(input.billingCurrency ? { billing_currency: input.billingCurrency } : {}),
     };
 
     const payload = await this.request<unknown>(
@@ -323,22 +356,28 @@ export class DodoClient {
    */
   async createOneTimeCheckout(input: {
     productId: string;
+    customerId?: string | null;
     customerEmail: string;
     customerName?: string | null;
     metadata: Record<string, unknown>;
     idempotencyKey: string;
-    /** Optional server-validated return URL preserving job context. */
+    /** Optional server-validated return URL preserving job/attempt context. */
     returnUrl?: string;
+    /** Optional explicit billing currency; otherwise Dodo Adaptive Currency applies. */
+    billingCurrency?: string | null;
   }): Promise<DodoCheckoutSession> {
-    const body = {
+    const body: Record<string, unknown> = {
       product_cart: [{ product_id: input.productId, quantity: 1 }],
-      customer: {
-        email: input.customerEmail,
-        ...(input.customerName ? { name: input.customerName } : {}),
-      },
+      customer: input.customerId
+        ? { customer_id: input.customerId }
+        : {
+            email: input.customerEmail,
+            ...(input.customerName ? { name: input.customerName } : {}),
+          },
+      confirm: false,
       metadata: input.metadata,
       return_url: input.returnUrl ?? this.config.successUrl,
-      cancel_url: this.config.cancelUrl,
+      ...(input.billingCurrency ? { billing_currency: input.billingCurrency } : {}),
     };
 
     const payload = await this.request<unknown>(
@@ -458,8 +497,51 @@ export class DodoClient {
   }
 
   /**
+   * Previews the immediate proration and invoice summary for a subscription
+   * plan change without mutating the subscription.
+   */
+  async previewChangePlan(input: {
+    subscriptionId: string;
+    productId: string;
+    prorationBillingMode:
+      | 'prorated_immediately'
+      | 'prorated_immediately_keep_cycle'
+      | 'full_immediately'
+      | 'difference_immediately'
+      | 'do_not_bill';
+  }): Promise<DodoChangePlanPreview> {
+    const payload = await this.request<unknown>(
+      'POST',
+      `/subscriptions/${encodeURIComponent(input.subscriptionId)}/change-plan/preview`,
+      {
+        product_id: input.productId,
+        quantity: 1,
+        proration_billing_mode: input.prorationBillingMode,
+      }
+    );
+
+    const row = asRecord(payload);
+    const immediateCharge = asRecord(row.immediate_charge);
+    const summary = asRecord(immediateCharge.summary);
+    const newPlan = asRecord(row.new_plan);
+    return {
+      immediate_charge: {
+        summary: {
+          total_amount: asNumber(summary.total_amount) ?? 0,
+          currency: asString(summary.currency) ?? 'USD',
+          tax: asNumber(summary.tax),
+          settlement_amount: asNumber(summary.settlement_amount),
+          settlement_currency: asString(summary.settlement_currency),
+        },
+      },
+      new_plan: newPlan.subscription_id ? normalizeSubscription(newPlan) : null,
+    };
+  }
+
+  /**
    * Changes a subscription's plan. `proration_billing_mode` is chosen by the
-   * server, never by the client.
+   * server, never by the client. Defaults to `on_payment_failure: 'prevent_change'`
+   * so unpaid upgrades never appear active.
    */
   async changePlan(input: {
     subscriptionId: string;
@@ -470,22 +552,45 @@ export class DodoClient {
       | 'full_immediately'
       | 'difference_immediately'
       | 'do_not_bill';
+    onPaymentFailure?: 'prevent_change' | 'apply_change';
+    collectViaPaymentLink?: boolean;
+    cancelOlderPaymentLink?: boolean;
+    effectiveAt?: 'immediately' | 'next_billing_date';
+    returnUrl?: string;
     idempotencyKey: string;
-  }): Promise<{ subscription: DodoSubscription | null }> {
+  }): Promise<DodoChangePlanResult> {
+    const body: Record<string, unknown> = {
+      product_id: input.productId,
+      quantity: 1,
+      proration_billing_mode: input.prorationBillingMode,
+      on_payment_failure: input.onPaymentFailure ?? 'prevent_change',
+    };
+    if (input.collectViaPaymentLink) {
+      body.collect_via_payment_link = true;
+      body.effective_at = input.effectiveAt ?? 'immediately';
+      if (input.cancelOlderPaymentLink !== undefined) {
+        body.cancel_older_payment_link = input.cancelOlderPaymentLink;
+      }
+      if (input.returnUrl) {
+        body.return_url = input.returnUrl;
+      }
+    }
+
     const payload = await this.request<unknown>(
       'POST',
       `/subscriptions/${encodeURIComponent(input.subscriptionId)}/change-plan`,
-      {
-        product_id: input.productId,
-        quantity: 1,
-        proration_billing_mode: input.prorationBillingMode,
-      },
+      body,
       input.idempotencyKey
     );
 
     const row = asRecord(payload);
-    if (!row.subscription_id) return { subscription: null };
-    return { subscription: normalizeSubscription(row) };
+    return {
+      subscription: row.subscription_id ? normalizeSubscription(row) : null,
+      payment_id: asString(row.payment_id),
+      payment_link: asString(row.payment_link),
+      client_secret: asString(row.client_secret),
+      expires_on: asString(row.expires_on),
+    };
   }
 
   /**
@@ -539,6 +644,7 @@ export class DodoClient {
     is_recurring: boolean;
     price: number | null;
     currency: string | null;
+    tax_inclusive: boolean | null;
   }> {
     const payload = await this.request<unknown>(
       'GET',
@@ -549,11 +655,25 @@ export class DodoClient {
     if (!id) {
       throw new DodoApiError('Dodo returned a product without a product_id.', 502);
     }
+    const nestedPrice = asRecord(row.price);
+    const priceDetail = asRecord(row.price_detail);
     return {
       product_id: id,
       is_recurring: row.is_recurring === true,
-      price: asNumber(row.price),
-      currency: asString(row.currency),
+      price:
+        asNumber(row.price) ??
+        asNumber(nestedPrice.price) ??
+        asNumber(priceDetail.price),
+      currency:
+        asString(row.currency) ??
+        asString(nestedPrice.currency) ??
+        asString(priceDetail.currency),
+      tax_inclusive:
+        typeof row.tax_inclusive === 'boolean'
+          ? row.tax_inclusive
+          : typeof row.is_tax_inclusive === 'boolean'
+            ? row.is_tax_inclusive
+            : null,
     };
   }
 }

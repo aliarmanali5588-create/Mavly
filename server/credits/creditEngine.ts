@@ -441,38 +441,154 @@ export class CreditEngine {
       entitlement?.current_period_start ?? new Date(monthStart).toISOString();
     const periodEnd = entitlement?.current_period_end ?? null;
 
+    // For yearly subscriptions credits allocate monthly; anchor the active
+    // monthly allocation window around next_credit_allocation_at when present.
+    let creditWindowStart = periodStart;
+    let creditWindowEnd = periodEnd;
+    if (
+      paidAccessActive &&
+      entitlement?.billing_cycle === 'yearly' &&
+      entitlement?.next_credit_allocation_at
+    ) {
+      const nextAlloc = new Date(entitlement.next_credit_allocation_at);
+      if (!Number.isNaN(nextAlloc.getTime())) {
+        const cycleStart = new Date(nextAlloc);
+        cycleStart.setUTCMonth(cycleStart.getUTCMonth() - 1);
+        const periodStartMs = Date.parse(periodStart);
+        creditWindowStart =
+          Number.isFinite(periodStartMs) && cycleStart.getTime() < periodStartMs
+            ? periodStart
+            : cycleStart.toISOString();
+        creditWindowEnd = nextAlloc.toISOString();
+      }
+    }
+
+    const windowStartMs = Date.parse(creditWindowStart);
+    const windowEndMs = creditWindowEnd ? Date.parse(creditWindowEnd) : NaN;
+    const lookbackStart = new Date(
+      (Number.isFinite(windowStartMs) ? windowStartMs : monthStart) -
+        35 * 24 * 60 * 60 * 1000
+    ).toISOString();
+
     let periodQuery = db
       .from('credit_transactions')
-      .select('mavly_credits, transaction_type, credit_source, created_at')
+      .select(
+        'mavly_credits, transaction_type, credit_source, metadata, idempotency_key, created_at'
+      )
       .eq('user_id', userId)
-      .gte('created_at', periodStart)
+      .gte('created_at', lookbackStart)
       .in('transaction_type', [
         'actual_usage',
         'fixed_action_usage',
         'infrastructure_usage',
         'subscription_grant',
+        'adjustment',
         'admin_plan_grant',
         'admin_plan_adjustment',
-      ]);
+      ])
+      .order('created_at', { ascending: false })
+      .limit(500);
     if (periodEnd) periodQuery = periodQuery.lt('created_at', periodEnd);
 
     const { data: periodRows } = await periodQuery;
-    let periodUsed = toDecimal(0);
-    let periodAllocated = toDecimal(0);
-    for (const row of (periodRows ?? []) as Array<{
+    const rows = (periodRows ?? []) as Array<{
       mavly_credits: number | string;
       transaction_type: string;
       credit_source: string;
-    }>) {
+      metadata?: Record<string, unknown> | null;
+      idempotency_key?: string | null;
+      created_at: string;
+    }>;
+
+    let periodUsed = toDecimal(0);
+    let periodAllocated = toDecimal(0);
+    const twoDaysMs = 2 * 24 * 60 * 60 * 1000;
+
+    for (const row of rows) {
       const amount = toDecimal(row.mavly_credits);
-      if (
-        row.transaction_type === 'subscription_grant' ||
-        (row.transaction_type.startsWith('admin_plan_') &&
-          row.credit_source === 'admin_plan')
+      const createdMs = Date.parse(row.created_at);
+      const inUsageWindow =
+        Number.isFinite(createdMs) &&
+        (!Number.isFinite(windowStartMs) || createdMs >= windowStartMs) &&
+        (!Number.isFinite(windowEndMs) || createdMs < windowEndMs);
+
+      const meta =
+        row.metadata && typeof row.metadata === 'object' ? row.metadata : {};
+      const metaSource =
+        typeof meta.source === 'string' ? meta.source : null;
+      const isUpgradeDiff =
+        row.transaction_type === 'adjustment' &&
+        row.credit_source === 'subscription' &&
+        metaSource === 'subscription_upgrade_diff' &&
+        amount.gt(0);
+
+      if (row.transaction_type === 'subscription_grant' || isUpgradeDiff) {
+        const metaPeriodStr =
+          typeof meta.cycleStart === 'string'
+            ? meta.cycleStart
+            : typeof meta.periodStart === 'string'
+              ? meta.periodStart
+              : null;
+        const metaPeriodMs = metaPeriodStr ? Date.parse(metaPeriodStr) : NaN;
+        const matchesMetaDay =
+          metaPeriodStr !== null &&
+          (metaPeriodStr.slice(0, 10) === creditWindowStart.slice(0, 10) ||
+            metaPeriodStr.slice(0, 10) === periodStart.slice(0, 10));
+        const inAllocTolerance =
+          (Number.isFinite(createdMs) &&
+            (!Number.isFinite(windowStartMs) ||
+              createdMs >= windowStartMs - twoDaysMs) &&
+            (!Number.isFinite(windowEndMs) || createdMs < windowEndMs)) ||
+          (Number.isFinite(metaPeriodMs) &&
+            (!Number.isFinite(windowStartMs) ||
+              metaPeriodMs >= windowStartMs - twoDaysMs) &&
+            (!Number.isFinite(windowEndMs) || metaPeriodMs < windowEndMs));
+
+        if (matchesMetaDay || inAllocTolerance) {
+          periodAllocated = periodAllocated.plus(amount);
+        }
+      } else if (
+        row.transaction_type.startsWith('admin_plan_') &&
+        row.credit_source === 'admin_plan'
       ) {
-        periodAllocated = periodAllocated.plus(amount);
-      } else if (amount.lt(0)) {
-        periodUsed = periodUsed.plus(amount.abs());
+        if (inUsageWindow) {
+          periodAllocated = periodAllocated.plus(amount);
+        }
+      } else if (amount.lt(0) && row.transaction_type !== 'adjustment') {
+        if (inUsageWindow) {
+          periodUsed = periodUsed.plus(amount.abs());
+        }
+      }
+    }
+
+    // If an active paid subscription still shows 0 allocated because a
+    // plan-change or reconciliation shifted `current_period_start` forward
+    // after the cycle's grant was written, surface the active cycle's grants.
+    if (
+      paidAccessActive &&
+      periodAllocated.eq(0) &&
+      toDecimal(account.subscriptionCredits).gt(0)
+    ) {
+      const latestGrant = rows.find(
+        (row) => row.transaction_type === 'subscription_grant'
+      );
+      if (latestGrant) {
+        const grantMs = Date.parse(latestGrant.created_at);
+        periodAllocated = periodAllocated.plus(
+          toDecimal(latestGrant.mavly_credits)
+        );
+        for (const row of rows) {
+          const meta =
+            row.metadata && typeof row.metadata === 'object' ? row.metadata : {};
+          if (
+            row.transaction_type === 'adjustment' &&
+            row.credit_source === 'subscription' &&
+            meta.source === 'subscription_upgrade_diff' &&
+            Date.parse(row.created_at) >= grantMs
+          ) {
+            periodAllocated = periodAllocated.plus(toDecimal(row.mavly_credits));
+          }
+        }
       }
     }
 

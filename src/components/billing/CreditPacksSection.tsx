@@ -18,6 +18,7 @@ import {
   readResumePurchaseContext,
   storePendingCreditPurchase,
 } from '../../lib/creditPurchaseContext';
+import { useMavlyCheckout } from './MavlyCheckoutProvider';
 
 /**
  * Credit Packs — one structured card with a dropdown selector.
@@ -39,6 +40,7 @@ type Phase = 'idle' | 'processing' | 'redirecting';
 export const CreditPacksSection: React.FC = () => {
   const shouldReduceMotion = useReducedMotion();
   const { accessToken } = useAuth();
+  const checkout = useMavlyCheckout();
 
   const [catalog, setCatalog] = useState<CreditPackCatalog | null>(null);
   const [selectedId, setSelectedId] = useState<MavlyCreditPackId | null>(null);
@@ -128,6 +130,10 @@ export const CreditPacksSection: React.FC = () => {
             balanceBefore,
           });
         }
+        const attemptId =
+          typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+            ? crypto.randomUUID()
+            : `pack_${Date.now()}`;
         const purchase = await createCreditPackPurchase(
           accessToken,
           selected.id,
@@ -137,8 +143,16 @@ export const CreditPacksSection: React.FC = () => {
                 project: resume.project,
                 checkoutRef,
               }
-            : undefined
+            : undefined,
+          attemptId
         );
+        checkout?.registerPendingAttempt({
+          attemptId: purchase.attemptId ?? attemptId,
+          sessionId: purchase.sessionId,
+          kind: 'credit_pack',
+          packId: purchase.packId,
+          createdAt: Date.now(),
+        });
         setPhase('redirecting');
         // The hosted URL is server-issued; the browser never constructs it.
         window.location.assign(purchase.checkoutUrl);
@@ -151,7 +165,7 @@ export const CreditPacksSection: React.FC = () => {
         );
       }
     })();
-  }, [accessToken, selected, isBusy]);
+  }, [accessToken, selected, isBusy, checkout]);
 
   return (
     <section

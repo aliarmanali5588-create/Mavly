@@ -7,6 +7,7 @@ import { PricingSection } from '../PricingSection';
 import type { MavlyPlanId } from '../../services/billingApi';
 import { CreditPacksSection } from '../billing/CreditPacksSection';
 import { CreditPurchaseResumeBanner } from '../billing/CreditPurchaseResumeBanner';
+import { useEntitlements } from '../../hooks/useEntitlements';
 
 const easeMinimal = [0.16, 1, 0.3, 1] as const;
 
@@ -19,14 +20,20 @@ interface DashboardPricingPageProps {
     plan: MavlyPlanId;
     cycle: 'monthly' | 'yearly';
   }) => void;
+  onChangePlan?: (input: { plan: MavlyPlanId }) => Promise<boolean> | void;
+  onManageBilling?: () => void;
   onResumeWork?: (jobId: string, projectId: string) => void;
 }
 
 export const DashboardPricingPage: React.FC<DashboardPricingPageProps> = ({
   onNavigateToLogin,
   onSelectPlan,
+  onChangePlan,
+  onManageBilling,
   onResumeWork,
 }) => {
+  const { entitlements } = useEntitlements();
+
   return (
     <div className="relative flex-1 w-full overflow-hidden bg-[var(--color-background)]">
       {/* Exact Homepage Hero Banner Background Treatment */}
@@ -59,8 +66,13 @@ export const DashboardPricingPage: React.FC<DashboardPricingPageProps> = ({
         )}
         <PricingSection
           variant="dashboard"
+          currentPlanKey={entitlements?.planKey ?? null}
+          currentSubscriptionStatus={entitlements?.subscriptionStatus ?? null}
+          currentBillingCycle={entitlements?.billingInterval ?? null}
           onNavigateToLogin={onNavigateToLogin}
           onSelectPlan={onSelectPlan}
+          onChangePlan={onChangePlan}
+          onManageBilling={onManageBilling}
         />
         {/* Dashboard-only: one-time credit packs, below the subscription
             cards. The public landing pricing section is untouched. */}

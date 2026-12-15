@@ -1,8 +1,13 @@
-import React, { useLayoutEffect, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
-import { ArrowRight, Check } from 'lucide-react';
+import { ArrowRight, Check, Loader2, ShieldCheck, X } from 'lucide-react';
 import { MavlyButton } from './MavlyButton';
-import type { MavlyPlanId } from '../services/billingApi';
+import { useAuth } from '../context/AuthContext';
+import {
+  previewBillingPlanChange,
+  type ChangePlanPreview,
+  type MavlyPlanId,
+} from '../services/billingApi';
 
 type BillingCycle = 'monthly' | 'yearly';
 
@@ -19,7 +24,29 @@ interface PlanSpec {
   ctaLabel: string;
   /** Monthly credit allocation shown on the card. */
   monthlyCredits: string;
+  creditCount?: number;
   features: string[];
+}
+
+const PLAN_RANK: Record<MavlyPlanId, number> = {
+  starter: 1,
+  pro: 2,
+  agency: 3,
+};
+
+function formatCurrencyMinor(minor: number, currency: string): string {
+  const code = (currency || 'USD').toUpperCase();
+  const value = minor / 100;
+  try {
+    return new Intl.NumberFormat(undefined, {
+      style: 'currency',
+      currency: code,
+      minimumFractionDigits: Number.isInteger(value) ? 0 : 2,
+      maximumFractionDigits: 2,
+    }).format(value);
+  } catch {
+    return `${code} ${(minor / 100).toFixed(2)}`;
+  }
 }
 
 const PLANS: PlanSpec[] = [
@@ -32,6 +59,7 @@ const PLANS: PlanSpec[] = [
     yearlyAnnualTotal: '$182.40',
     ctaLabel: 'Try The Magic',
     monthlyCredits: '100 credits / month',
+    creditCount: 100,
     features: [
       'AI Website Generation',
       'Website Preview',
@@ -53,6 +81,7 @@ const PLANS: PlanSpec[] = [
     highlighted: true,
     ctaLabel: 'Choose Pro',
     monthlyCredits: '150 credits / month',
+    creditCount: 150,
     features: [
       'Everything in Starter',
       'Custom Domain',
@@ -75,6 +104,7 @@ const PLANS: PlanSpec[] = [
     yearlyAnnualTotal: '$566.40',
     ctaLabel: 'Choose Agency',
     monthlyCredits: '260 credits / month',
+    creditCount: 260,
     features: [
       'Everything in Pro',
       'Multiple Client Project Groups',
@@ -116,13 +146,11 @@ function buildDigitReel(
 ): string[] {
   if (prev === next) return [next];
 
-  // Entering digit rolls in from top through preceding digits
   if (prev === '' && next !== '') {
     const d = Number(next);
     return [next, String((d + 9) % 10), String((d + 8) % 10), ''];
   }
 
-  // Exiting digit rolls downward out of view
   if (prev !== '' && next === '') {
     return ['', prev];
   }
@@ -133,8 +161,6 @@ function buildDigitReel(
     direction === 'down' ? (a - b + 10) % 10 : (b - a + 10) % 10;
   const count = Math.max(1, steps);
 
-  // Build top-to-bottom sequence [next, ..., prev] so animating from bottom to top
-  // visually rolls every digit from TOP to BOTTOM.
   const reel: string[] = [];
   for (let s = count; s >= 0; s--) {
     const val =
@@ -191,7 +217,6 @@ const RollingDigit: React.FC<RollingDigitProps> = ({
     el.style.transition = 'none';
     el.style.transform = `translate3d(0, -${startOffsetEm}em, 0)`;
 
-    // Commit starting frame before triggering GPU-composited transition
     void el.offsetHeight;
 
     const durationMs = Math.min(580, 360 + (reel.length - 1) * 35);
@@ -217,12 +242,10 @@ const RollingDigit: React.FC<RollingDigitProps> = ({
         ...(isNarrowDigit ? { marginLeft: '-0.04em', marginRight: '-0.04em' } : undefined),
       }}
     >
-      {/* Tabular width anchor */}
       <span aria-hidden="true" className="invisible block leading-[1.12]">
         0
       </span>
 
-      {/* Vertical rolling digit strip */}
       <span
         ref={stripRef}
         aria-hidden="true"
@@ -340,26 +363,118 @@ interface PricingSectionProps {
   onNavigateToLogin: () => void;
   variant?: 'public' | 'dashboard';
   /**
-   * When supplied, paid plans start a real server-side checkout instead of
-   * sending the visitor to sign in. The plan id and cycle are the only inputs;
-   * price and product id are resolved on the server.
+   * Authoritative current subscription tier & cycle (from /api/entitlements/me).
+   * Used on the dashboard pricing page so existing subscribers see their
+   * active plan badge and route through plan-change preview & confirmation.
    */
+  currentPlanKey?: 'starter' | 'pro' | 'agency' | 'custom' | 'none' | null;
+  currentSubscriptionStatus?: string | null;
+  currentBillingCycle?: BillingCycle | null;
   onSelectPlan?: (input: {
     plan: MavlyPlanId;
     cycle: BillingCycle;
   }) => void;
+  onChangePlan?: (input: { plan: MavlyPlanId }) => Promise<boolean> | void;
+  onManageBilling?: () => void;
+}
+
+interface PendingPlanAction {
+  mode: 'checkout' | 'plan_change';
+  plan: PlanSpec & { id: MavlyPlanId };
+  cycle: BillingCycle;
 }
 
 export const PricingSection: React.FC<PricingSectionProps> = ({
   onNavigateToLogin,
   variant = 'public',
+  currentPlanKey = null,
+  currentSubscriptionStatus = null,
+  currentBillingCycle = null,
   onSelectPlan,
+  onChangePlan,
+  onManageBilling,
 }) => {
-  const [billing, setBilling] = useState<BillingCycle>('monthly');
+  const { accessToken } = useAuth();
+  const [billing, setBilling] = useState<BillingCycle>(
+    currentBillingCycle === 'yearly' ? 'yearly' : 'monthly'
+  );
   const shouldReduceMotion = useReducedMotion();
+  const [pendingAction, setPendingAction] = useState<PendingPlanAction | null>(
+    null
+  );
+  const [preview, setPreview] = useState<ChangePlanPreview | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
 
   const isYearly = billing === 'yearly';
   const isDashboard = variant === 'dashboard';
+  const hasActivePaidSub =
+    (currentSubscriptionStatus === 'active' ||
+      currentSubscriptionStatus === 'trialing') &&
+    (currentPlanKey === 'starter' ||
+      currentPlanKey === 'pro' ||
+      currentPlanKey === 'agency');
+  const activePaidPlanId: MavlyPlanId | null = hasActivePaidSub
+    ? (currentPlanKey as MavlyPlanId)
+    : null;
+  const activeCycle: BillingCycle =
+    currentBillingCycle === 'yearly' ? 'yearly' : 'monthly';
+
+  // Fetch server-computed proration preview whenever confirming a plan change.
+  useEffect(() => {
+    if (!pendingAction || pendingAction.mode !== 'plan_change' || !accessToken) {
+      setPreview(null);
+      setPreviewLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setPreviewLoading(true);
+    setPreview(null);
+
+    void previewBillingPlanChange(accessToken, pendingAction.plan.id)
+      .then((next) => {
+        if (!cancelled) setPreview(next);
+      })
+      .catch(() => {
+        if (!cancelled) setPreview(null);
+      })
+      .finally(() => {
+        if (!cancelled) setPreviewLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [pendingAction, accessToken]);
+
+  useEffect(() => {
+    if (!pendingAction) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !submitting) {
+        setPendingAction(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [pendingAction, submitting]);
+
+  const handleConfirmAction = async () => {
+    if (!pendingAction || submitting) return;
+    setSubmitting(true);
+    try {
+      if (pendingAction.mode === 'plan_change' && onChangePlan) {
+        await onChangePlan({ plan: pendingAction.plan.id });
+      } else if (onSelectPlan) {
+        onSelectPlan({
+          plan: pendingAction.plan.id,
+          cycle: pendingAction.cycle,
+        });
+      }
+      setPendingAction(null);
+    } finally {
+      setSubmitting(false);
+    }
+  };
 
   return (
     <section
@@ -465,6 +580,37 @@ export const PricingSection: React.FC<PricingSectionProps> = ({
         <div className="mt-12 grid grid-cols-1 items-stretch gap-5 md:grid-cols-2 lg:gap-6 xl:grid-cols-4">
           {PLANS.map((plan, index) => {
             const isCustom = plan.id === 'custom';
+            const paidPlanId = !isCustom ? (plan.id as MavlyPlanId) : null;
+            const isCurrentTier =
+              isDashboard &&
+              hasActivePaidSub &&
+              paidPlanId !== null &&
+              activePaidPlanId === paidPlanId;
+            const isCurrentPlanAndCycle = isCurrentTier && activeCycle === billing;
+            const isSameTierDifferentCycle =
+              isCurrentTier && activeCycle !== billing;
+            const isUpgradeTarget =
+              isDashboard &&
+              hasActivePaidSub &&
+              paidPlanId !== null &&
+              activePaidPlanId !== null &&
+              PLAN_RANK[paidPlanId] > PLAN_RANK[activePaidPlanId];
+            const isDowngradeTarget =
+              isDashboard &&
+              hasActivePaidSub &&
+              paidPlanId !== null &&
+              activePaidPlanId !== null &&
+              PLAN_RANK[paidPlanId] < PLAN_RANK[activePaidPlanId];
+
+            const buttonLabel = isCurrentPlanAndCycle
+              ? 'Current Plan'
+              : isSameTierDifferentCycle
+                ? 'Manage Billing Cycle'
+                : isUpgradeTarget
+                  ? `Upgrade to ${plan.name}`
+                  : isDowngradeTarget
+                    ? `Switch to ${plan.name}`
+                    : plan.ctaLabel;
 
             return (
               <motion.article
@@ -478,7 +624,7 @@ export const PricingSection: React.FC<PricingSectionProps> = ({
                   ease: easeMinimal,
                 }}
                 className={`flex flex-col justify-between rounded-2xl border bg-[var(--color-surface)] p-6 transition-colors duration-200 shadow-[var(--color-shadow-card)] sm:p-7 ${
-                  plan.highlighted
+                  isCurrentTier || plan.highlighted
                     ? 'border-[var(--color-accent)]/65 hover:border-[var(--color-accent)]'
                     : 'border-[var(--color-border)] hover:border-[var(--color-accent)]/55'
                 }`}
@@ -489,10 +635,16 @@ export const PricingSection: React.FC<PricingSectionProps> = ({
                     <h3 className="text-[18px] font-semibold tracking-[-0.02em] text-[var(--color-text-primary)]">
                       {plan.name}
                     </h3>
-                    {plan.highlighted && (
-                      <span className="text-[12px] font-medium text-[var(--color-accent)]">
-                        Recommended
+                    {isCurrentTier ? (
+                      <span className="rounded-md bg-[var(--color-accent-tint)] px-2 py-0.5 text-[11px] font-semibold text-[var(--color-accent)]">
+                        Current Plan
                       </span>
+                    ) : (
+                      plan.highlighted && (
+                        <span className="text-[12px] font-medium text-[var(--color-accent)]">
+                          Recommended
+                        </span>
+                      )
                     )}
                   </div>
 
@@ -500,7 +652,7 @@ export const PricingSection: React.FC<PricingSectionProps> = ({
                     {plan.tagline}
                   </p>
 
-                  {/* Fixed-Height Price Block (Prevents Layout Shift) */}
+                  {/* Fixed-Height Price Block */}
                   <div className="mt-6 min-h-[86px] border-b border-[var(--color-divider)] pb-6">
                     {isCustom ? (
                       <AnimatePresence mode="wait">
@@ -621,22 +773,49 @@ export const PricingSection: React.FC<PricingSectionProps> = ({
                 {/* Aligned Stationary CTA Button */}
                 <div className="mt-8 pt-2">
                   <MavlyButton
-                    variant={plan.highlighted ? 'primary' : 'secondary'}
+                    variant={
+                      isCurrentPlanAndCycle
+                        ? 'secondary'
+                        : plan.highlighted || isUpgradeTarget
+                          ? 'primary'
+                          : 'secondary'
+                    }
                     size="md"
                     fullWidth
+                    disabled={isCurrentPlanAndCycle}
                     onClick={() => {
-                      // A paid plan goes to server-side checkout when the
-                      // billing integration is wired; Custom keeps the sales
-                      // contact route and signed-out visitors still sign in.
-                      if (plan.id !== 'custom' && onSelectPlan) {
-                        onSelectPlan({ plan: plan.id, cycle: billing });
+                      if (isCurrentPlanAndCycle) return;
+                      if (isSameTierDifferentCycle) {
+                        if (onManageBilling) {
+                          onManageBilling();
+                          return;
+                        }
+                      }
+                      if (isCustom || !onSelectPlan) {
+                        onNavigateToLogin();
                         return;
                       }
-                      onNavigateToLogin();
+                      if (isDashboard && hasActivePaidSub && onChangePlan) {
+                        setPendingAction({
+                          mode: 'plan_change',
+                          plan: plan as PlanSpec & { id: MavlyPlanId },
+                          cycle: activeCycle,
+                        });
+                        return;
+                      }
+                      if (isDashboard) {
+                        setPendingAction({
+                          mode: 'checkout',
+                          plan: plan as PlanSpec & { id: MavlyPlanId },
+                          cycle: billing,
+                        });
+                        return;
+                      }
+                      onSelectPlan({ plan: plan.id as MavlyPlanId, cycle: billing });
                     }}
                   >
-                    <span>{plan.ctaLabel}</span>
-                    <ArrowRight className="h-4 w-4" />
+                    <span>{buttonLabel}</span>
+                    {!isCurrentPlanAndCycle && <ArrowRight className="h-4 w-4" />}
                   </MavlyButton>
                 </div>
               </motion.article>
@@ -707,6 +886,148 @@ export const PricingSection: React.FC<PricingSectionProps> = ({
           </section>
         </div>
       </div>
+
+      {/* Explicit Plan Confirmation & Proration Modal */}
+      {pendingAction && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="plan-confirm-title"
+          className="fixed inset-0 z-[70] flex items-center justify-center bg-black/50 p-4 backdrop-blur-[2px]"
+          onClick={() => {
+            if (!submitting) setPendingAction(null);
+          }}
+        >
+          <div
+            className="w-full max-w-[460px] rounded-2xl border border-[var(--color-border)] bg-[var(--color-surface-elevated)] p-6 shadow-[var(--color-shadow-popover)]"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <p className="text-[11px] font-semibold tracking-[0.08em] uppercase text-[var(--color-accent)]">
+                  {pendingAction.mode === 'plan_change'
+                    ? 'Review Plan Change'
+                    : 'Confirm Subscription'}
+                </p>
+                <h3
+                  id="plan-confirm-title"
+                  className="mt-1 text-[19px] font-semibold tracking-[-0.02em] text-[var(--color-text-primary)]"
+                >
+                  {pendingAction.mode === 'plan_change'
+                    ? `Switch to ${pendingAction.plan.name}`
+                    : `Start ${pendingAction.plan.name} (${pendingAction.cycle === 'yearly' ? 'Yearly' : 'Monthly'})`}
+                </h3>
+              </div>
+              <button
+                type="button"
+                aria-label="Close confirmation dialog"
+                disabled={submitting}
+                onClick={() => setPendingAction(null)}
+                className="cursor-pointer rounded-lg p-1.5 text-[var(--color-text-muted)] transition-colors hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-text-primary)] disabled:opacity-50"
+              >
+                <X className="h-4 w-4" strokeWidth={2} />
+              </button>
+            </div>
+
+            <div className="mt-4 space-y-3 rounded-xl border border-[var(--color-divider)] bg-[var(--color-surface)] p-4 text-[13.5px]">
+              <div className="flex items-center justify-between gap-3">
+                <span className="text-[var(--color-text-muted)]">Plan price</span>
+                <span className="font-semibold text-[var(--color-text-primary)] tabular-nums">
+                  {pendingAction.cycle === 'yearly'
+                    ? `${pendingAction.plan.yearlyAnnualTotal} / year`
+                    : `${pendingAction.plan.monthlyPrice} / month`}
+                </span>
+              </div>
+
+              <div className="flex items-center justify-between gap-3">
+                <span className="text-[var(--color-text-muted)]">Monthly credits</span>
+                <span className="font-medium text-[var(--color-accent)] tabular-nums">
+                  {pendingAction.mode === 'plan_change' &&
+                  preview &&
+                  preview.currentCredits > 0
+                    ? `${preview.currentCredits} -> ${preview.targetCredits} credits / month`
+                    : pendingAction.plan.monthlyCredits}
+                </span>
+              </div>
+
+              {pendingAction.mode === 'plan_change' && (
+                <div className="border-t border-[var(--color-divider)] pt-2.5">
+                  {previewLoading ? (
+                    <div className="flex items-center gap-2 text-[12.5px] text-[var(--color-text-muted)]">
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      <span>Calculating proration with Dodo Payments...</span>
+                    </div>
+                  ) : preview?.previewAvailable && preview.immediateCharge ? (
+                    <div className="flex items-center justify-between gap-3">
+                      <span className="text-[var(--color-text-muted)]">
+                        {preview.isUpgrade
+                          ? 'Prorated amount due today'
+                          : 'Immediate proration'}
+                      </span>
+                      <span className="font-semibold text-[var(--color-text-primary)] tabular-nums">
+                        {formatCurrencyMinor(
+                          preview.immediateCharge.totalAmountMinor,
+                          preview.immediateCharge.currency
+                        )}
+                      </span>
+                    </div>
+                  ) : (
+                    <p className="text-[12.5px] text-[var(--color-text-muted)]">
+                      {activePaidPlanId &&
+                      PLAN_RANK[pendingAction.plan.id] > PLAN_RANK[activePaidPlanId]
+                        ? 'Your subscription updates only after the prorated payment succeeds on Dodo Payments.'
+                        : 'Your plan switches immediately and keeps your current billing cycle.'}
+                    </p>
+                  )}
+                </div>
+              )}
+            </div>
+
+            <div className="mt-3.5 flex items-start gap-2 rounded-xl border border-[var(--color-border)] bg-[var(--color-background)] p-3 text-[12px] leading-relaxed text-[var(--color-text-muted)]">
+              <ShieldCheck
+                aria-hidden="true"
+                className="mt-0.5 h-4 w-4 shrink-0 text-[var(--color-accent)]"
+                strokeWidth={2}
+              />
+              <p>
+                Base prices are in USD. Dodo Payments may show your local
+                currency and applicable taxes (such as GST or VAT) on the
+                secure checkout page before you confirm payment.
+              </p>
+            </div>
+
+            <div className="mt-5 flex flex-wrap items-center justify-end gap-2.5">
+              <MavlyButton
+                variant="secondary"
+                size="md"
+                disabled={submitting}
+                onClick={() => setPendingAction(null)}
+              >
+                <span>Cancel</span>
+              </MavlyButton>
+              <MavlyButton
+                variant="primary"
+                size="md"
+                disabled={submitting}
+                onClick={() => void handleConfirmAction()}
+              >
+                <span>
+                  {submitting
+                    ? 'Continuing...'
+                    : pendingAction.mode === 'plan_change'
+                      ? 'Confirm & Continue'
+                      : 'Confirm & Continue to Dodo'}
+                </span>
+                {submitting ? (
+                  <Loader2 className="h-4 w-4 animate-spin" strokeWidth={2} />
+                ) : (
+                  <ArrowRight className="h-4 w-4" strokeWidth={1.9} />
+                )}
+              </MavlyButton>
+            </div>
+          </div>
+        </div>
+      )}
     </section>
   );
 };

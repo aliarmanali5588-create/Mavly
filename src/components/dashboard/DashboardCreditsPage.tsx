@@ -71,6 +71,16 @@ export const DashboardCreditsPage: React.FC<DashboardCreditsPageProps> = ({
   const showError = error && !summary;
 
   useEffect(() => {
+    const onCreditsUpdated = () => {
+      setTransactionsTick((n) => n + 1);
+    };
+    window.addEventListener('mavly:credits-updated', onCreditsUpdated);
+    return () => {
+      window.removeEventListener('mavly:credits-updated', onCreditsUpdated);
+    };
+  }, []);
+
+  useEffect(() => {
     if (!accessToken || status !== 'authenticated') {
       setTransactions([]);
       setTransactionsLoading(false);

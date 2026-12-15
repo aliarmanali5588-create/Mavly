@@ -14,9 +14,11 @@ import {
   BillingApiError,
   cancelBillingSubscription,
   createBillingPortalSession,
+  fetchBillingPayments,
   fetchBillingSubscription,
   formatRenewalDate,
   isPaidPlanActive,
+  type BillingPaymentRecord,
   type BillingSubscription,
 } from '../../../services/billingApi';
 
@@ -43,11 +45,26 @@ const PLAN_FEATURES: Record<string, readonly string[]> = {
   ],
 };
 
-const PLAN_PRICE_MINOR: Record<string, number> = {
-  Starter: 1900,
-  Pro: 2900,
-  Agency: 5900,
+const PLAN_PRICE_MINOR: Record<string, { monthly: number; yearly: number }> = {
+  Starter: { monthly: 1900, yearly: 18240 },
+  Pro: { monthly: 2900, yearly: 27840 },
+  Agency: { monthly: 5900, yearly: 56640 },
 };
+
+function formatCurrencyMinor(minor: number, currency = 'USD'): string {
+  const code = (currency || 'USD').toUpperCase();
+  const value = minor / 100;
+  try {
+    return new Intl.NumberFormat(undefined, {
+      style: 'currency',
+      currency: code,
+      minimumFractionDigits: Number.isInteger(value) ? 0 : 2,
+      maximumFractionDigits: 2,
+    }).format(value);
+  } catch {
+    return `${code} ${(minor / 100).toFixed(2)}`;
+  }
+}
 
 interface SettingsBillingPageProps {
   onExplorePlans: () => void;
@@ -62,6 +79,7 @@ export const SettingsBillingPage: React.FC<SettingsBillingPageProps> = ({
   const [subscription, setSubscription] = useState<BillingSubscription | null>(
     null
   );
+  const [payments, setPayments] = useState<BillingPaymentRecord[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [isActing, setIsActing] = useState(false);
@@ -76,8 +94,12 @@ export const SettingsBillingPage: React.FC<SettingsBillingPageProps> = ({
     setIsLoading(true);
     setError(null);
     try {
-      const next = await fetchBillingSubscription(accessToken);
+      const [next, recentPayments] = await Promise.all([
+        fetchBillingSubscription(accessToken),
+        fetchBillingPayments(accessToken).catch(() => []),
+      ]);
       setSubscription(next);
+      setPayments(recentPayments.slice(0, 5));
     } catch (err) {
       setError(
         err instanceof BillingApiError
@@ -91,6 +113,16 @@ export const SettingsBillingPage: React.FC<SettingsBillingPageProps> = ({
 
   useEffect(() => {
     void load();
+  }, [load]);
+
+  useEffect(() => {
+    const onCreditsUpdated = () => {
+      void load();
+    };
+    window.addEventListener('mavly:credits-updated', onCreditsUpdated);
+    return () => {
+      window.removeEventListener('mavly:credits-updated', onCreditsUpdated);
+    };
   }, [load]);
 
   const handlePortal = async () => {
@@ -134,7 +166,13 @@ export const SettingsBillingPage: React.FC<SettingsBillingPageProps> = ({
   const isActive = isPaidPlanActive(status);
   const isFree = planName === 'Free' || planName === 'Custom';
   const features = PLAN_FEATURES[planName] ?? [];
-  const monthlyMinor = PLAN_PRICE_MINOR[planName] ?? 0;
+  const isYearly = subscription?.billingCycle === 'yearly';
+  const pricing = PLAN_PRICE_MINOR[planName];
+  const displayPriceMinor = pricing
+    ? isYearly
+      ? pricing.yearly
+      : pricing.monthly
+    : 0;
   const renewal = formatRenewalDate(subscription?.currentPeriodEnd ?? null);
   const cancelScheduled = subscription?.cancelAtNextBillingDate === true;
 
@@ -237,20 +275,20 @@ export const SettingsBillingPage: React.FC<SettingsBillingPageProps> = ({
               </span>
               {isActive && (
                 <span className="text-[13px] font-medium text-[var(--color-accent)]">
-                  {subscription?.billingCycle === 'yearly'
-                    ? 'Yearly billing'
-                    : 'Monthly billing'}
+                  {isYearly ? 'Yearly billing' : 'Monthly billing'}
                 </span>
               )}
             </div>
 
-            {!isFree && monthlyMinor > 0 && (
-              <div className="mt-2 flex items-baseline gap-2 tabular-nums">
+            {!isFree && displayPriceMinor > 0 && (
+              <div className="mt-2 flex flex-wrap items-baseline gap-2 tabular-nums">
                 <span className="text-[30px] font-semibold leading-[1.1] tracking-[-0.03em] text-[var(--color-text-primary)]">
-                  ${monthlyMinor / 100}
+                  {formatCurrencyMinor(displayPriceMinor, 'USD')}
                 </span>
                 <span className="text-[14px] text-[var(--color-text-muted)]">
-                  / month
+                  {isYearly
+                    ? `/ year (${formatCurrencyMinor(Math.round(displayPriceMinor / 12), 'USD')}/mo equivalent)`
+                    : '/ month'}
                 </span>
               </div>
             )}
@@ -397,19 +435,66 @@ export const SettingsBillingPage: React.FC<SettingsBillingPageProps> = ({
             </MavlyButton>
           </div>
 
-          <div className="flex flex-col justify-between gap-2 pt-4 sm:flex-row sm:items-center">
+          <div className="flex flex-col justify-between gap-2 py-4 sm:flex-row sm:items-center">
             <div>
               <p className="text-[14px] font-medium text-[var(--color-text-primary)]">
-                Billing currency
+                Base currency &amp; local tax
               </p>
               <p className="mt-0.5 text-[13px] text-[var(--color-text-muted)]">
-                All Mavly plans are denominated strictly in US Dollars.
+                Plans are priced in USD. Dodo Payments may convert to your local
+                currency and apply required regional taxes at checkout.
               </p>
             </div>
             <span className="w-fit rounded-lg border border-[var(--color-border)] bg-[var(--color-background)] px-3 py-1.5 text-[13px] font-medium text-[var(--color-text-secondary)]">
-              USD ($)
+              USD ($) base
             </span>
           </div>
+
+          {payments.length > 0 && (
+            <div className="pt-4">
+              <p className="text-[13.5px] font-medium text-[var(--color-text-primary)]">
+                Recent Transactions
+              </p>
+              <div className="mt-3 divide-y divide-[var(--color-divider)] rounded-xl border border-[var(--color-divider)] bg-[var(--color-background)]">
+                {payments.map((payment) => {
+                  const formattedAmount = formatCurrencyMinor(
+                    payment.amount_minor,
+                    payment.currency
+                  );
+                  const date = formatRenewalDate(
+                    payment.paid_at ?? payment.created_at
+                  );
+                  return (
+                    <div
+                      key={payment.id}
+                      className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 text-[13px]"
+                    >
+                      <div>
+                        <p className="font-medium text-[var(--color-text-primary)]">
+                          {payment.description ||
+                            (payment.plan ? `${payment.plan} plan` : 'Payment')}
+                        </p>
+                        <p className="text-[12px] text-[var(--color-text-muted)]">
+                          {date ?? 'Recorded'}
+                          {payment.tax_minor && payment.tax_minor > 0
+                            ? ` · includes ${formatCurrencyMinor(payment.tax_minor, payment.currency)} tax`
+                            : ''}
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2.5 tabular-nums">
+                        <span className="font-semibold text-[var(--color-text-primary)]">
+                          {formattedAmount}
+                        </span>
+                        <span className="rounded-md bg-[var(--color-accent-tint)] px-2 py-0.5 text-[11px] font-medium capitalize text-[var(--color-accent)]">
+                          {payment.status}
+                        </span>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
         </div>
       </motion.section>
     </div>
