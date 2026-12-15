@@ -191,7 +191,10 @@ export function createBillingRouter(config: ServerConfig): Router {
         idempotencyKey,
       });
 
-      await db.rpc('record_checkout_session', {
+      // The checkout session row is what links a verified webhook to the
+      // authenticated user. Never hand the browser a checkout whose session
+      // could not be recorded.
+      const { error: recordError } = await db.rpc('record_checkout_session', {
         p_provider: 'dodo',
         p_session_id: session.session_id,
         p_user_id: auth.user.id,
@@ -201,6 +204,18 @@ export function createBillingRouter(config: ServerConfig): Router {
         p_amount_minor: amountMinor,
         p_currency: 'USD',
       });
+      if (recordError) {
+        console.error('[billing] checkout session record failed', {
+          message: recordError.message,
+        });
+        sendError(
+          res,
+          502,
+          'CHECKOUT_FAILED',
+          'Checkout could not be started. Please try again.'
+        );
+        return;
+      }
 
       res.setHeader('Cache-Control', 'no-store');
       res.json({
@@ -783,17 +798,32 @@ export function createBillingRouter(config: ServerConfig): Router {
         ]),
       });
 
-      await db.rpc('record_credit_pack_purchase', {
-        p_provider: 'dodo',
-        p_session_id: session.session_id,
-        p_user_id: auth.user.id,
-        p_user_email: auth.user.email,
-        p_pack_id: pack.id,
-        p_pack_name: pack.name,
-        p_credits: pack.credits,
-        p_amount_minor: pack.priceMinor,
-        p_currency: 'USD',
-      });
+      const { error: recordError } = await db.rpc(
+        'record_credit_pack_purchase',
+        {
+          p_provider: 'dodo',
+          p_session_id: session.session_id,
+          p_user_id: auth.user.id,
+          p_user_email: auth.user.email,
+          p_pack_id: pack.id,
+          p_pack_name: pack.name,
+          p_credits: pack.credits,
+          p_amount_minor: pack.priceMinor,
+          p_currency: 'USD',
+        }
+      );
+      if (recordError) {
+        console.error('[billing] credit pack purchase record failed', {
+          message: recordError.message,
+        });
+        sendError(
+          res,
+          502,
+          'CHECKOUT_FAILED',
+          'Checkout could not be started. Please try again.'
+        );
+        return;
+      }
 
       res.setHeader('Cache-Control', 'no-store');
       res.json({

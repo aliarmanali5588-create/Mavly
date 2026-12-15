@@ -64,6 +64,7 @@ create table public.mavly_payments (
         )),
     refund_amount_minor bigint not null default 0,
     refund_status text,
+    refunded_at timestamptz,
     description text,
     paid_at timestamptz,
     created_at timestamptz not null default now(),
@@ -115,6 +116,23 @@ create table public.mavly_credit_pack_purchases (
     granted_at timestamptz,
     created_at timestamptz not null default now(),
     updated_at timestamptz not null default now()
+);
+
+create table public.mavly_payment_refunds (
+    id uuid primary key default gen_random_uuid(),
+    payment_id uuid not null references public.mavly_payments (id) on delete cascade,
+    provider text not null,
+    provider_refund_id text not null,
+    amount_minor bigint not null check (amount_minor > 0),
+    currency text not null check (currency in ('USD', 'INR')),
+    status text not null default 'pending'
+        check (status in ('requested', 'pending', 'processed', 'succeeded', 'failed', 'cancelled')),
+    reason text,
+    provider_created_at timestamptz,
+    processed_at timestamptz,
+    created_at timestamptz not null default now(),
+    updated_at timestamptz not null default now(),
+    unique (provider, provider_refund_id)
 );
 
 create table public.mavly_billing_entitlements (
@@ -333,6 +351,93 @@ test('022 makes payment status monotonic and subscription writes out-of-order sa
     );
     assert.equal(subscription.rows[0].plan, 'Pro');
     assert.equal(subscription.rows[0].billing_cycle, 'monthly');
+  } finally {
+    await db.close();
+  }
+});
+
+test('023 records provider refunds once and updates the payment refund state', async () => {
+  const db = await makeDatabase();
+  try {
+    await db.exec(
+      fs.readFileSync('supabase/migrations/022_billing_fulfillment_repair.sql', 'utf8')
+    );
+    const migration = fs.readFileSync(
+      'supabase/migrations/023_provider_refunds.sql',
+      'utf8'
+    );
+    await db.exec(migration);
+    await db.exec(migration);
+
+    await db.query(
+      `select public.record_provider_payment(
+         'dodo', 'pay_refund_sql', null, 'buyer@example.test', null, 2500,
+         'USD', 'succeeded', 'growth pack', '2026-01-02T00:00:00Z'::timestamptz,
+         null, 'cs_refund_sql', null
+       )`
+    );
+
+    const recordRefund = (status: string, amount = 2500) =>
+      db.query<{ result: Record<string, unknown> }>(
+        `select public.record_provider_refund(
+           'dodo', 'rfnd_1', 'pay_refund_sql', $2, 'USD', $1,
+           'customer request', '2026-01-03T00:00:00Z'::timestamptz,
+           '2026-01-03T00:00:00Z'::timestamptz
+         ) as result`,
+        [status, amount]
+      );
+
+    const partial = await recordRefund('succeeded', 1000);
+    assert.equal(partial.rows[0].result.ok, true);
+    assert.equal(partial.rows[0].result.fullRefund, false);
+
+    let payment = await db.query<{
+      status: string;
+      refund_amount_minor: number;
+      refund_status: string;
+    }>(
+      `select status, refund_amount_minor, refund_status
+         from public.mavly_payments where provider_payment_id = 'pay_refund_sql'`
+    );
+    assert.equal(payment.rows[0].status, 'partially_refunded');
+    assert.equal(Number(payment.rows[0].refund_amount_minor), 1000);
+    assert.equal(payment.rows[0].refund_status, 'processed');
+
+    // A delayed pending delivery must not regress a terminal succeeded refund.
+    await recordRefund('pending', 1000);
+    const refund = await db.query<{ status: string }>(
+      `select status from public.mavly_payment_refunds
+        where provider_refund_id = 'rfnd_1'`
+    );
+    assert.equal(refund.rows[0].status, 'succeeded');
+
+    // A second refund completes the payment without double-counting the first.
+    await db.query(
+      `select public.record_provider_refund(
+         'dodo', 'rfnd_2', 'pay_refund_sql', 1500, 'USD', 'succeeded',
+         null, '2026-01-04T00:00:00Z'::timestamptz,
+         '2026-01-04T00:00:00Z'::timestamptz
+       )`
+    );
+    payment = await db.query(
+      `select status, refund_amount_minor, refund_status
+         from public.mavly_payments where provider_payment_id = 'pay_refund_sql'`
+    );
+    assert.equal(payment.rows[0].status, 'refunded');
+    assert.equal(Number(payment.rows[0].refund_amount_minor), 2500);
+
+    let missingMessage = '';
+    try {
+      await db.query(
+        `select public.record_provider_refund(
+           'dodo', 'rfnd_3', 'pay_missing', 500, 'USD', 'succeeded',
+           null, null, null
+         )`
+      );
+    } catch (error) {
+      missingMessage = error instanceof Error ? error.message : String(error);
+    }
+    assert.match(missingMessage, /not recorded yet/);
   } finally {
     await db.close();
   }

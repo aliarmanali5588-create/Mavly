@@ -22,6 +22,7 @@ type CheckoutPhase =
   | 'idle'
   | 'processing'
   | 'redirecting'
+  | 'confirming'
   | 'success'
   | 'failed'
   | 'cancelled';
@@ -54,9 +55,13 @@ const PHASE_COPY: Record<Exclude<CheckoutPhase, 'idle'>, { heading: string; deta
     heading: 'Redirecting to payment...',
     detail: 'Opening the secure Dodo Payments checkout page.',
   },
+  confirming: {
+    heading: 'Confirming payment...',
+    detail: 'Waiting for the payment provider to confirm your purchase. Your plan updates as soon as it is verified.',
+  },
   success: {
-    heading: 'Payment received',
-    detail: 'Confirming your payment with our provider. Your plan updates as soon as it is verified.',
+    heading: 'Payment confirmed',
+    detail: 'Your plan is active and your credits are available.',
   },
   failed: {
     heading: 'Payment failed',
@@ -79,14 +84,13 @@ export const MavlyCheckoutProvider: React.FC<MavlyCheckoutProviderProps> = ({
   const syncStarted = useRef(false);
 
   // A completed or cancelled checkout returns to the site with a query flag.
-  // This only decides what banner to show; it never grants a plan, and it does
-  // not claim the subscription is active: only a verified provider event can
-  // do that, and the webhook may still be in flight. The banner says the
-  // payment is being confirmed and the plan follows verification.
+  // The success flag never grants a plan and never shows success: it only
+  // starts a verification check with the server. Only a server-reported active
+  // entitlement (backed by a verified provider event) shows success.
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const result = params.get('payment');
-    if (result === 'success') setPhase('success');
+    if (result === 'success') setPhase('confirming');
     else if (result === 'cancelled') setPhase('cancelled');
     else return;
 
@@ -95,24 +99,42 @@ export const MavlyCheckoutProvider: React.FC<MavlyCheckoutProviderProps> = ({
     window.history.replaceState({}, '', url.toString());
   }, []);
 
-  // After a successful checkout, ask the server to verify the purchase with
-  // the provider. The webhook normally applies it already; this closes the gap
-  // if the webhook was lost, so a paying customer is never left on Free.
+  // After checkout returns, ask the server to verify the purchase with the
+  // provider. The webhook normally applies it already; a few short retries
+  // cover a webhook that is still in flight. Only a verified active plan may
+  // move the banner from confirming to success.
   useEffect(() => {
-    if (phase !== 'success' || !accessToken || syncStarted.current) return;
+    if (phase !== 'confirming' || !accessToken || syncStarted.current) return;
     syncStarted.current = true;
+    let cancelled = false;
     void (async () => {
-      try {
-        const result = await syncBilling(accessToken);
-        const status = result.entitlement?.status ?? '';
-        const active = status === 'active' || status === 'trialing';
-        setVerified(active ? 'active' : 'pending');
-        window.dispatchEvent(new CustomEvent('mavly:credits-updated'));
-      } catch {
-        // A failed check never claims success; the banner stays neutral.
-        setVerified('pending');
+      for (let attempt = 0; attempt < 5; attempt += 1) {
+        if (cancelled) return;
+        try {
+          const result = await syncBilling(accessToken);
+          if (cancelled) return;
+          const status = result.entitlement?.status ?? '';
+          const active = status === 'active' || status === 'trialing';
+          if (active) {
+            setVerified('active');
+            setPhase('success');
+            window.dispatchEvent(new CustomEvent('mavly:credits-updated'));
+            return;
+          }
+          // The provider may still be confirming; refresh credits after the
+          // sync so a recovered credit pack balance appears immediately.
+          window.dispatchEvent(new CustomEvent('mavly:credits-updated'));
+        } catch {
+          // A failed check never claims success.
+        }
+        await new Promise((resolve) => window.setTimeout(resolve, 3000));
       }
+      if (!cancelled) setVerified('pending');
     })();
+    return () => {
+      cancelled = true;
+      syncStarted.current = false;
+    };
   }, [phase, accessToken]);
 
   const dismiss = useCallback(() => {
@@ -160,6 +182,7 @@ export const MavlyCheckoutProvider: React.FC<MavlyCheckoutProviderProps> = ({
   );
 
   const isBusy = phase === 'processing' || phase === 'redirecting';
+  const isWaiting = isBusy || phase === 'confirming';
   const copy = phase === 'idle' ? null : PHASE_COPY[phase];
 
   return (
@@ -183,7 +206,7 @@ export const MavlyCheckoutProvider: React.FC<MavlyCheckoutProviderProps> = ({
                 aria-hidden="true"
                 className="mt-0.5 shrink-0 text-[var(--color-accent)]"
               >
-                {isBusy ? (
+                {isWaiting ? (
                   <Loader2 className="h-4 w-4 animate-spin" strokeWidth={2} />
                 ) : phase === 'success' ? (
                   <CheckCircle2 className="h-4 w-4" strokeWidth={2} />
@@ -200,8 +223,8 @@ export const MavlyCheckoutProvider: React.FC<MavlyCheckoutProviderProps> = ({
                 </p>
                 <p className="mt-0.5 text-[12.5px] leading-relaxed text-[var(--color-text-muted)]">
                   {message ??
-                    (phase === 'success' && verified === 'active'
-                      ? 'Your plan is active and your credits are available.'
+                    (phase === 'confirming' && verified === 'pending'
+                      ? 'Payment is still being confirmed by the provider. Refresh in a moment to see the update.'
                       : copy.detail)}
                 </p>
               </div>

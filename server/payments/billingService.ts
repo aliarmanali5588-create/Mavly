@@ -25,6 +25,8 @@ import {
   purchaseGrantKey,
   subscriptionGrantKey,
 } from '../credits/allowances.ts';
+import Decimal from 'decimal.js';
+import { toDecimal, toLedgerString } from '../credits/creditMath.ts';
 
 /**
  * Applies verified Dodo events to Mavly's billing tables.
@@ -77,6 +79,79 @@ export const HANDLED_PAYMENT_EVENTS = new Set([
   'payment.cancelled',
   'payment.processing',
 ]);
+
+export const HANDLED_REFUND_EVENTS = new Set([
+  'refund.succeeded',
+  'refund.failed',
+]);
+
+/**
+ * Falls back to the event type when a payload omits its status field.
+ *
+ * A verified `payment.succeeded` event is still a success even if the payload
+ * is partial; the old code mapped a missing status to null and closed the
+ * event without granting anything.
+ */
+function resolvePaymentStatus(
+  eventType: string,
+  providerStatus: string | null
+): 'pending' | 'succeeded' | 'failed' | 'cancelled' | null {
+  const mapped = mapDodoPaymentStatus(providerStatus);
+  if (mapped) return mapped;
+  switch (eventType) {
+    case 'payment.succeeded':
+      return 'succeeded';
+    case 'payment.failed':
+      return 'failed';
+    case 'payment.cancelled':
+      return 'cancelled';
+    case 'payment.processing':
+      return 'pending';
+    default:
+      return null;
+  }
+}
+
+function resolveSubscriptionStatus(
+  eventType: string,
+  providerStatus: string | null
+): 'active' | 'trialing' | 'past_due' | 'cancelled' | 'expired' | 'paused' | 'unpaid' | null {
+  const mapped = mapDodoSubscriptionStatus(providerStatus);
+  if (mapped) return mapped;
+  switch (eventType) {
+    case 'subscription.active':
+    case 'subscription.renewed':
+    case 'subscription.unpaused':
+      return 'active';
+    case 'subscription.cancelled':
+      return 'cancelled';
+    case 'subscription.expired':
+    case 'subscription.failed':
+      return 'expired';
+    case 'subscription.on_hold':
+      return 'unpaid';
+    case 'subscription.past_due':
+      return 'past_due';
+    case 'subscription.paused':
+      return 'paused';
+    default:
+      return null;
+  }
+}
+
+function resolveRefundStatus(
+  eventType: string,
+  providerStatus: string | null
+): 'pending' | 'succeeded' | 'failed' | 'cancelled' {
+  const raw = (providerStatus ?? '').trim().toLowerCase();
+  if (raw === 'succeeded' || raw === 'processed') return 'succeeded';
+  if (raw === 'failed') return 'failed';
+  if (raw === 'cancelled' || raw === 'canceled') return 'cancelled';
+  if (raw === 'pending' || raw === 'processing' || raw === 'requested') {
+    return 'pending';
+  }
+  return eventType === 'refund.failed' ? 'failed' : 'succeeded';
+}
 
 export interface DodoEventEnvelope {
   business_id?: string | null;
@@ -240,6 +315,18 @@ export interface BillingCreditEngine {
     | { ok: true; granted: boolean }
     | { ok: false; code: string; message: string }
   >;
+  /** Optional credit reversal, used when a verified refund is applied. */
+  adjust?(input: {
+    userId: string;
+    source: 'subscription' | 'purchased';
+    delta: string;
+    idempotencyKey: string;
+    description: string;
+    metadata?: Record<string, unknown>;
+  }): Promise<
+    | { ok: true; applied: string }
+    | { ok: false; code: string; message: string }
+  >;
 }
 
 export class BillingService {
@@ -391,15 +478,18 @@ export class BillingService {
     try {
       const data = asRecord(event.data);
       const subscriptionEvent = HANDLED_SUBSCRIPTION_EVENTS.has(eventType);
+      const refundEvent = HANDLED_REFUND_EVENTS.has(eventType);
       const paymentEvent = HANDLED_PAYMENT_EVENTS.has(eventType);
 
-      if (!subscriptionEvent && !paymentEvent) {
+      if (!subscriptionEvent && !refundEvent && !paymentEvent) {
         await this.finish(admin, webhookId, null);
         return 'ignored';
       }
 
       if (subscriptionEvent) {
         await this.applySubscriptionEvent(admin, eventType, data, eventTimestamp);
+      } else if (refundEvent) {
+        await this.applyRefundEvent(admin, eventType, data);
       } else if (isCreditPackPayment(data)) {
         // A one-time payment for a credit pack: grants credits, never a plan.
         await this.applyCreditPackPayment(admin, eventType, data);
@@ -454,8 +544,9 @@ export class BillingService {
     const data = asRecord(payload.data);
     const eventAt = asDate(payload.timestamp);
     const subscriptionEvent = HANDLED_SUBSCRIPTION_EVENTS.has(eventType);
+    const refundEvent = HANDLED_REFUND_EVENTS.has(eventType);
     const paymentEvent = HANDLED_PAYMENT_EVENTS.has(eventType);
-    if (!subscriptionEvent && !paymentEvent) {
+    if (!subscriptionEvent && !refundEvent && !paymentEvent) {
       await this.finish(admin, webhookId, null);
       return false;
     }
@@ -463,6 +554,8 @@ export class BillingService {
     try {
       if (subscriptionEvent) {
         await this.applySubscriptionEvent(admin, eventType, data, eventAt);
+      } else if (refundEvent) {
+        await this.applyRefundEvent(admin, eventType, data);
       } else if (isCreditPackPayment(data)) {
         await this.applyCreditPackPayment(admin, eventType, data);
       } else {
@@ -763,8 +856,8 @@ export class BillingService {
     }
 
     const providerStatus = asString(data.status);
-    const mappedStatus = mapDodoSubscriptionStatus(providerStatus);
-    if (providerStatus && mappedStatus === null) {
+    const mappedStatus = resolveSubscriptionStatus(eventType, providerStatus);
+    if (providerStatus && mapDodoSubscriptionStatus(providerStatus) === null) {
       // An unrecognized provider status must not silently become 'active'.
       this.logger.warn('unmapped subscription status', {
         eventType,
@@ -1131,7 +1224,7 @@ export class BillingService {
     }
 
     const providerStatus = asString(data.status);
-    const mappedStatus = mapDodoPaymentStatus(providerStatus);
+    const mappedStatus = resolvePaymentStatus(eventType, providerStatus);
 
     const purchase = await this.resolvePackPurchase(admin, data);
 
@@ -1301,6 +1394,162 @@ export class BillingService {
     return ledgerGrant.granted;
   }
 
+  /**
+   * Applies a verified refund event: records the refund in the billing ledger,
+   * updates the payment's refund state, and reverses purchased credits for a
+   * refunded credit pack purchase.
+   *
+   * The RPC is keyed by the provider refund id, so a redelivered event can
+   * never record the same refund twice or move a payment twice. A refund that
+   * arrives before its payment event keeps the verified event open so the
+   * retry sweep applies it after the payment is recorded.
+   */
+  private async applyRefundEvent(
+    admin: SupabaseClient,
+    eventType: string,
+    data: Record<string, unknown>
+  ): Promise<void> {
+    const refundId = asString(data.refund_id);
+    const paymentId = asString(data.payment_id);
+    if (!refundId) {
+      throw new Error(`refund event without refund_id (${eventType})`);
+    }
+    if (!paymentId) {
+      throw new Error(`refund event without payment_id (${eventType})`);
+    }
+
+    const status = resolveRefundStatus(eventType, asString(data.status));
+    const amountMinor =
+      asMinor(data.amount) ??
+      asMinor(data.refund_amount) ??
+      asMinor(data.total_amount);
+    if (amountMinor === null || amountMinor <= 0) {
+      throw new Error(`refund event without a valid amount (${eventType})`);
+    }
+
+    const rawCurrency = (asString(data.currency) ?? '').toUpperCase();
+    const currency = rawCurrency === 'INR' || rawCurrency === 'USD'
+      ? rawCurrency
+      : null;
+
+    const { data: result, error } = await admin.rpc('record_provider_refund', {
+      p_provider: 'dodo',
+      p_provider_refund_id: refundId,
+      p_provider_payment_id: paymentId,
+      p_amount_minor: amountMinor,
+      p_currency: currency,
+      p_status: status,
+      p_reason: asString(data.reason) ?? asString(data.reason_message),
+      p_provider_created_at: asDate(data.created_at),
+      p_processed_at: asDate(data.processed_at) ?? new Date().toISOString(),
+    });
+    if (error) {
+      throw new Error(`record_provider_refund failed: ${error.message}`);
+    }
+
+    const row = asRecord(result);
+    if (row.ok !== true) {
+      throw new Error('record_provider_refund returned no success result');
+    }
+
+    this.logger.info('refund recorded', {
+      eventType,
+      refundId,
+      paymentId,
+      status,
+      amountMinor,
+      fullRefund: row.fullRefund === true,
+    });
+
+    if (status !== 'succeeded') return;
+
+    // Only a one-time credit pack payment reverses purchased credits. A
+    // subscription payment has no purchased credits to reverse; its plan
+    // access follows the subscription lifecycle events.
+    const plan = asString(row.plan);
+    const userId = asString(row.userId);
+    const paymentTotal = asMinor(row.amountMinor) ?? 0;
+    const thisRefund = asMinor(row.refundAmountMinor) ?? amountMinor;
+    if (plan || !userId || paymentTotal <= 0) return;
+
+    if (!this.credits.adjust) {
+      this.logger.warn('credit reversal skipped: credit engine has no adjust method', {
+        refundId,
+        paymentId,
+      });
+      return;
+    }
+
+    const { data: txRow, error: txError } = await admin
+      .from('credit_transactions')
+      .select('mavly_credits, credit_source, transaction_type')
+      .eq('idempotency_key', purchaseGrantKey({ paymentId }))
+      .maybeSingle();
+    if (txError) {
+      this.logger.warn('refund reversal could not read the credit grant', {
+        paymentId,
+        message: txError.message,
+      });
+      return;
+    }
+    const tx = asRecord(txRow);
+    if (
+      txRow === null ||
+      asString(tx.credit_source) !== 'purchased' ||
+      asString(tx.transaction_type) !== 'recharge_purchase'
+    ) {
+      // No purchased grant exists for this payment (for example a historical
+      // legacy grant). Recording the refund is still correct.
+      this.logger.warn('refund reversal skipped: no purchased grant found', {
+        refundId,
+        paymentId,
+      });
+      return;
+    }
+
+    const granted = toDecimal(
+      typeof tx.mavly_credits === 'number'
+        ? String(tx.mavly_credits)
+        : (asString(tx.mavly_credits) ?? '0')
+    );
+    const reversal = granted
+      .mul(toDecimal(thisRefund))
+      .div(toDecimal(paymentTotal))
+      .toDecimalPlaces(8, Decimal.ROUND_DOWN);
+    if (reversal.lte(0)) return;
+
+    const adjusted = await this.credits.adjust({
+      userId,
+      source: 'purchased',
+      delta: `-${toLedgerString(reversal)}`,
+      idempotencyKey: `refund:${refundId}`,
+      description: `Refund reversal for credit pack payment ${paymentId}`,
+      metadata: {
+        provider: 'dodo',
+        refundId,
+        paymentId,
+        refundedAmountMinor: thisRefund,
+      },
+    });
+    if (!adjusted.ok) {
+      // The refund itself is already recorded; log the reversal failure for
+      // investigation instead of reopening an event that can never close.
+      this.logger.warn('refund credit reversal failed', {
+        refundId,
+        paymentId,
+        code: adjusted.code,
+        message: adjusted.message,
+      });
+      return;
+    }
+
+    this.logger.info('refund credit reversal applied', {
+      refundId,
+      paymentId,
+      reversed: toLedgerString(reversal),
+    });
+  }
+
   private async applyPaymentEvent(
     admin: SupabaseClient,
     eventType: string,
@@ -1316,8 +1565,8 @@ export class BillingService {
     const planId = resolved.plan;
 
     const providerStatus = asString(data.status);
-    const mappedStatus = mapDodoPaymentStatus(providerStatus);
-    if (providerStatus && mappedStatus === null) {
+    const mappedStatus = resolvePaymentStatus(eventType, providerStatus);
+    if (providerStatus && mapDodoPaymentStatus(providerStatus) === null) {
       this.logger.warn('unmapped payment status', { eventType, providerStatus });
     }
 

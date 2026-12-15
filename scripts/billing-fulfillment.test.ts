@@ -79,6 +79,8 @@ function makeDb(): Db {
     mavly_dodo_customers: [],
     mavly_checkout_sessions: [],
     mavly_credit_pack_purchases: [],
+    mavly_payment_refunds: [],
+    credit_transactions: [],
   };
   const rpcCalls: Array<{ fn: string; args: Row }> = [];
   const failRpc = new Set<string>();
@@ -271,11 +273,17 @@ function makeDb(): Db {
           );
           if (!existing) {
             const row: Row = {
+              id: args.p_provider_payment_id,
               provider_payment_id: args.p_provider_payment_id,
               user_id: args.p_user_id ?? null,
               user_email: args.p_user_email ?? null,
               plan: args.p_plan ?? null,
+              amount_minor: args.p_amount_minor ?? 0,
+              currency: args.p_currency ?? 'USD',
               status: args.p_status ?? 'pending',
+              refund_amount_minor: 0,
+              refund_status: null,
+              refunded_at: null,
               subscription_id: args.p_subscription_id ?? null,
               checkout_session_id: args.p_checkout_session_id ?? null,
             };
@@ -310,6 +318,76 @@ function makeDb(): Db {
             });
           }
           return { data: null, error: null };
+        }
+
+        case 'record_provider_refund': {
+          const payment = tables.mavly_payments.find(
+            (row) => row.provider_payment_id === args.p_provider_payment_id
+          );
+          if (!payment) {
+            return {
+              data: null,
+              error: { message: 'payment is not recorded yet', code: 'P0002' },
+            };
+          }
+          let refund = tables.mavly_payment_refunds.find(
+            (row) => row.provider_refund_id === args.p_provider_refund_id
+          );
+          if (!refund) {
+            refund = {
+              provider_refund_id: args.p_provider_refund_id,
+              payment_id: payment.provider_payment_id,
+              amount_minor: Math.min(
+                Number(args.p_amount_minor),
+                Number(payment.amount_minor ?? args.p_amount_minor)
+              ),
+              currency: args.p_currency ?? payment.currency ?? 'USD',
+              status: args.p_status,
+              reason: args.p_reason ?? null,
+            };
+            tables.mavly_payment_refunds.push(refund);
+          } else {
+            const stored = String(refund.status);
+            if (
+              stored !== 'succeeded' &&
+              stored !== 'processed' &&
+              stored !== 'failed' &&
+              stored !== 'cancelled'
+            ) {
+              refund.status = args.p_status;
+            }
+          }
+          const refundedTotal = tables.mavly_payment_refunds
+            .filter(
+              (row) =>
+                row.payment_id === payment.provider_payment_id &&
+                (row.status === 'succeeded' || row.status === 'processed')
+            )
+            .reduce((sum, row) => sum + Number(row.amount_minor ?? 0), 0);
+          const paymentTotal = Number(payment.amount_minor ?? 0);
+          payment.refund_amount_minor = Math.min(refundedTotal, paymentTotal);
+          payment.refund_status = refundedTotal > 0 ? 'processed' : null;
+          if (refundedTotal > 0) {
+            payment.status =
+              paymentTotal > 0 && refundedTotal >= paymentTotal
+                ? 'refunded'
+                : 'partially_refunded';
+          }
+          return {
+            data: {
+              ok: true,
+              paymentId: payment.provider_payment_id,
+              userId: payment.user_id ?? null,
+              plan: payment.plan ?? null,
+              amountMinor: paymentTotal,
+              refundId: refund.provider_refund_id,
+              refundAmountMinor: refund.amount_minor,
+              refundStatus: refund.status,
+              refundedAmountMinor: payment.refund_amount_minor,
+              fullRefund: paymentTotal > 0 && refundedTotal >= paymentTotal,
+            },
+            error: null,
+          };
         }
 
         case 'grant_pack_credits':
@@ -351,15 +429,36 @@ interface CreditEngineStub extends BillingCreditEngine {
     amount: string;
     idempotencyKey: string;
   }>;
+  adjustments: Array<{
+    source: 'subscription' | 'purchased';
+    userId: string;
+    delta: string;
+    idempotencyKey: string;
+  }>;
   failNext: boolean;
 }
 
 function makeEngine(): CreditEngineStub {
   const grants: CreditEngineStub['grants'] = [];
+  const adjustments: CreditEngineStub['adjustments'] = [];
   const keys = new Set<string>();
   const engine: CreditEngineStub = {
     grants,
+    adjustments,
     failNext: false,
+    async adjust(input) {
+      if (keys.has(input.idempotencyKey)) {
+        return { ok: true, applied: '0' };
+      }
+      keys.add(input.idempotencyKey);
+      adjustments.push({
+        source: input.source,
+        userId: input.userId,
+        delta: input.delta,
+        idempotencyKey: input.idempotencyKey,
+      });
+      return { ok: true, applied: input.delta };
+    },
     async grantSubscriptionCredits(input) {
       if (engine.failNext) {
         return { ok: false, code: 'GRANT_FAILED', message: 'stub grant failure' };
@@ -1110,6 +1209,146 @@ await check('recovery never credits a purchase the provider says failed', async 
   assert.equal(result.packsRecovered, 0, 'nothing may be credited');
   assert.equal(engine.grants.length, 0);
   assert.equal(db.tables.mavly_credit_pack_purchases[0].status, 'failed');
+});
+
+await check('a verified refund records once and reverses purchased pack credits once', async () => {
+  const db = makeDb();
+  const engine = makeEngine();
+  const service = makeService(db, engine);
+  const pack = MAVLY_CREDIT_PACKS.mini;
+
+  db.tables.mavly_credit_pack_purchases.push({
+    id: 'purchase_refund',
+    provider: 'dodo',
+    provider_session_id: 'cs_refund',
+    provider_payment_id: null,
+    mavly_user_id: USER_ID,
+    mavly_user_email: USER_EMAIL,
+    pack_id: 'mini',
+    pack_name: pack.name,
+    credits: pack.credits,
+    amount_minor: pack.priceMinor,
+    currency: 'USD',
+    status: 'created',
+    granted_at: null,
+  });
+
+  await service.handleVerifiedEvent(
+    db.client,
+    {
+      type: 'payment.succeeded',
+      timestamp: '2026-01-02T00:00:00.000Z',
+      data: {
+        payment_id: 'pay_refund',
+        status: 'succeeded',
+        total_amount: pack.priceMinor,
+        currency: 'USD',
+        created_at: '2026-01-02T00:00:00.000Z',
+        checkout_session_id: 'cs_refund',
+        metadata: {
+          mavly_user_id: USER_ID,
+          mavly_purchase_type: 'credit_pack',
+          mavly_credit_pack_id: 'mini',
+        },
+      },
+    },
+    'evt_refund_pay'
+  );
+
+  db.tables.credit_transactions.push({
+    id: 'tx_pay_refund',
+    user_id: USER_ID,
+    idempotency_key: 'buy:pay_refund',
+    transaction_type: 'recharge_purchase',
+    credit_source: 'purchased',
+    mavly_credits: String(pack.credits),
+  });
+
+  const refundEvent = {
+    type: 'refund.succeeded',
+    timestamp: '2026-01-03T00:00:00.000Z',
+    data: {
+      refund_id: 'refund_1',
+      payment_id: 'pay_refund',
+      amount: pack.priceMinor,
+      currency: 'USD',
+      status: 'succeeded',
+      created_at: '2026-01-03T00:00:00.000Z',
+    },
+  };
+
+  const first = await service.handleVerifiedEvent(db.client, refundEvent, 'evt_refund_1');
+  assert.equal(first, 'applied');
+  assert.equal(db.tables.mavly_payment_refunds.length, 1);
+  assert.equal(db.tables.mavly_payment_refunds[0].status, 'succeeded');
+  const payment = db.tables.mavly_payments.find(
+    (row) => row.provider_payment_id === 'pay_refund'
+  );
+  assert.equal(payment?.status, 'refunded');
+  assert.equal(payment?.refund_amount_minor, pack.priceMinor);
+  assert.equal(engine.adjustments.length, 1);
+  assert.equal(engine.adjustments[0].source, 'purchased');
+  assert.equal(engine.adjustments[0].delta, `-${pack.credits}.00000000`);
+  assert.equal(engine.adjustments[0].idempotencyKey, 'refund:refund_1');
+
+  const duplicate = await service.handleVerifiedEvent(db.client, refundEvent, 'evt_refund_1');
+  assert.equal(duplicate, 'duplicate');
+  assert.equal(engine.adjustments.length, 1, 'a duplicate refund never reverses twice');
+});
+
+await check('a refund that arrives before its payment stays open for recovery', async () => {
+  const db = makeDb();
+  const engine = makeEngine();
+  const service = makeService(db, engine);
+
+  const outcome = await service.handleVerifiedEvent(
+    db.client,
+    {
+      type: 'refund.succeeded',
+      timestamp: '2026-01-03T00:00:00.000Z',
+      data: {
+        refund_id: 'refund_early',
+        payment_id: 'pay_not_yet_recorded',
+        amount: 500,
+        currency: 'USD',
+        status: 'succeeded',
+      },
+    },
+    'evt_refund_early'
+  );
+
+  assert.equal(outcome, 'error');
+  assert.equal(db.tables.mavly_payment_provider_events[0].processed_at, null);
+  assert.equal(engine.adjustments.length, 0);
+});
+
+await check('a payment event without a status field still fulfills from its event type', async () => {
+  const db = makeDb();
+  const engine = makeEngine();
+  const service = makeService(db, engine);
+
+  const outcome = await service.handleVerifiedEvent(
+    db.client,
+    {
+      type: 'payment.succeeded',
+      timestamp: '2026-01-02T00:00:00.000Z',
+      data: {
+        payment_id: 'pay_nostatus',
+        total_amount: MAVLY_CREDIT_PACKS.basic.priceMinor,
+        currency: 'USD',
+        metadata: {
+          mavly_user_id: USER_ID,
+          mavly_purchase_type: 'credit_pack',
+          mavly_credit_pack_id: 'basic',
+        },
+      },
+    },
+    'evt_pay_nostatus'
+  );
+
+  assert.equal(outcome, 'applied');
+  assert.equal(engine.grants.length, 1);
+  assert.equal(engine.grants[0].amount, String(MAVLY_CREDIT_PACKS.basic.credits));
 });
 
 if (failures > 0) {
