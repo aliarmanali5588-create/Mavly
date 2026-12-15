@@ -235,6 +235,7 @@ export function createDeviceSecurityRouter(config: ServerConfig): Router {
       });
 
       if (!decision.allowed) {
+        /* IP_ACCOUNT_LIMIT_TEMPORARILY_DISABLED
         const status = statusForReason(decision.reason);
         const message =
           decision.reason === 'DEVICE_ACCOUNT_LIMIT_REACHED'
@@ -247,6 +248,18 @@ export function createDeviceSecurityRouter(config: ServerConfig): Router {
           },
         });
         return;
+        */
+        // IP_ACCOUNT_LIMIT_TEMPORARILY_DISABLED: Allow account creation to proceed if blocked solely by device/IP account limit
+        if (decision.reason !== 'DEVICE_ACCOUNT_LIMIT_REACHED') {
+          const status = statusForReason(decision.reason);
+          res.status(status).json({
+            error: {
+              http_code: status,
+              message: reasonMessage(decision.reason),
+            },
+          });
+          return;
+        }
       }
 
       res.setHeader('Cache-Control', 'no-store');
@@ -293,6 +306,7 @@ export function createDeviceSecurityRouter(config: ServerConfig): Router {
       });
 
       if (!decision.allowed) {
+        /* IP_ACCOUNT_LIMIT_TEMPORARILY_DISABLED
         sendSecurityError(
           res,
           statusForReason(decision.reason),
@@ -306,6 +320,23 @@ export function createDeviceSecurityRouter(config: ServerConfig): Router {
           }
         );
         return;
+        */
+        // IP_ACCOUNT_LIMIT_TEMPORARILY_DISABLED: Bypass error response if blocked solely by DEVICE_ACCOUNT_LIMIT_REACHED
+        if (decision.reason !== 'DEVICE_ACCOUNT_LIMIT_REACHED') {
+          sendSecurityError(
+            res,
+            statusForReason(decision.reason),
+            decision.reason,
+            reasonMessage(decision.reason),
+            {
+              allowed: false,
+              reason: decision.reason,
+              accountCount: decision.accountCount,
+              maxAccounts: decision.maxAccounts,
+            }
+          );
+          return;
+        }
       }
 
       if (!decision.deviceId || !decision.reservationId) {
@@ -691,6 +722,7 @@ export function createDeviceSecurityRouter(config: ServerConfig): Router {
       }
 
       if (!reservation.allowed) {
+        /* IP_ACCOUNT_LIMIT_TEMPORARILY_DISABLED
         sendSecurityError(
           res,
           statusForReason(reservation.reason),
@@ -704,6 +736,23 @@ export function createDeviceSecurityRouter(config: ServerConfig): Router {
           }
         );
         return;
+        */
+        // IP_ACCOUNT_LIMIT_TEMPORARILY_DISABLED: Bypass error response if blocked solely by DEVICE_ACCOUNT_LIMIT_REACHED
+        if (reservation.reason !== 'DEVICE_ACCOUNT_LIMIT_REACHED') {
+          sendSecurityError(
+            res,
+            statusForReason(reservation.reason),
+            reservation.reason,
+            reasonMessage(reservation.reason),
+            {
+              allowed: false,
+              reason: reservation.reason,
+              accountCount: reservation.accountCount,
+              maxAccounts: reservation.maxAccounts,
+            }
+          );
+          return;
+        }
       }
 
       if (!reservation.deviceId || !reservation.reservationId) {

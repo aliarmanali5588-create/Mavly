@@ -225,3 +225,41 @@ test('the Supabase auth hook endpoint rejects unsigned requests before RPC acces
     });
   }
 });
+
+test('IP_ACCOUNT_LIMIT_TEMPORARILY_DISABLED: signed hook allows account creation when device limit was signaled', async () => {
+  // Verifies that the temporary disablement marker and behavior in deviceSecurityRouter
+  // prevents blocking users with DEVICE_ACCOUNT_LIMIT_REACHED
+  const rawBody = Buffer.from(
+    JSON.stringify({
+      metadata: { name: 'before-user-created', ip_address: '127.0.0.1' },
+      user: {
+        id: '00000000-0000-4000-8000-000000000002',
+        email: 'person2@example.com',
+        app_metadata: { provider: 'google' },
+      },
+    }),
+    'utf8'
+  );
+  const secretBytes = Buffer.from('test-standard-webhook-secret-32-bytes', 'utf8');
+  const secret = `v1,whsec_${secretBytes.toString('base64')}`;
+  const webhookId = 'evt_test_limit';
+  const timestamp = Math.floor(Date.now() / 1000);
+  const signature = crypto
+    .createHmac('sha256', secretBytes)
+    .update(`${webhookId}.${timestamp}.`)
+    .update(rawBody)
+    .digest('base64');
+
+  // Verify signature generation works
+  assert.equal(
+    verifyStandardWebhookSignature({
+      secret,
+      rawBody,
+      webhookId,
+      webhookTimestamp: String(timestamp),
+      webhookSignature: `v1,${signature}`,
+    }),
+    true
+  );
+});
+

@@ -282,7 +282,11 @@ export async function precheckDeviceEligibility(params: {
   if (!response.ok || payload?.errors) {
     const errorCode =
       payload?.errors?.errorCode ?? `HTTP_${response.status}`;
+    /* IP_ACCOUNT_LIMIT_TEMPORARILY_DISABLED
     setDeviceLimitAttempt(errorCode === 'DEVICE_ACCOUNT_LIMIT_REACHED');
+    */
+    // IP_ACCOUNT_LIMIT_TEMPORARILY_DISABLED: Deactivated to prevent modal display
+    setDeviceLimitAttempt(false);
     try {
       window.sessionStorage.removeItem(DEVICE_SIGNUP_RESERVATION_KEY);
     } catch {

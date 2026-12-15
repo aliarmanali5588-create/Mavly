@@ -131,6 +131,7 @@ export const AuthCallbackPage: React.FC = () => {
         provider: pendingFlow?.provider ?? null,
         error_code: providerError ?? null,
       });
+      /* IP_ACCOUNT_LIMIT_TEMPORARILY_DISABLED
       if (
         providerErrorDescription?.includes('DEVICE_ACCOUNT_LIMIT_REACHED') ||
         (precheckReachedLimit &&
@@ -140,6 +141,7 @@ export const AuthCallbackPage: React.FC = () => {
         setIsCompleting(false);
         return;
       }
+      */
       fail(describeOAuthError(providerError, providerErrorDescription));
       return;
     }
