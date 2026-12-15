@@ -14,6 +14,7 @@ import {
   fetchAdminPaymentsSummary,
   parseAdminPaymentQuery,
 } from '../payments/paymentsRepository.ts';
+import { BillingService } from '../payments/billingService.ts';
 
 const PAYMENT_ID_PATTERN = /^[A-Za-z0-9_\-:.]{4,200}$/;
 
@@ -52,12 +53,13 @@ function sendPaymentFailure(
 }
 
 /**
- * Admin Payments API (read-only).
+ * Admin Payments API.
  *
  * Every route is mounted behind the same single-admin verification used by the
- * rest of /api/admin. No route creates, captures, refunds or reconciles a
- * payment, and no provider credentials are read here: Dodo Payments is the
- * planned provider and is not integrated yet.
+ * rest of /api/admin. Reads never create, capture or refund a payment. The one
+ * write action, POST /recover, re-applies purchases the provider already
+ * confirms as paid; it is idempotent and grants nothing that is not already
+ * owed.
  */
 export function createAdminPaymentsRouter(config: ServerConfig): Router {
   const router = Router();
@@ -138,8 +140,40 @@ export function createAdminPaymentsRouter(config: ServerConfig): Router {
     }
   });
 
-  router.get('/:paymentId', async (req: AdminRequest, res) => {
+  // Recovery action: re-applies paid-but-unfulfilled purchases. It is
+  // idempotent (every grant is keyed by a provider payment id or a
+  // subscription period), so it is safe to run whenever the ledger looks like
+  // it does not match the provider.
+  router.post('/recover', async (req: AdminRequest, res) => {
     const client = req.mavlyAdminSupabase;
+    if (!client) {
+      sendAdminError(
+        res,
+        503,
+        'SUPABASE_UNCONFIGURED',
+        'Admin payment database access is not configured.'
+      );
+      return;
+    }
+
+    const rawLimit = Number(
+      (req.body as Record<string, unknown> | undefined)?.limit ?? 100
+    );
+    const limit = Number.isFinite(rawLimit)
+      ? Math.min(Math.max(1, Math.round(rawLimit)), 200)
+      : 100;
+
+    try {
+      const billing = new BillingService(config);
+      const result = await billing.recoverUnfulfilledPurchases(client, limit);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ errors: null, data: result });
+    } catch (error) {
+      sendPaymentFailure(res, error, 'recover unfulfilled purchases');
+    }
+  });
+
+  router.get('/:paymentId', async (req: AdminRequest, res) => {    const client = req.mavlyAdminSupabase;
     if (!client) {
       sendAdminError(
         res,

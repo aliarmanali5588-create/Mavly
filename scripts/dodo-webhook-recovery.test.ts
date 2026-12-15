@@ -10,16 +10,18 @@ import { resolveReferralConfig } from '../server/referrals/config.ts';
 /**
  * Webhook recoverability.
  *
- * The router acknowledges a verified event with 200 before the billing update
- * runs. If the apply then fails, the provider will not retry, so the event row
- * is the only record that a paid customer is owed something. These tests pin
- * the two properties that make that safe:
+ * The router applies a verified event before it acknowledges it, so a provider
+ * that receives a 5xx redelivers. Even so, the event row must be the durable
+ * record that a paid customer is owed something, because a redelivery is not
+ * guaranteed. These tests pin the three properties that make that safe:
  *
  *   1. A failed apply leaves the event open (retry_pending), never closed.
  *   2. A redelivery of an open event re-applies it; a closed event is a
  *      genuine duplicate and changes nothing.
+ *   3. The retry sweep replays anything still open.
  *
- * The Supabase client is a hand-written in-memory stub: no network, no secrets.
+ * The Supabase client and the credit engine are hand-written in-memory stubs:
+ * no network, no secrets.
  */
 
 type Row = Record<string, unknown>;
@@ -182,6 +184,47 @@ function makeConfig(): ServerConfig {
   return base;
 }
 
+interface FakeCreditEngine {
+  grants: Array<{ source: 'subscription' | 'purchased'; userId: string; amount: string; idempotencyKey: string }>;
+  failNext: boolean;
+  grantSubscriptionCredits(input: {
+    userId: string;
+    amount: string;
+    idempotencyKey: string;
+  }): Promise<{ ok: true; granted: boolean } | { ok: false; code: string; message: string }>;
+  grantPurchasedCredits(input: {
+    userId: string;
+    amount: string;
+    idempotencyKey: string;
+  }): Promise<{ ok: true; granted: boolean } | { ok: false; code: string; message: string }>;
+}
+
+function makeEngine(): FakeCreditEngine {
+  const engine: FakeCreditEngine = {
+    grants: [],
+    failNext: false,
+    async grantSubscriptionCredits(input) {
+      if (engine.failNext) {
+        return { ok: false, code: 'GRANT_FAILED', message: 'stub grant failure' };
+      }
+      engine.grants.push({ source: 'subscription', ...input });
+      return { ok: true, granted: true };
+    },
+    async grantPurchasedCredits(input) {
+      if (engine.failNext) {
+        return { ok: false, code: 'GRANT_FAILED', message: 'stub grant failure' };
+      }
+      engine.grants.push({ source: 'purchased', ...input });
+      return { ok: true, granted: true };
+    },
+  };
+  return engine;
+}
+
+function makeService(engine: FakeCreditEngine = makeEngine()) {
+  return new BillingService(makeConfig(), { creditEngine: engine });
+}
+
 const subscriptionEvent = {
   type: 'subscription.active',
   timestamp: '2026-12-15T00:00:00.000Z',
@@ -212,7 +255,7 @@ async function check(
 
 await check('a failed apply leaves the event retry_pending, not processed', async () => {
   const stub = makeStub({ failFirstApply: true });
-  const service = new BillingService(makeConfig());
+  const service = makeService();
   const outcome = await service.handleVerifiedEvent(
     stub.client,
     subscriptionEvent,
@@ -231,7 +274,7 @@ await check('a failed apply leaves the event retry_pending, not processed', asyn
 
 await check('a redelivery of the open event re-applies it', async () => {
   const stub = makeStub({ failFirstApply: true });
-  const service = new BillingService(makeConfig());
+  const service = makeService();
 
   await service.handleVerifiedEvent(stub.client, subscriptionEvent, 'evt-1');
   const outcome = await service.handleVerifiedEvent(
@@ -247,7 +290,7 @@ await check('a redelivery of the open event re-applies it', async () => {
 
 await check('a closed event is a duplicate and changes nothing', async () => {
   const stub = makeStub();
-  const service = new BillingService(makeConfig());
+  const service = makeService();
 
   await service.handleVerifiedEvent(stub.client, subscriptionEvent, 'evt-1');
   const before = stub.entitlements.length;
@@ -267,7 +310,7 @@ await check('a closed event is a duplicate and changes nothing', async () => {
 
 await check('the retry sweep recovers an acknowledged but unapplied event', async () => {
   const stub = makeStub({ failFirstApply: true });
-  const service = new BillingService(makeConfig());
+  const service = makeService();
 
   await service.handleVerifiedEvent(stub.client, subscriptionEvent, 'evt-1');
   const pending = await service.listPendingEvents(stub.client, 10);

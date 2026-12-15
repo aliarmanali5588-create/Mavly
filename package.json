@@ -22,6 +22,11 @@
     "test:referral-link": "tsx --test scripts/referral-link.test.ts",
     "test:generation-billing-sql": "tsx --test scripts/generation-billing-sql.test.ts",
     "test:generation-billing": "tsx --test scripts/generation-billing.test.ts",
+    "test:billing-fulfillment": "tsx --test scripts/billing-fulfillment.test.ts",
+    "test:billing-fulfillment-sql": "tsx --test scripts/billing-fulfillment-sql.test.ts",
+    "test:billing-webhook-recovery": "tsx --test scripts/dodo-webhook-recovery.test.ts",
+    "test:billing-routes": "tsx --test scripts/dodo-billing-routes.test.ts",
+    "test:billing-product-ids": "tsx --test scripts/dodo-product-id-env.test.ts",
     "test:vercel-deployments": "tsx --test scripts/vercel-deployments.test.ts",
     "test:cloudflare-dns": "tsx --test scripts/cloudflare-dns.test.ts",
     "test:github-version-control": "tsx --test scripts/github-version-control.test.ts"

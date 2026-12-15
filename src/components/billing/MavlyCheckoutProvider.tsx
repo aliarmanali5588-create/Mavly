@@ -1,10 +1,11 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { AlertCircle, CheckCircle2, Loader2, XCircle } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import {
   BillingApiError,
   createBillingCheckout,
+  syncBilling,
   type MavlyBillingCycle,
   type MavlyPlanId,
 } from '../../services/billingApi';
@@ -74,6 +75,8 @@ export const MavlyCheckoutProvider: React.FC<MavlyCheckoutProviderProps> = ({
   const shouldReduceMotion = useReducedMotion();
   const [phase, setPhase] = useState<CheckoutPhase>('idle');
   const [message, setMessage] = useState<string | null>(null);
+  const [verified, setVerified] = useState<'active' | 'pending' | null>(null);
+  const syncStarted = useRef(false);
 
   // A completed or cancelled checkout returns to the site with a query flag.
   // This only decides what banner to show; it never grants a plan, and it does
@@ -91,6 +94,26 @@ export const MavlyCheckoutProvider: React.FC<MavlyCheckoutProviderProps> = ({
     url.searchParams.delete('payment');
     window.history.replaceState({}, '', url.toString());
   }, []);
+
+  // After a successful checkout, ask the server to verify the purchase with
+  // the provider. The webhook normally applies it already; this closes the gap
+  // if the webhook was lost, so a paying customer is never left on Free.
+  useEffect(() => {
+    if (phase !== 'success' || !accessToken || syncStarted.current) return;
+    syncStarted.current = true;
+    void (async () => {
+      try {
+        const result = await syncBilling(accessToken);
+        const status = result.entitlement?.status ?? '';
+        const active = status === 'active' || status === 'trialing';
+        setVerified(active ? 'active' : 'pending');
+        window.dispatchEvent(new CustomEvent('mavly:credits-updated'));
+      } catch {
+        // A failed check never claims success; the banner stays neutral.
+        setVerified('pending');
+      }
+    })();
+  }, [phase, accessToken]);
 
   const dismiss = useCallback(() => {
     setPhase('idle');
@@ -176,7 +199,10 @@ export const MavlyCheckoutProvider: React.FC<MavlyCheckoutProviderProps> = ({
                   {copy.heading}
                 </p>
                 <p className="mt-0.5 text-[12.5px] leading-relaxed text-[var(--color-text-muted)]">
-                  {message ?? copy.detail}
+                  {message ??
+                    (phase === 'success' && verified === 'active'
+                      ? 'Your plan is active and your credits are available.'
+                      : copy.detail)}
                 </p>
               </div>
 

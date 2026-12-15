@@ -9,12 +9,14 @@ import { BillingService } from './server/payments/billingService.ts';
 import { getSupabaseAdminClient } from './server/supabaseAdmin.ts';
 
 /**
- * Recovers provider events that were acknowledged but never applied.
+ * Recovers provider events that were acknowledged but never applied, and
+ * re-checks charged purchases the provider reports as paid.
  *
- * The webhook returns 200 before the billing update runs, so a crash or a
- * failed apply must not strand a paid customer. This sweep re-applies any
- * event whose row is still open, through the same idempotent path a webhook
- * uses, on a bounded interval.
+ * A webhook is applied before it is acknowledged now, so a crash or a failed
+ * apply returns 5xx and the provider redelivers. This sweep is the safety net:
+ * it re-applies any event whose row is still open through the same idempotent
+ * path a webhook uses, and periodically reconciles open checkouts against the
+ * provider so a purchase stranded by an earlier outage is credited.
  */
 function startBillingEventRetry(config: ReturnType<typeof assertServerConfig>) {
   const { client: adminClient } = getSupabaseAdminClient(config);
@@ -40,6 +42,24 @@ function startBillingEventRetry(config: ReturnType<typeof assertServerConfig>) {
   setTimeout(() => void sweep(), 5_000).unref?.();
   const timer = setInterval(() => void sweep(), 60_000);
   timer.unref?.();
+
+  // Recovery of charged-but-unfulfilled purchases. The webhook now applies
+  // before it acknowledges, but this closes any gap left by an earlier outage
+  // or a lost delivery. It is idempotent, so a repeated run grants nothing
+  // twice. It talks to the provider, so it is slower and much less frequent
+  // than the event sweep.
+  const recover = async () => {
+    try {
+      await billing.recoverUnfulfilledPurchases(adminClient, 25);
+    } catch (err) {
+      console.error('[mavly-server] billing recovery sweep failed', {
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
+  };
+  setTimeout(() => void recover(), 30_000).unref?.();
+  const recoveryTimer = setInterval(() => void recover(), 300_000);
+  recoveryTimer.unref?.();
 }
 
 async function startServer() {

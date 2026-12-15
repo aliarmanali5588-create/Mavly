@@ -149,6 +149,40 @@ export async function fetchBillingSubscription(
   return unwrap<BillingSubscription>(await readPayload(response), response);
 }
 
+export interface BillingSyncResult {
+  subscriptionsChecked: number;
+  subscriptionRepaired: boolean;
+  packsRecovered: number;
+  paymentsChecked: number;
+  errors: string[];
+  entitlement: {
+    plan: string;
+    status: string;
+    currentPeriodEnd: string | null;
+    billingCycle: string | null;
+  };
+  credits: number | null;
+}
+
+/**
+ * Asks the server to verify this user's purchases with the payment provider
+ * and repair anything the webhook has not applied yet.
+ *
+ * Used after a checkout returns, so a lost webhook cannot leave a paying
+ * customer looking at the free plan. The server decides everything; this only
+ * triggers the check and reads back the result.
+ */
+export async function syncBilling(
+  accessToken: string
+): Promise<BillingSyncResult> {
+  const response = await fetch('/api/billing/sync', {
+    method: 'POST',
+    headers: authHeaders(accessToken),
+    cache: 'no-store',
+  });
+  return unwrap<BillingSyncResult>(await readPayload(response), response);
+}
+
 export async function fetchBillingPayments(
   accessToken: string
 ): Promise<BillingPaymentRecord[]> {

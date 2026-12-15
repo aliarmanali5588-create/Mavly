@@ -5,7 +5,7 @@ import { isDodoConfigured, productIdForCycle } from '../config.ts';
 import { verifySupabaseRequestUser } from '../supabaseAdmin.ts';
 import { getSupabaseAdminClient } from '../supabaseAdmin.ts';
 import { DodoClient, DodoApiError, DodoNotConfiguredError } from '../payments/dodoClient.ts';
-import { BillingService, reconcileSubscription } from '../payments/billingService.ts';
+import { BillingService } from '../payments/billingService.ts';
 import { getCreditEngine } from '../credits/creditEngine.ts';
 import { ReferralService } from '../referrals/service.ts';
 import { verifyDodoWebhookRequest } from '../payments/dodoWebhooks.ts';
@@ -30,6 +30,7 @@ import {
  *
  * Route map (mounted at /api/billing):
  *   POST /checkout              create a hosted Dodo checkout for the signed-in user
+ *   POST /sync                  verify and repair this user's purchases
  *   GET  /subscription          current plan, status, renewal date
  *   GET  /payments              the signed-in user's payment history
  *   POST /portal                create a Dodo customer portal session
@@ -264,7 +265,11 @@ export function createBillingRouter(config: ServerConfig): Router {
     let renewalDate = entitlement.currentPeriodEnd;
     if (config.dodo.apiKey && entitlement.subscriptionId) {
       try {
-        const remote = await reconcileSubscription(config, db, entitlement.subscriptionId);
+        const remote = await billing.reconcileSubscription(
+          db,
+          entitlement.subscriptionId,
+          auth.user.id
+        );
         if (remote?.next_billing_date) {
           const parsed = new Date(remote.next_billing_date);
           if (!Number.isNaN(parsed.getTime())) {
@@ -292,6 +297,73 @@ export function createBillingRouter(config: ServerConfig): Router {
         billingConfigured: isDodoConfigured(config.dodo),
       },
     });
+  });
+
+  // -------------------------------------------------------------------------
+  // Provider reconciliation (self-service recovery)
+  // -------------------------------------------------------------------------
+
+  /**
+   * Verifies this user's purchases against Dodo and repairs anything Mavly
+   * missed. Unauthenticated callers cannot reach it, and the user id comes
+   * from the verified access token — never from the body.
+   */
+  router.post('/sync', async (req, res) => {
+    const auth = await verifySupabaseRequestUser(req, config);
+    if (!auth.ok) {
+      sendError(res, auth.status, auth.code, auth.message);
+      return;
+    }
+
+    const { client: adminClient } = getSupabaseAdminClient(config);
+    if (!adminClient) {
+      sendError(
+        res,
+        503,
+        'BILLING_STORAGE_UNAVAILABLE',
+        'Billing storage is not configured.'
+      );
+      return;
+    }
+
+    try {
+      const result = await billing.reconcileUserBilling(
+        adminClient,
+        auth.user.id
+      );
+      const entitlement = await billing.readEntitlement(
+        adminClient,
+        auth.user.id
+      );
+      const ledger = await getCreditEngine(config).readSummary(auth.user.id);
+
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        errors: null,
+        data: {
+          ...result,
+          entitlement: {
+            plan: entitlement.plan,
+            status: entitlement.status,
+            currentPeriodEnd: entitlement.currentPeriodEnd,
+            billingCycle: entitlement.billingCycle,
+          },
+          credits: ledger.ok
+            ? Number(ledger.summary.totalAvailableCredits)
+            : null,
+        },
+      });
+    } catch (err) {
+      console.error('[billing] sync failed', {
+        error: err instanceof Error ? err.message : String(err),
+      });
+      sendError(
+        res,
+        502,
+        'SYNC_FAILED',
+        'Your purchases could not be verified with the payment provider. Please try again.'
+      );
+    }
   });
 
   // -------------------------------------------------------------------------
@@ -338,10 +410,34 @@ export function createBillingRouter(config: ServerConfig): Router {
       .eq('mavly_user_id', auth.user.id)
       .maybeSingle();
 
-    const customerId =
+    let customerId =
       mapping && typeof mapping === 'object'
         ? String((mapping as Record<string, unknown>).provider_customer_id ?? '')
         : '';
+
+    // A webhook that ran before the customer mapping existed still stored the
+    // provider customer id on the subscription/entitlement. Recovering it here
+    // is what makes the portal work instead of returning NO_BILLING_ACCOUNT
+    // for a customer who is clearly paying.
+    if (!customerId) {
+      const { data: subRow } = await db
+        .from('mavly_subscriptions')
+        .select('provider_customer_id')
+        .eq('user_id', auth.user.id)
+        .not('provider_customer_id', 'is', null)
+        .order('created_at', { ascending: false })
+        .limit(1);
+      const fromSubscription = Array.isArray(subRow)
+        ? String((subRow[0] as Record<string, unknown>)?.provider_customer_id ?? '')
+        : '';
+      if (fromSubscription) {
+        customerId = fromSubscription;
+        await db.rpc('link_dodo_customer', {
+          p_user_id: auth.user.id,
+          p_customer_id: customerId,
+        });
+      }
+    }
 
     if (!customerId) {
       sendError(
@@ -420,7 +516,9 @@ export function createBillingRouter(config: ServerConfig): Router {
         idempotencyKey: makeIdempotencyKey('mavly_cancel', [auth.user.id, subscriptionId]),
       });
 
-      await reconcileSubscription(config, db, subscriptionId).catch(() => null);
+      await billing
+        .reconcileSubscription(db, subscriptionId, auth.user.id)
+        .catch(() => null);
 
       res.json({
         errors: null,
@@ -469,23 +567,12 @@ export function createBillingRouter(config: ServerConfig): Router {
       return;
     }
 
-    const productId = config.dodo.productIds[plan];
-    if (!productId) {
-      sendError(
-        res,
-        503,
-        'PLAN_UNAVAILABLE',
-        `${MAVLY_PLANS[plan].name} is not available right now.`
-      );
-      return;
-    }
-
     const { client: adminClient } = getSupabaseAdminClient(config);
     const db = adminClient ?? auth.client;
 
     const { data: subRow } = await db
       .from('mavly_subscriptions')
-      .select('provider_subscription_id, status, plan')
+      .select('provider_subscription_id, status, plan, billing_cycle')
       .eq('user_id', auth.user.id)
       .in('status', ['active', 'trialing'])
       .order('created_at', { ascending: false })
@@ -512,12 +599,29 @@ export function createBillingRouter(config: ServerConfig): Router {
       return;
     }
 
+    // A plan change stays on the customer's current billing cycle. Using the
+    // monthly product for a yearly subscriber silently changed their contract.
+    const currentCycle: MavlyBillingCycle =
+      String(row?.billing_cycle ?? '').toLowerCase() === 'yearly'
+        ? 'yearly'
+        : 'monthly';
+    const cycleProductId = productIdForCycle(config.dodo, plan, currentCycle);
+    if (!cycleProductId) {
+      sendError(
+        res,
+        503,
+        'PLAN_UNAVAILABLE',
+        `${MAVLY_PLANS[plan].name} is not available for ${currentCycle} billing right now.`
+      );
+      return;
+    }
+
     // Proration is decided here, never by the client.
     const currentPlan = String(row?.plan ?? '').toLowerCase();
     const currentMinor = isMavlyPlanId(currentPlan)
-      ? authoritativeAmountMinor(currentPlan, 'monthly')
+      ? authoritativeAmountMinor(currentPlan, currentCycle)
       : 0;
-    const nextMinor = authoritativeAmountMinor(plan, 'monthly');
+    const nextMinor = authoritativeAmountMinor(plan, currentCycle);
     const prorationBillingMode =
       nextMinor >= currentMinor
         ? 'prorated_immediately'
@@ -527,16 +631,21 @@ export function createBillingRouter(config: ServerConfig): Router {
       const dodo = new DodoClient(config.dodo);
       await dodo.changePlan({
         subscriptionId,
-        productId,
+        productId: cycleProductId,
         prorationBillingMode,
         idempotencyKey: makeIdempotencyKey('mavly_change_plan', [
           auth.user.id,
           subscriptionId,
           plan,
+          currentCycle,
         ]),
       });
 
-      await reconcileSubscription(config, db, subscriptionId).catch(() => null);
+      // Reconcile from the provider, not from the stored plan: the stored row
+      // still names the old plan that the customer just left.
+      await billing
+        .reconcileSubscription(db, subscriptionId, auth.user.id)
+        .catch(() => null);
 
       const entitlement = await billing.readEntitlement(db, auth.user.id);
       res.json({
@@ -805,9 +914,10 @@ export function createBillingRouter(config: ServerConfig): Router {
         ? (req.body as Record<string, unknown>)
         : {};
 
-    // Acknowledge immediately; Dodo retries on any non-2xx.
-    res.status(200).json({ received: true });
-
+    // Apply before acknowledging. The old handler replied 200 first, which is
+    // fatal on a serverless platform: the response ends the invocation and the
+    // remaining async work can be frozen, so a paid event was never applied.
+    // The apply path is idempotent, so a provider retry after a 5xx is safe.
     const outcome = await billing.handleVerifiedEvent(
       adminClient,
       {
@@ -822,7 +932,22 @@ export function createBillingRouter(config: ServerConfig): Router {
       String(eventId)
     );
 
-    // The referral engine runs on the same verified event. It is idempotent
+    if (outcome === 'error') {
+      // A non-2xx makes Dodo redeliver, which is exactly what a paid event
+      // whose fulfillment failed needs. The event row stays open, so the
+      // retry sweep applies it even if the redelivery never arrives.
+      console.error('[billing] webhook application failed', { eventId });
+      sendError(
+        res,
+        500,
+        'WEBHOOK_APPLY_FAILED',
+        'The event could not be applied yet. Retry the delivery.'
+      );
+      return;
+    }
+
+    // The referral engine runs on the same verified event, and only after the
+    // billing update succeeded. It is idempotent
     // (`referral:reward:<referred_user_id>`), so a duplicate delivery, a
     // renewal or an upgrade can never create a second reward. Failures here
     // must not turn an acknowledged billing webhook into a retry loop.
@@ -841,11 +966,11 @@ export function createBillingRouter(config: ServerConfig): Router {
       });
     }
 
-    if (outcome === 'error') {
-      console.error('[billing] webhook application failed', { eventId });
-    } else if (outcome !== 'ignored') {
+    if (outcome !== 'ignored') {
       console.log('[billing] webhook outcome', { eventId, outcome });
     }
+
+    res.status(200).json({ received: true, outcome });
   });
 
   return router;

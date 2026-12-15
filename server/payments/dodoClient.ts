@@ -63,12 +63,21 @@ export interface DodoPayment {
   currency: string | null;
   payment_method_type: string | null;
   subscription_id: string | null;
+  /** The checkout session that produced this payment (our purchase key). */
+  checkout_session_id: string | null;
   customer_id: string | null;
   customer_email: string | null;
   created_at: string | null;
   metadata: Record<string, unknown> | null;
   error_code: string | null;
   error_message: string | null;
+}
+
+/** The status of a hosted checkout session. */
+export interface DodoCheckoutStatus {
+  session_id: string | null;
+  payment_id: string | null;
+  payment_status: string | null;
 }
 
 const REQUEST_TIMEOUT_MS = 20000;
@@ -83,6 +92,19 @@ function asString(value: unknown): string | null {
   if (typeof value !== 'string') return null;
   const trimmed = value.trim();
   return trimmed ? trimmed : null;
+}
+
+/** Dodo list endpoints return `{ items: [...] }`, older ones a bare array. */
+function readList(value: unknown): Record<string, unknown>[] {
+  const row = asRecord(value);
+  const items = Array.isArray(value)
+    ? value
+    : Array.isArray(row.items)
+      ? row.items
+      : [];
+  return items
+    .filter((item) => item && typeof item === 'object')
+    .map((item) => item as Record<string, unknown>);
 }
 
 function asNumber(value: unknown): number | null {
@@ -152,6 +174,7 @@ function normalizePayment(raw: unknown): DodoPayment {
       asString(Array.isArray(row.subscription_ids)
         ? row.subscription_ids[0]
         : null),
+    checkout_session_id: asString(row.checkout_session_id),
     customer_id: customer.id,
     customer_email: customer.email,
     created_at: asString(row.created_at),
@@ -347,6 +370,87 @@ export class DodoClient {
       `/payments/${encodeURIComponent(paymentId)}`
     );
     return normalizePayment(payload);
+  }
+
+  /**
+   * Retrieves a hosted checkout session's outcome.
+   *
+   * A purchase row stores the session id returned at creation time, but the
+   * payment id only exists once the customer pays. This call is what lets the
+   * recovery sweep turn an old unfulfilled checkout into the payment that must
+   * be credited.
+   */
+  async getCheckoutSession(sessionId: string): Promise<DodoCheckoutStatus> {
+    const payload = await this.request<unknown>(
+      'GET',
+      `/checkouts/${encodeURIComponent(sessionId)}`
+    );
+    const row = asRecord(payload);
+    return {
+      session_id: asString(row.id) ?? asString(row.session_id),
+      payment_id: asString(row.payment_id),
+      payment_status: asString(row.payment_status),
+    };
+  }
+
+  /** Lists payments for recovery. Filtered by customer when one is known. */
+  async listPayments(input: {
+    customerId?: string | null;
+    productId?: string | null;
+    status?: string | null;
+    pageSize?: number;
+  } = {}): Promise<DodoPayment[]> {
+    const params = new URLSearchParams();
+    if (input.customerId) params.set('customer_id', input.customerId);
+    if (input.productId) params.set('product_id', input.productId);
+    if (input.status) params.set('status', input.status);
+    params.set(
+      'page_size',
+      String(Math.min(Math.max(1, Math.round(input.pageSize ?? 50)), 100))
+    );
+    const payload = await this.request<unknown>(
+      'GET',
+      `/payments?${params.toString()}`
+    );
+    return readList(payload)
+      .map((row) => {
+        try {
+          return normalizePayment(row);
+        } catch {
+          return null;
+        }
+      })
+      .filter((row): row is DodoPayment => row !== null);
+  }
+
+  /** Lists subscriptions for a customer, used to repair a lost activation. */
+  async listSubscriptions(input: {
+    customerId?: string | null;
+    productId?: string | null;
+    status?: string | null;
+    pageSize?: number;
+  } = {}): Promise<DodoSubscription[]> {
+    const params = new URLSearchParams();
+    if (input.customerId) params.set('customer_id', input.customerId);
+    if (input.productId) params.set('product_id', input.productId);
+    if (input.status) params.set('status', input.status);
+    params.set(
+      'page_size',
+      String(Math.min(Math.max(1, Math.round(input.pageSize ?? 20)), 100))
+    );
+    const payload = await this.request<unknown>(
+      'GET',
+      `/subscriptions?${params.toString()}`
+    );
+    return readList(payload)
+      .map((row) => {
+        try {
+          return normalizeSubscription(row);
+        } catch {
+          return null;
+        }
+      })
+      .filter((row): row is DodoSubscription => row !== null);
   }
 
   /**
