@@ -35,6 +35,7 @@ import {
 } from './totalumMessageAdapter';
 import { WorkspaceAgentStatusBar } from './WorkspaceAgentStatusBar';
 import { WorkspaceComposer } from './WorkspaceComposer';
+import { MavlyRunnerPanel } from './MavlyRunnerPanel';
 import { TotalumWaitingExperience } from './TotalumWaitingExperience';
 import { WorkspaceConversation } from './WorkspaceConversation';
 import { WorkspaceDashboardPane } from './WorkspaceDashboardPane';
@@ -167,6 +168,7 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
   );
   const [selectedTier, setSelectedTier] = useState<AgentTier>('auto');
   const [isSendingPrompt, setIsSendingPrompt] = useState(false);
+  const [awaitingRunStart, setAwaitingRunStart] = useState(false);
   const [composerError, setComposerError] = useState<string | null>(null);
   const [livePreviewState, setLivePreviewState] =
     useState<LivePreviewWorkerState>('idle');
@@ -261,6 +263,7 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
 
   const applyBridgeSnapshot = useCallback(
     (snapshot: AgentBridgeSnapshot, opts: { probePreview?: boolean } = {}) => {
+      setAwaitingRunStart(false);
       setLiveSnapshot(snapshot);
       const active = isTotalumRunActive(snapshot.state);
       const buildErr = snapshot.failure || snapshot.errorMessage || null;
@@ -388,6 +391,7 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
 
   // Initialize live project messages and data when liveProjectId changes
   useEffect(() => {
+    setAwaitingRunStart(false);
     if (!isLiveProject || !liveProjectId) {
       setLiveProject(null);
       setMessages(INITIAL_WORKSPACE_MESSAGES);
@@ -462,6 +466,9 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
     if (!isRunActive && sseSessionKey === 0) return;
 
     const applyIncrementalEvent = (ev: AgentBridgeEvent) => {
+      if (ev.type === 'status_change' || ev.type === 'done') {
+        setAwaitingRunStart(false);
+      }
       setLiveSnapshot((prev) => {
         if (!prev) return prev;
         const data = ev.data;
@@ -802,6 +809,7 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
 
     setComposerError(null);
     setIsSendingPrompt(true);
+    setAwaitingRunStart(true);
 
     const pendingId = `pending-user-${Date.now()}`;
     setPendingUserMessages((prev) => [
@@ -842,6 +850,7 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
       }));
       setSseSessionKey((k) => k + 1);
     } catch (err) {
+      setAwaitingRunStart(false);
       setPendingUserMessages((prev) => prev.filter((p) => p.id !== pendingId));
       if (
         err instanceof TotalumApiClientError &&
@@ -883,6 +892,7 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
         liveProjectId,
         billingPause.operationId
       );
+      setAwaitingRunStart(false);
       setLiveSnapshot((prev) =>
         prev
           ? {
@@ -1343,6 +1353,18 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
                 }
               />
             )}
+
+            {/* Optional Mavly Runner mini-game shown only while generation is actively running */}
+            {isLiveProject &&
+              leftView === 'conversation' &&
+              (isSendingPrompt ||
+                awaitingRunStart ||
+                (isTotalumRunActive(liveSnapshot?.state) &&
+                  !liveSnapshot?.failure &&
+                  !liveSnapshot?.errorMessage &&
+                  billingPause?.state !== 'paused_insufficient_credits')) && (
+                <MavlyRunnerPanel />
+              )}
 
             {/* Persistent Bottom AI Composer */}
             <WorkspaceComposer

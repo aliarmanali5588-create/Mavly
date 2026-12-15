@@ -148,7 +148,17 @@
   -ms-user-select: none;
   -webkit-user-drag: none;
   pointer-events: none;
-  transition: filter 200ms ease;
+  transition: filter var(--theme-transition-duration, 700ms) var(--theme-transition-easing, cubic-bezier(0.22, 1, 0.36, 1));
+}
+
+.mavly-crowd-canvas {
+  transition:
+    filter var(--theme-transition-duration, 700ms) var(--theme-transition-easing, cubic-bezier(0.22, 1, 0.36, 1)),
+    opacity var(--theme-transition-duration, 700ms) var(--theme-transition-easing, cubic-bezier(0.22, 1, 0.36, 1));
+}
+
+.mavly-banner-img {
+  transition: filter var(--theme-transition-duration, 700ms) var(--theme-transition-easing, cubic-bezier(0.22, 1, 0.36, 1));
 }
 
 [data-theme="dark"] .mavly-logo-img,
@@ -166,7 +176,9 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .mavly-logo-img {
+  .mavly-logo-img,
+  .mavly-crowd-canvas,
+  .mavly-banner-img {
     transition: none;
   }
 }
@@ -194,7 +206,7 @@
   -ms-user-select: none;
   -webkit-user-drag: none;
   pointer-events: none;
-  transition: filter 200ms ease;
+  transition: filter var(--theme-transition-duration, 700ms) var(--theme-transition-easing, cubic-bezier(0.22, 1, 0.36, 1));
 }
 
 .mavly-underline-link {
@@ -302,5 +314,114 @@
   --an-tool-color-muted: var(--color-text-muted);
 }
 
+/* ==========================================================================
+   Full-Screen Coordinated Theme Transition (Light <-> Dark)
+   ========================================================================== */
 
+:root {
+  --theme-transition-duration: 700ms;
+  --theme-transition-easing: cubic-bezier(0.22, 1, 0.36, 1);
+}
 
+@keyframes mavly-theme-crossfade {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+/* Prevent inner element transitions from lagging behind the View Transition snapshot */
+html.mavly-theme-vt-capture,
+html.mavly-theme-vt-capture *,
+html.mavly-theme-vt-capture *::before,
+html.mavly-theme-vt-capture *::after,
+html.mavly-theme-vt-capture *::placeholder {
+  transition: none !important;
+}
+
+::view-transition {
+  pointer-events: none;
+}
+
+::view-transition-group(root),
+::view-transition-image-pair(root),
+::view-transition-old(root),
+::view-transition-new(root) {
+  pointer-events: none;
+}
+
+::view-transition-image-pair(root) {
+  isolation: isolate;
+}
+
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation-duration: var(--theme-transition-duration);
+  animation-timing-function: var(--theme-transition-easing);
+  mix-blend-mode: normal;
+}
+
+::view-transition-old(root) {
+  animation: none;
+  opacity: 1;
+  z-index: 1;
+}
+
+::view-transition-new(root) {
+  animation: mavly-theme-crossfade var(--theme-transition-duration) var(--theme-transition-easing) both;
+  z-index: 2;
+}
+
+/* Synchronized CSS fallback when View Transitions API is unavailable */
+html.mavly-theme-transitioning,
+html.mavly-theme-transitioning *,
+html.mavly-theme-transitioning *::before,
+html.mavly-theme-transitioning *::after,
+html.mavly-theme-transitioning *::placeholder {
+  transition-property:
+    color,
+    background-color,
+    border-color,
+    text-decoration-color,
+    fill,
+    stroke,
+    outline-color,
+    box-shadow,
+    filter,
+    caret-color !important;
+  transition-duration: var(--theme-transition-duration) !important;
+  transition-timing-function: var(--theme-transition-easing) !important;
+  transition-delay: 0ms !important;
+}
+
+html.mavly-theme-transitioning .mavly-crowd-canvas {
+  transition-property:
+    color,
+    background-color,
+    border-color,
+    box-shadow,
+    filter,
+    opacity !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  ::view-transition-group(root),
+  ::view-transition-old(root),
+  ::view-transition-new(root) {
+    animation: none !important;
+  }
+
+  html.mavly-theme-transitioning,
+  html.mavly-theme-transitioning *,
+  html.mavly-theme-transitioning *::before,
+  html.mavly-theme-transitioning *::after,
+  html.mavly-theme-transitioning *::placeholder {
+    transition-duration: 0ms !important;
+  }
+
+  .footer-brand-logo {
+    transition: none;
+  }
+}
