@@ -46,22 +46,22 @@ test('the invite page rejects malformed, short and long slugs before saving', ()
 
 test('the share URL is rebuilt from the saved origin, never from user input', () => {
   assert.equal(
-    buildReferralPreviewUrl('https://www.mavly.xyz/?ref=saved', 'alice'),
-    'https://www.mavly.xyz/?ref=alice'
+    buildReferralPreviewUrl('https://www.mavly.xyz/signup?ref=saved', 'alice'),
+    'https://www.mavly.xyz/signup?ref=alice'
   );
   // A slug cannot smuggle a different host or extra query parameters.
   assert.equal(
-    buildReferralPreviewUrl('https://www.mavly.xyz/?ref=saved', 'a b&next=evil'),
-    'https://www.mavly.xyz/?ref=a%20b%26next%3Devil'
+    buildReferralPreviewUrl('https://www.mavly.xyz/signup?ref=saved', 'a b&next=evil'),
+    'https://www.mavly.xyz/signup?ref=a%20b%26next%3Devil'
   );
   assert.equal(buildReferralPreviewUrl(null, 'alice'), '');
-  assert.equal(buildReferralPreviewUrl('https://www.mavly.xyz/?ref=saved', ''), '');
+  assert.equal(buildReferralPreviewUrl('https://www.mavly.xyz/signup?ref=saved', ''), '');
   assert.equal(buildReferralPreviewUrl('not a url', 'alice'), '');
 });
 
 test('activity labels never imply credits for a signup alone', () => {
-  assert.equal(referralStatusLabel('pending'), 'Awaiting first payment');
-  assert.equal(referralStatusLabel('qualified'), 'Reward granted');
+  assert.equal(referralStatusLabel('pending'), 'Pending');
+  assert.equal(referralStatusLabel('qualified'), 'Completed');
   assert.equal(referralStatusLabel('reversed'), 'Reversed');
 
   const pending = referralActivityDetail({

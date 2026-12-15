@@ -24,6 +24,7 @@ import {
 } from '../../services/referralsApi';
 import {
   buildReferralPreviewUrl,
+  formatReferralDate,
   referralActivityDetail,
   referralStatusLabel,
   validateReferralDraft,
@@ -48,7 +49,7 @@ const REFERRAL_STAGES = [
     step: '03',
     title: 'Their first paid plan',
     description:
-      'When their first Starter, Pro, Agency or Custom payment is verified, you earn 100 non-expiring credits.',
+      'When their first paid subscription payment is verified by Dodo, you earn 100 permanent credits. The plan price does not change the reward.',
   },
 ] as const;
 
@@ -158,6 +159,10 @@ export const DashboardInvitePage: React.FC = () => {
   const draftError = slugDraft.length > 0 ? draftValidation.message : null;
   const dirty = Boolean(normalizedDraft) && savedSlug !== normalizedDraft;
   const shareUrl = profile?.referralUrl ?? null;
+  const bonusRewards = useMemo(
+    () => (profile?.rewards ?? []).filter((reward) => reward.status === 'granted'),
+    [profile]
+  );
 
   const previewUrl = useMemo(
     () => buildReferralPreviewUrl(profile?.referralUrl ?? null, normalizedDraft),
@@ -355,7 +360,7 @@ export const DashboardInvitePage: React.FC = () => {
             <div className="flex min-w-0 flex-1 items-stretch overflow-hidden rounded-xl border border-[var(--color-border-strong)] bg-[var(--color-background)] focus-within:border-[var(--color-accent)]">
               <span className="flex items-center gap-1 border-r border-[var(--color-divider)] px-3 text-[12.5px] text-[var(--color-text-muted)]">
                 <Link2 className="h-3.5 w-3.5" strokeWidth={1.9} />
-                <span className="hidden sm:inline">/?ref=</span>
+                <span className="hidden sm:inline">/signup?ref=</span>
               </span>
               <input
                 id="referral-slug"
@@ -501,24 +506,24 @@ export const DashboardInvitePage: React.FC = () => {
             icon: MousePointerClick,
           },
           {
-            label: 'Unique visitors',
-            value: stats?.visitors ?? 0,
-            icon: Users,
-          },
-          {
-            label: 'Friends joined',
-            value: stats?.signups ?? 0,
+            label: 'Pending referrals',
+            value: stats?.pending ?? 0,
             icon: UserPlus,
           },
           {
-            label: 'Paid conversions',
+            label: 'Completed referrals',
             value: stats?.qualified ?? 0,
             icon: BadgeCheck,
           },
           {
-            label: 'Credits earned',
+            label: 'Bonus credits earned',
             value: stats?.creditsEarned ?? 0,
             icon: Coins,
+          },
+          {
+            label: 'Friends joined',
+            value: stats?.signups ?? 0,
+            icon: Users,
           },
         ].map((item) => (
           <div
@@ -574,9 +579,60 @@ export const DashboardInvitePage: React.FC = () => {
 
         <p className="mt-3 text-[12.5px] leading-[1.55] text-[var(--color-text-muted)]">
           One reward per referred account. Renewals, upgrades, credit pack
-          purchases and free accounts never qualify. Refunds or chargebacks
-          reverse the reward. Credits never expire.
+          purchases and free accounts never qualify. Referral credits never
+          expire and are kept separate from subscription and purchased credits.
         </p>
+      </motion.section>
+
+      {/* Referral bonus credit history */}
+      <motion.section
+        aria-labelledby="referral-bonus-heading"
+        initial={shouldReduceMotion ? false : { opacity: 0 }}
+        animate={{ opacity: 1 }}
+        transition={{ duration: 0.34, delay: 0.11, ease: easeMinimal }}
+        className="mt-7 overflow-hidden rounded-2xl border border-[var(--color-border)] bg-[var(--color-surface)]"
+      >
+        <div className="border-b border-[var(--color-divider)] px-4 py-4 sm:px-6">
+          <h2
+            id="referral-bonus-heading"
+            className="text-[15.5px] font-semibold tracking-[-0.015em] text-[var(--color-text-primary)]"
+          >
+            Referral bonus transaction history
+          </h2>
+          <p className="mt-1 text-[12.5px] text-[var(--color-text-muted)]">
+            Each row is a permanent 100-credit reward recorded in your credit
+            ledger. Pending referrals do not appear here.
+          </p>
+        </div>
+
+        {bonusRewards.length === 0 ? (
+          <div className="px-6 py-8 text-center text-[13.5px] text-[var(--color-text-muted)]">
+            No referral bonus credits recorded yet.
+          </div>
+        ) : (
+          <ul className="divide-y divide-[var(--color-divider)]">
+            {bonusRewards.map((reward) => (
+              <li
+                key={reward.id}
+                className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5 sm:px-6"
+              >
+                <div className="min-w-0">
+                  <p className="truncate text-[13.5px] font-medium text-[var(--color-text-primary)]">
+                    {reward.referredEmailMasked ?? 'Referred account'}
+                  </p>
+                  <p className="mt-0.5 text-[12px] text-[var(--color-text-muted)]">
+                    Referral bonus · never expires ·{' '}
+                    {formatReferralDate(reward.grantedAt)}
+                  </p>
+                </div>
+                <span className="inline-flex items-center gap-1 text-[12.5px] font-medium text-[var(--color-accent)] tabular-nums">
+                  <Coins className="h-3.5 w-3.5" strokeWidth={2} />
+                  +{reward.credits}
+                </span>
+              </li>
+            ))}
+          </ul>
+        )}
       </motion.section>
 
       {/* Activity */}

@@ -132,9 +132,14 @@ export const DashboardCreditsPage: React.FC<DashboardCreditsPageProps> = ({
     () =>
       transactions
         .filter((tx) =>
-          [...USAGE_TYPES, 'subscription_grant', 'recharge_purchase', 'refund', 'adjustment'].includes(
-            tx.transaction_type
-          )
+          [
+            ...USAGE_TYPES,
+            'subscription_grant',
+            'recharge_purchase',
+            'refund',
+            'adjustment',
+            'referral_reward',
+          ].includes(tx.transaction_type)
         )
         .map((tx) => {
           const amount = Number(tx.mavly_credits);
@@ -175,6 +180,18 @@ export const DashboardCreditsPage: React.FC<DashboardCreditsPageProps> = ({
   const renewalLabel = summary?.currentPeriodEnd
     ? formatDate(summary.currentPeriodEnd)
     : null;
+  const cycleLabel = summary?.billingCycle
+    ? summary.billingCycle === 'yearly'
+      ? 'Yearly (monthly credits)'
+      : 'Monthly'
+    : 'No billing cycle';
+  const nextAllocationLabel = formatDate(
+    summary?.nextCreditAllocationAt ?? null
+  );
+  const nextBillingLabel = formatDate(summary?.nextBillingDate ?? null);
+  const subscriptionEndLabel = formatDate(
+    summary?.subscriptionEndDate ?? summary?.currentPeriodEnd ?? null
+  );
 
   return (
     <div className="mx-auto w-full max-w-[1120px] px-4 pb-14 pt-6 sm:px-8 sm:pb-16 sm:pt-10">
@@ -290,7 +307,7 @@ export const DashboardCreditsPage: React.FC<DashboardCreditsPageProps> = ({
                     <span className="font-medium text-[var(--color-text-secondary)]">
                       {planLabel}
                     </span>{' '}
-                    · {statusLabel}
+                    · {statusLabel} · {cycleLabel}
                     {renewalLabel ? ` · renews ${renewalLabel}` : ''}
                   </p>
                 </div>
@@ -309,6 +326,33 @@ export const DashboardCreditsPage: React.FC<DashboardCreditsPageProps> = ({
                   {summary?.pendingSettlement
                     ? 'A settlement is pending confirmation'
                     : bucketLabel}
+                </p>
+              </div>
+            </div>
+
+            <div className="mt-5 grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+              <div className="rounded-xl border border-[var(--color-border)] bg-[var(--color-surface-elevated)] px-3.5 py-2.5">
+                <p className="text-[10.5px] font-medium uppercase tracking-[0.06em] text-[var(--color-text-muted)]">
+                  Next credit allocation
+                </p>
+                <p className="mt-0.5 text-[12.5px] font-medium text-[var(--color-text-primary)]">
+                  {nextAllocationLabel}
+                </p>
+              </div>
+              <div className="rounded-xl border border-[var(--color-border)] bg-[var(--color-surface-elevated)] px-3.5 py-2.5">
+                <p className="text-[10.5px] font-medium uppercase tracking-[0.06em] text-[var(--color-text-muted)]">
+                  Next billing date
+                </p>
+                <p className="mt-0.5 text-[12.5px] font-medium text-[var(--color-text-primary)]">
+                  {nextBillingLabel}
+                </p>
+              </div>
+              <div className="rounded-xl border border-[var(--color-border)] bg-[var(--color-surface-elevated)] px-3.5 py-2.5">
+                <p className="text-[10.5px] font-medium uppercase tracking-[0.06em] text-[var(--color-text-muted)]">
+                  Subscription ends
+                </p>
+                <p className="mt-0.5 text-[12.5px] font-medium text-[var(--color-text-primary)]">
+                  {subscriptionEndLabel}
                 </p>
               </div>
             </div>

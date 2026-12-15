@@ -5,10 +5,16 @@ import { useAuth } from '../../context/AuthContext';
 import {
   BillingApiError,
   createBillingCheckout,
+  fetchCreditState,
   syncBilling,
   type MavlyBillingCycle,
   type MavlyPlanId,
 } from '../../services/billingApi';
+import {
+  createCheckoutRef,
+  readResumePurchaseContext,
+  storePendingCreditPurchase,
+} from '../../lib/creditPurchaseContext';
 
 /**
  * Checkout state machine for the pricing page.
@@ -156,9 +162,36 @@ export const MavlyCheckoutProvider: React.FC<MavlyCheckoutProviderProps> = ({
 
       void (async () => {
         try {
+          const resume = readResumePurchaseContext();
+          let balanceBefore: number | null = null;
+          if (resume) {
+            try {
+              const state = await fetchCreditState(accessToken);
+              balanceBefore = Number(state.balance);
+            } catch {
+              balanceBefore = null;
+            }
+          }
+          const checkoutRef = resume ? createCheckoutRef() : undefined;
+          if (resume && checkoutRef) {
+            storePendingCreditPurchase({
+              resumeJob: resume.resumeJob,
+              project: resume.project,
+              checkoutRef,
+              startedAt: Date.now(),
+              balanceBefore,
+            });
+          }
           const checkout = await createBillingCheckout(accessToken, {
             plan,
             cycle,
+            returnContext: resume
+              ? {
+                  resumeJob: resume.resumeJob,
+                  project: resume.project,
+                  checkoutRef,
+                }
+              : undefined,
           });
           setPhase('redirecting');
           // The hosted URL comes from the server; the browser never builds it.

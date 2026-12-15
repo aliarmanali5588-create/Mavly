@@ -280,6 +280,8 @@ export class DodoClient {
     metadata: Record<string, unknown>;
     /** Stable per checkout attempt, so retries cannot open two sessions. */
     idempotencyKey: string;
+    /** Optional server-validated return URL preserving job context. */
+    returnUrl?: string;
   }): Promise<DodoCheckoutSession> {
     const body = {
       product_cart: [{ product_id: input.productId, quantity: 1 }],
@@ -288,7 +290,7 @@ export class DodoClient {
         ...(input.customerName ? { name: input.customerName } : {}),
       },
       metadata: input.metadata,
-      return_url: this.config.successUrl,
+      return_url: input.returnUrl ?? this.config.successUrl,
       cancel_url: this.config.cancelUrl,
     };
 
@@ -325,6 +327,8 @@ export class DodoClient {
     customerName?: string | null;
     metadata: Record<string, unknown>;
     idempotencyKey: string;
+    /** Optional server-validated return URL preserving job context. */
+    returnUrl?: string;
   }): Promise<DodoCheckoutSession> {
     const body = {
       product_cart: [{ product_id: input.productId, quantity: 1 }],
@@ -333,7 +337,7 @@ export class DodoClient {
         ...(input.customerName ? { name: input.customerName } : {}),
       },
       metadata: input.metadata,
-      return_url: this.config.successUrl,
+      return_url: input.returnUrl ?? this.config.successUrl,
       cancel_url: this.config.cancelUrl,
     };
 

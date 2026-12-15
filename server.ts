@@ -6,6 +6,7 @@ import { createApiApp } from './server/app.ts';
 import { getCreditEngine } from './server/credits/creditEngine.ts';
 import { startGenerationReconciler } from './server/credits/generationReconciler.ts';
 import { BillingService } from './server/payments/billingService.ts';
+import { runSubscriptionLifecycleSweep } from './server/notifications/subscriptionLifecycle.ts';
 import { getSupabaseAdminClient } from './server/supabaseAdmin.ts';
 
 /**
@@ -18,6 +19,33 @@ import { getSupabaseAdminClient } from './server/supabaseAdmin.ts';
  * path a webhook uses, and periodically reconciles open checkouts against the
  * provider so a purchase stranded by an earlier outage is credited.
  */
+function startSubscriptionLifecycle(config: ReturnType<typeof assertServerConfig>) {
+  const { client: adminClient } = getSupabaseAdminClient(config);
+  if (!adminClient) {
+    console.warn(
+      '[mavly-server] NOTICE: subscription lifecycle sweep is disabled; the service-role client is unavailable.'
+    );
+    return;
+  }
+
+  const sweep = async () => {
+    try {
+      const result = await runSubscriptionLifecycleSweep(adminClient, { limit: 100 });
+      if (result.remindersCreated > 0 || result.allocatedCycles > 0 || result.expiredEntitlements > 0) {
+        console.log('[mavly-server] subscription lifecycle sweep', result);
+      }
+    } catch (err) {
+      console.error('[mavly-server] subscription lifecycle sweep failed', {
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
+  };
+
+  setTimeout(() => void sweep(), 15_000).unref?.();
+  const timer = setInterval(() => void sweep(), 15 * 60_000);
+  timer.unref?.();
+}
+
 function startBillingEventRetry(config: ReturnType<typeof assertServerConfig>) {
   const { client: adminClient } = getSupabaseAdminClient(config);
   if (!adminClient) {
@@ -75,6 +103,7 @@ async function startServer() {
   }
 
   startBillingEventRetry(config);
+  startSubscriptionLifecycle(config);
 
   if (!config.isProd) {
     const { createServer: createViteServer } = await import('vite');

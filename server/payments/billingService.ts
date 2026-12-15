@@ -20,6 +20,7 @@ import {
   type MavlyCreditPackId,
 } from './creditPacks.ts';
 import { getCreditEngine } from '../credits/creditEngine.ts';
+import { ReferralService } from '../referrals/service.ts';
 import {
   monthlyCreditsForPlan,
   purchaseGrantKey,
@@ -291,6 +292,12 @@ export interface BillingServiceOptions {
    * be exercised without a service-role database, exactly like dodoClient.
    */
   creditEngine?: BillingCreditEngine;
+  /**
+   * Referral fulfillment runs inside the same event lifecycle, after billing
+   * succeeds. An operational referral failure keeps the event open so the
+   * verified payment cannot lose its one-time referral reward.
+   */
+  referralService?: ReferralService;
 }
 
 /** The subset of the credit engine billing needs. */
@@ -334,6 +341,7 @@ export class BillingService {
   private readonly logger: BillingLogger;
   private readonly dodo: DodoClient | null;
   private readonly credits: BillingCreditEngine;
+  private readonly referrals: ReferralService;
 
   constructor(config: ServerConfig, options: BillingServiceOptions = {}) {
     this.config = config;
@@ -342,6 +350,23 @@ export class BillingService {
       options.dodoClient ??
       (config.dodo.apiKey ? new DodoClient(config.dodo) : null);
     this.credits = options.creditEngine ?? getCreditEngine(config);
+    this.referrals =
+      options.referralService ??
+      new ReferralService(config.referrals, config.hmacSecret);
+  }
+
+  /**
+   * Runs the referral engine after a verified billing event was applied.
+   * Only a successful payment can qualify. Throwing keeps the provider event
+   * open (processed_at NULL) so the idempotent retry sweep can finish it.
+   */
+  private async applyReferralEvent(
+    admin: SupabaseClient,
+    eventType: string,
+    data: Record<string, unknown>
+  ): Promise<void> {
+    if (!this.referrals.enabled || eventType !== 'payment.succeeded') return;
+    await this.referrals.handleProviderEvent(admin, eventType, data);
   }
 
   /** The customer-facing plan state, read from the entitlement row. */
@@ -497,6 +522,10 @@ export class BillingService {
         await this.applyPaymentEvent(admin, eventType, data);
       }
 
+      // The one-time referral reward commits only after billing succeeded.
+      // A failure keeps the event open for an idempotent retry.
+      await this.applyReferralEvent(admin, eventType, data);
+
       await this.finish(admin, webhookId, null);
       return 'applied';
     } catch (err) {
@@ -561,6 +590,7 @@ export class BillingService {
       } else {
         await this.applyPaymentEvent(admin, eventType, data);
       }
+      await this.applyReferralEvent(admin, eventType, data);
       await this.finish(admin, webhookId, null);
       this.logger.info('pending event recovered', { webhookId, eventType });
       return true;

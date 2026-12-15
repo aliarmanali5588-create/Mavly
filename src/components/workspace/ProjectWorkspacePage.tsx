@@ -14,6 +14,7 @@ import {
   getTotalumProject,
   rollbackTotalumDeployment,
   startTotalumAgent,
+  stopTotalumAgentJob,
   subscribeTotalumAgentEvents,
   TotalumApiClientError,
   type AgentBridgeEvent,
@@ -47,6 +48,7 @@ import {
 } from './WorkspacePreviewPane';
 import { WorkspaceStylePanel } from './WorkspaceStylePanel';
 import { PlatformAnnouncementBanner } from '../announcements/PlatformAnnouncementBanner';
+import { CreditExhaustionModal } from '../billing/CreditExhaustionModal';
 import type { LiveBuildTimelineState } from './TotalumBuildTimelineCard';
 import {
   COLOR_PALETTE_PRESETS,
@@ -118,11 +120,13 @@ function isDeployStatusActive(status: string): boolean {
 interface ProjectWorkspacePageProps {
   onNavigate: (path: string) => void;
   liveProjectId?: string | null;
+  resumeJobId?: string | null;
 }
 
 export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
   onNavigate,
   liveProjectId = null,
+  resumeJobId = null,
 }) => {
   const shouldReduceMotion = useReducedMotion();
   const { accessToken, isLoading: isAuthLoading } = useAuth();
@@ -177,6 +181,9 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
   const [pendingUserMessages, setPendingUserMessages] = useState<
     Array<{ id: string; content: string; attachmentNames?: string[] }>
   >([]);
+  const [isStoppingWork, setIsStoppingWork] = useState(false);
+  const [stopWorkError, setStopWorkError] = useState<string | null>(null);
+  const resumeAttemptedRef = useRef(false);
 
   const [timelineState, setTimelineState] = useState<LiveBuildTimelineState>({
     status: 'queued',
@@ -851,6 +858,138 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
     }
   };
 
+  const billingPause = liveSnapshot?.billingPause;
+  const showCreditExhaustionModal =
+    Boolean(isLiveProject && liveProjectId) &&
+    billingPause?.state === 'paused_insufficient_credits';
+
+  const handleBuyCredits = () => {
+    const jobId = billingPause?.jobId ?? resumeJobId;
+    if (!jobId || !liveProjectId) return;
+    onNavigate(
+      `/dashboard/pricing?resumeJob=${encodeURIComponent(
+        jobId
+      )}&project=${encodeURIComponent(liveProjectId)}`
+    );
+  };
+
+  const handleStopWork = async () => {
+    if (!accessToken || !liveProjectId || !billingPause) return;
+    setIsStoppingWork(true);
+    setStopWorkError(null);
+    try {
+      await stopTotalumAgentJob(
+        accessToken,
+        liveProjectId,
+        billingPause.operationId
+      );
+      setLiveSnapshot((prev) =>
+        prev
+          ? {
+              ...prev,
+              state: 'cancelled',
+              stage: 'cancelled',
+              errorMessage: null,
+              failure: null,
+              billingPause: {
+                ...billingPause,
+                state: 'cancelled',
+                cancelledAt: new Date().toISOString(),
+              },
+            }
+          : prev
+      );
+      setTimelineState((prev) => ({
+        ...prev,
+        status: 'cancelled',
+        stage: 'cancelled',
+        buildError: null,
+        message: 'Stopped. Your files and conversation are saved.',
+        isPolling: false,
+      }));
+      setPendingUserMessages([]);
+      setComposerError(null);
+    } catch (err) {
+      setStopWorkError(
+        err instanceof Error
+          ? err.message
+          : 'Unable to stop the job. Please try again.'
+      );
+    } finally {
+      setIsStoppingWork(false);
+    }
+  };
+
+  // Resume Work from the credit purchase page arrives with resumeJob. The
+  // server validates the saved checkpoint and available credits atomically.
+  useEffect(() => {
+    if (
+      !isLiveProject ||
+      !liveProjectId ||
+      !accessToken ||
+      !resumeJobId ||
+      resumeAttemptedRef.current
+    ) {
+      return;
+    }
+    resumeAttemptedRef.current = true;
+    let cancelled = false;
+    setIsSendingPrompt(true);
+    setComposerError(null);
+    void (async () => {
+      try {
+        const started = await startTotalumAgent(accessToken, liveProjectId, {
+          prompt: '',
+          tier: selectedTier,
+          mode: 'agent',
+          operationId: resumeJobId,
+          resume: true,
+        });
+        if (cancelled) return;
+        pollingStartRef.current = Date.now();
+        setTimelineState((prev) => ({
+          ...prev,
+          status: started.status || 'resume_pending',
+          stage: 'starting',
+          buildError: null,
+          isPolling: true,
+          pollingTimedOut: false,
+          pollError: null,
+        }));
+        setSseSessionKey((k) => k + 1);
+        void syncLiveProjectData({ probePreview: true });
+      } catch (err) {
+        resumeAttemptedRef.current = false;
+        if (cancelled) return;
+        if (
+          err instanceof TotalumApiClientError &&
+          err.errorCode === 'INSUFFICIENT_CREDITS'
+        ) {
+          // Keep the saved checkpoint visible and show the out-of-credits modal.
+          void syncLiveProjectData();
+        } else {
+          setComposerError(
+            err instanceof Error
+              ? err.message
+              : 'Unable to resume the saved job. Please try again.'
+          );
+        }
+      } finally {
+        if (!cancelled) setIsSendingPrompt(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    accessToken,
+    isLiveProject,
+    liveProjectId,
+    resumeJobId,
+    selectedTier,
+    syncLiveProjectData,
+  ]);
+
   const handleTriggerDeploy = async (confirmDestructive = false) => {
     if (!isLiveProject || !liveProjectId || !accessToken) return;
 
@@ -1296,6 +1435,15 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
           </motion.div>
         </main>
       </div>
+
+      <CreditExhaustionModal
+        open={showCreditExhaustionModal}
+        availableCredits={billingPause?.availableCredits ?? '0'}
+        isStopping={isStoppingWork}
+        stopError={stopWorkError}
+        onBuyCredits={handleBuyCredits}
+        onStopWork={() => void handleStopWork()}
+      />
     </div>
   );
 };

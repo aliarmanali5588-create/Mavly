@@ -37,6 +37,19 @@ export interface AgentBridgeSnapshot {
   errorMessage: string | null;
   previewUrl: string | null;
   updatedAt: string;
+  billingPause?: {
+    jobId: string;
+    operationId: string;
+    state: 'paused_insufficient_credits' | 'resume_pending' | 'cancelled';
+    availableCredits: string;
+    requiredCredits?: string;
+    reason: string;
+    checkpointedAt: string | null;
+    pausedAt?: string | null;
+    cancelledAt?: string | null;
+    hasCheckpoint: boolean;
+    checkpoint?: Record<string, unknown>;
+  };
 }
 
 export type AgentBridgeEventType =

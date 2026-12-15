@@ -17,6 +17,15 @@ export interface ReferralActivityItem {
   credits: number;
 }
 
+export interface ReferralReward {
+  id: string;
+  credits: number;
+  status: string;
+  grantedAt: string | null;
+  paymentId: string | null;
+  referredEmailMasked: string | null;
+}
+
 export interface ReferralStats {
   clicks: number;
   /** Distinct non-bot visitors behind those clicks. */
@@ -40,6 +49,7 @@ export interface ReferralProfile {
   createdAt: string;
   stats: ReferralStats;
   activity: ReferralActivityItem[];
+  rewards: ReferralReward[];
 }
 
 export interface SavedReferralLink {

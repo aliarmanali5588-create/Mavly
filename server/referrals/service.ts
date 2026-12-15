@@ -51,6 +51,14 @@ export interface ReferralMe {
     reversedAt: string | null;
     credits: number;
   }>;
+  rewards: Array<{
+    id: string;
+    credits: number;
+    status: string;
+    grantedAt: string | null;
+    paymentId: string | null;
+    referredEmailMasked: string | null;
+  }>;
 }
 
 export type ServiceResult<T> =
@@ -196,6 +204,19 @@ export class ReferralService {
           })
           .filter((entry): entry is NonNullable<typeof entry> => entry !== null)
       : [];
+    const rewards = Array.isArray(row.rewards)
+      ? row.rewards.map((entry) => {
+          const item = asRecord(entry);
+          return {
+            id: asString(item.id) ?? '',
+            credits: readNumber(item.credits),
+            status: asString(item.status) ?? 'granted',
+            grantedAt: asString(item.grantedAt),
+            paymentId: asString(item.paymentId),
+            referredEmailMasked: asString(item.referredEmailMasked),
+          };
+        })
+      : [];
 
     return {
       ok: true,
@@ -219,6 +240,7 @@ export class ReferralService {
           creditsEarned: readNumber(stats.creditsEarned),
         },
         activity,
+        rewards,
       },
     };
   }
@@ -457,9 +479,13 @@ export class ReferralService {
   /**
    * Applies a verified Dodo webhook to the referral engine.
    *
-   * Qualification only ever creates a reward for the first successful
-   * subscription payment. Refunds and lost disputes append a compensating
-   * ledger row; a won dispute restores it. All of it is idempotent in SQL.
+   * Only payment.succeeded can qualify. The SQL award function checks the
+   * stored payment row, so a credit pack, pending, failed or cancelled payment
+   * never creates a reward. Referral bonuses are permanent: refunds, disputes
+   * and cancellations never reverse them.
+   *
+   * A database failure throws so the caller keeps the provider event open for
+   * an idempotent retry.
    */
   async handleProviderEvent(
     admin: SupabaseClient,
@@ -469,12 +495,18 @@ export class ReferralService {
     if (!this.enabled) return;
 
     const kind = classifyReferralEvent(eventType);
-    if (kind === 'ignore') return;
+    if (kind !== 'qualification') return;
 
     const paymentId = asString(data.payment_id);
-    const subscriptionId = asString(data.subscription_id);
+    if (!paymentId) return;
 
-    const resolved = await this.resolveReferredUser(admin, paymentId, subscriptionId, data);
+    const subscriptionId = asString(data.subscription_id);
+    const resolved = await this.resolveReferredUser(
+      admin,
+      paymentId,
+      subscriptionId,
+      data
+    );
     if (!resolved) {
       console.warn('[referrals] event could not be linked to a referred user', {
         eventType,
@@ -484,95 +516,36 @@ export class ReferralService {
       return;
     }
 
-    if (kind === 'qualification') {
-      if (!paymentId) return;
-      const { data: result, error } = await admin.rpc('referral_award', {
-        p_referred_user_id: resolved.userId,
-        p_provider_payment_id: paymentId,
-        p_credits: this.config.rewardCredits,
+    const { data: result, error } = await admin.rpc('referral_award', {
+      p_referred_user_id: resolved.userId,
+      p_provider_payment_id: paymentId,
+      p_credits: this.config.rewardCredits,
+    });
+    if (error) {
+      console.error('[referrals] award failed', {
+        paymentId,
+        message: error.message,
+        code: error.code,
       });
-      if (error) {
-        console.error('[referrals] award failed', {
-          paymentId,
-          message: error.message,
-          code: error.code,
-        });
-        return;
-      }
-      const row = asRecord(result);
-      if (row.awarded === true) {
-        console.log('[referrals] reward granted', {
-          paymentId,
-          referredUserId: resolved.userId,
-          credits: this.config.rewardCredits,
-        });
-      } else {
-        console.log('[referrals] reward not granted', {
-          paymentId,
-          reason: asString(row.reason),
-        });
-      }
-      return;
+      throw new Error(`referral_award failed: ${error.message}`);
     }
 
-    if (kind === 'dispute_open') {
-      // Hold for review: no balance change, but the event is auditable.
-      const { error } = await admin.from('referral_events').insert({
-        event_type: 'dispute_opened',
-        severity: 'warning',
-        referrer_user_id: resolved.referrerUserId,
-        referred_user_id: resolved.userId,
-        details: {
-          paymentId,
-          subscriptionId,
-          providerEvent: eventType,
-        },
-      });
-      if (error) {
-        console.warn('[referrals] dispute audit failed', {
-          message: error.message,
-        });
-      }
-      return;
-    }
-
-    if (kind === 'refund' || kind === 'dispute_lost') {
-      const { data: result, error } = await admin.rpc(
-        'referral_reverse_reward',
-        {
-          p_referred_user_id: resolved.userId,
-          p_reason: kind === 'refund' ? 'refund' : 'dispute_lost',
-        }
+    const row = asRecord(result);
+    if (row.ok === false) {
+      throw new Error(
+        `referral_award rejected: ${asString(row.error) ?? 'UNKNOWN_ERROR'}`
       );
-      if (error) {
-        console.error('[referrals] reversal failed', {
-          message: error.message,
-          code: error.code,
-        });
-        return;
-      }
-      console.log('[referrals] reward reversal', {
-        userId: resolved.userId,
-        reversed: asRecord(result).reversed === true,
-      });
-      return;
     }
-
-    if (kind === 'dispute_won') {
-      const { data: result, error } = await admin.rpc('referral_restore_reward', {
-        p_referred_user_id: resolved.userId,
-        p_reason: 'dispute_won',
+    if (row.awarded === true) {
+      console.log('[referrals] reward granted', {
+        paymentId,
+        referredUserId: resolved.userId,
+        credits: this.config.rewardCredits,
       });
-      if (error) {
-        console.error('[referrals] restore failed', {
-          message: error.message,
-          code: error.code,
-        });
-        return;
-      }
-      console.log('[referrals] reward restore', {
-        userId: resolved.userId,
-        restored: asRecord(result).restored === true,
+    } else {
+      console.log('[referrals] reward not granted', {
+        paymentId,
+        reason: asString(row.reason),
       });
     }
   }

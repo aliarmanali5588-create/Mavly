@@ -1,6 +1,7 @@
 import React from 'react';
 import { Menu, Plus, X } from 'lucide-react';
 import { MavlyButton } from '../MavlyButton';
+import { DashboardNotificationsBell } from './DashboardNotificationsBell';
 import {
   type AccountProfileState,
   type DashboardRoute,
@@ -117,6 +118,10 @@ export const DashboardTopBar: React.FC<DashboardTopBarProps> = ({
 
         {/* Right: Utility Actions */}
         <div className="flex shrink-0 items-center gap-2.5 sm:gap-3">
+          <DashboardNotificationsBell
+            onNavigateDashboard={onNavigateDashboard}
+          />
+
           {activeRoute !== '/dashboard' && (
             <MavlyButton
               variant="primary"

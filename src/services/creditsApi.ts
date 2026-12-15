@@ -15,7 +15,7 @@ export interface CreditSummary {
   availableSubscriptionCredits: string;
   availableAdminPlanCredits: string;
   availablePurchasedCredits: string;
-  /** Derived referral reward credits inside the purchased bucket (display only). */
+  /** Permanent referral bonus credits in their own non-expiring bucket. */
   referralCredits?: string;
   availableReferralCredits?: string;
   totalAvailableCredits: string;
@@ -25,6 +25,9 @@ export interface CreditSummary {
   billingCycle: string | null;
   currentPeriodStart: string | null;
   currentPeriodEnd: string | null;
+  nextCreditAllocationAt?: string | null;
+  nextBillingDate?: string | null;
+  subscriptionEndDate?: string | null;
   periodAllocatedCredits: string;
   periodUsedCredits: string;
   active: boolean;

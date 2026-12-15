@@ -45,9 +45,8 @@ export interface CreditSummary {
   availableAdminPlanCredits: string;
   availablePurchasedCredits: string;
   /**
-   * Non-expiring referral reward credits. They live inside the purchased
-   * bucket (the existing ledger design) and are reported here for display
-   * only; they are never added to the total a second time.
+   * Permanent referral bonus credits. They live in their own non-expiring
+   * bucket and are included once in totalAvailableCredits.
    */
   referralCredits: string;
   availableReferralCredits: string;
@@ -59,6 +58,9 @@ export interface CreditSummary {
   billingCycle: string | null;
   currentPeriodStart: string | null;
   currentPeriodEnd: string | null;
+  nextCreditAllocationAt: string | null;
+  nextBillingDate: string | null;
+  subscriptionEndDate: string | null;
   /** Authoritative ledger totals for the active billing period. */
   periodAllocatedCredits: string;
   periodUsedCredits: string;
@@ -101,6 +103,14 @@ export interface GenerationOperation {
   failure_code: string | null;
   failure_message: string | null;
   metadata: Record<string, unknown>;
+  checkpoint: Record<string, unknown>;
+  checkpointed_at: string | null;
+  paused_at: string | null;
+  pause_reason: string | null;
+  resumed_at: string | null;
+  cancelled_at: string | null;
+  resume_count: number;
+  available_credits_at_pause: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -170,6 +180,27 @@ function toGenerationOperation(row: unknown): GenerationOperation | null {
       record.metadata && typeof record.metadata === 'object'
         ? (record.metadata as Record<string, unknown>)
         : {},
+    checkpoint:
+      record.checkpoint && typeof record.checkpoint === 'object'
+        ? (record.checkpoint as Record<string, unknown>)
+        : {},
+    checkpointed_at:
+      typeof record.checkpointed_at === 'string'
+        ? record.checkpointed_at
+        : null,
+    paused_at: typeof record.paused_at === 'string' ? record.paused_at : null,
+    pause_reason:
+      typeof record.pause_reason === 'string' ? record.pause_reason : null,
+    resumed_at:
+      typeof record.resumed_at === 'string' ? record.resumed_at : null,
+    cancelled_at:
+      typeof record.cancelled_at === 'string' ? record.cancelled_at : null,
+    resume_count: Number(record.resume_count ?? 0),
+    available_credits_at_pause:
+      record.available_credits_at_pause === null ||
+      record.available_credits_at_pause === undefined
+        ? null
+        : String(record.available_credits_at_pause),
     created_at: String(record.created_at ?? ''),
     updated_at: String(record.updated_at ?? ''),
   };
@@ -203,6 +234,7 @@ interface AccountRow {
   subscriptionCredits: number | string;
   adminPlanCredits: number | string;
   purchasedCredits: number | string;
+  referralCredits: number | string;
   reservedCredits: number | string;
   totalAvailableCredits: number | string;
   currency: string;
@@ -324,12 +356,12 @@ export class CreditEngine {
     }
     const account = data as AccountRow;
 
-    const [entitlementRes, usageRes, pendingRes, referralRes] =
+    const [entitlementRes, usageRes, pendingRes] =
       await Promise.all([
         db
           .from('mavly_billing_entitlements')
           .select(
-            'plan, status, current_period_start, current_period_end, billing_cycle'
+            'plan, status, current_period_start, current_period_end, billing_cycle, next_credit_allocation_at'
           )
           .eq('mavly_user_id', userId)
           .maybeSingle(),
@@ -353,15 +385,6 @@ export class CreditEngine {
           .eq('user_id', userId)
           .eq('transaction_type', 'reservation')
           .eq('status', 'pending'),
-        db
-          .from('credit_transactions')
-          .select('mavly_credits, transaction_type')
-          .eq('user_id', userId)
-          .in('transaction_type', [
-            'referral_reward',
-            'referral_reversal',
-            'referral_restore',
-          ]),
       ]);
 
     const usageRow = usageRes.data as
@@ -382,6 +405,7 @@ export class CreditEngine {
               current_period_start: string | null;
               current_period_end: string | null;
               billing_cycle: string | null;
+              next_credit_allocation_at?: string | null;
             }
           | null);
 
@@ -389,6 +413,25 @@ export class CreditEngine {
     // the current calendar month (UTC). All period figures come from ledger
     // rows inside that window, never from a plan constant.
     const now = new Date();
+    const rawStatus = (entitlement?.status ?? 'none').toLowerCase();
+    const periodEndMs = entitlement?.current_period_end
+      ? Date.parse(entitlement.current_period_end)
+      : NaN;
+    const stillInPaidPeriod =
+      Number.isFinite(periodEndMs) && periodEndMs > now.getTime();
+    const paidAccessActive =
+      rawStatus === 'active' || rawStatus === 'trialing'
+        ? !entitlement?.current_period_end || stillInPaidPeriod
+        : (rawStatus === 'cancelled' || rawStatus === 'past_due') &&
+          stillInPaidPeriod;
+    const effectivePlanName = paidAccessActive
+      ? entitlement?.plan ?? 'Free'
+      : 'Free';
+    const effectiveStatus =
+      !paidAccessActive &&
+      ['active', 'trialing', 'cancelled', 'past_due'].includes(rawStatus)
+        ? 'expired'
+        : rawStatus;
     const monthStart = Date.UTC(
       now.getUTCFullYear(),
       now.getUTCMonth(),
@@ -433,39 +476,33 @@ export class CreditEngine {
       }
     }
 
-    // Consumption is subscription-first, so a reservation reduces the
-    // subscription balance for display purposes before purchased credits.
+    // Consumption order is subscription, admin plan, purchased, referral.
+    // A reservation therefore reduces the earlier buckets first.
     const reserved = toDecimal(account.reservedCredits);
     const subscription = toDecimal(account.subscriptionCredits);
     const adminPlan = toDecimal(account.adminPlanCredits);
     const purchased = toDecimal(account.purchasedCredits);
+    const referralCredits = toDecimal(account.referralCredits ?? 0);
     const availableSubscription = toDecimal(
       Decimal.max(subscription.minus(reserved), 0)
     );
-    const reservedOverflow = toDecimal(
+    const reservedAfterSubscription = toDecimal(
       Decimal.max(reserved.minus(subscription), 0)
     );
     const availableAdminPlan = toDecimal(
-      Decimal.max(adminPlan.minus(reservedOverflow), 0)
+      Decimal.max(adminPlan.minus(reservedAfterSubscription), 0)
     );
-    const purchasedReservedOverflow = toDecimal(
-      Decimal.max(reservedOverflow.minus(adminPlan), 0)
+    const reservedAfterAdmin = toDecimal(
+      Decimal.max(reservedAfterSubscription.minus(adminPlan), 0)
     );
     const availablePurchased = toDecimal(
-      Decimal.max(purchased.minus(purchasedReservedOverflow), 0)
+      Decimal.max(purchased.minus(reservedAfterAdmin), 0)
     );
-
-    // Referral rewards are stored in the purchased bucket. This is a derived
-    // display value from the immutable ledger, never a second balance.
-    const referralBalance = ((referralRes.data ?? []) as Array<{
-      mavly_credits: number | string;
-    }>).reduce(
-      (sum, row) => sum.plus(toDecimal(row.mavly_credits ?? 0)),
-      toDecimal(0)
+    const reservedAfterPurchased = toDecimal(
+      Decimal.max(reservedAfterAdmin.minus(purchased), 0)
     );
-    const referralCredits = toDecimal(Decimal.max(referralBalance, 0));
     const availableReferral = toDecimal(
-      Decimal.max(Decimal.min(referralCredits, availablePurchased), 0)
+      Decimal.max(referralCredits.minus(reservedAfterPurchased), 0)
     );
 
     return {
@@ -483,11 +520,17 @@ export class CreditEngine {
         availableReferralCredits: toLedgerString(availableReferral),
         totalAvailableCredits: toLedgerString(account.totalAvailableCredits),
         currency: account.currency ?? 'CREDITS',
-        planName: entitlement?.plan ?? 'Free',
-        subscriptionStatus: entitlement?.status ?? 'none',
-        billingCycle: entitlement?.billing_cycle ?? null,
+        planName: effectivePlanName,
+        subscriptionStatus: effectiveStatus,
+        billingCycle: paidAccessActive ? entitlement?.billing_cycle ?? null : null,
         currentPeriodStart: periodStart,
         currentPeriodEnd: periodEnd,
+        nextCreditAllocationAt:
+          paidAccessActive
+            ? entitlement?.next_credit_allocation_at ?? null
+            : null,
+        nextBillingDate: paidAccessActive ? periodEnd : null,
+        subscriptionEndDate: entitlement?.current_period_end ?? null,
         periodAllocatedCredits: toLedgerString(periodAllocated),
         periodUsedCredits: toLedgerString(periodUsed),
         latestUsage: usageRow
@@ -1442,6 +1485,214 @@ export class CreditEngine {
     });
     if (error) return null;
     return toGenerationOperation(data);
+  }
+
+  async rememberGenerationPrompt(input: {
+    operationId: string;
+    userId: string;
+    prompt: string;
+  }): Promise<boolean> {
+    const admin = this.admin();
+    if (!admin) return false;
+    const { error } = await admin.rpc('generation_operation_remember_prompt', {
+      p_operation_id: input.operationId,
+      p_user_id: input.userId,
+      p_prompt: input.prompt,
+    });
+    return !error;
+  }
+
+  async saveGenerationCheckpoint(input: {
+    operationId: string;
+    userId: string;
+    checkpoint: Record<string, unknown>;
+  }): Promise<Result<{ operation: GenerationOperation }>> {
+    const admin = this.admin();
+    if (!admin) {
+      return {
+        ok: false,
+        code: 'CREDIT_ENGINE_UNAVAILABLE',
+        message: 'The credit database is not configured.',
+      };
+    }
+    const { data, error } = await admin.rpc('generation_save_checkpoint', {
+      p_operation_id: input.operationId,
+      p_user_id: input.userId,
+      p_checkpoint: input.checkpoint,
+    });
+    const result = (data ?? {}) as {
+      ok?: boolean;
+      error?: string;
+      operation?: unknown;
+    };
+    const operation = toGenerationOperation(result.operation);
+    if (error || result.ok !== true || !operation) {
+      return {
+        ok: false,
+        code: result.error ?? 'CHECKPOINT_FAILED',
+        message: rpcError(error),
+      };
+    }
+    return { ok: true, operation };
+  }
+
+  async pauseGenerationForCredits(input: {
+    operationId: string;
+    userId: string;
+    checkpoint: Record<string, unknown>;
+    reason?: string;
+  }): Promise<
+    Result<{
+      duplicate: boolean;
+      availableCredits: string;
+      operation: GenerationOperation;
+    }>
+  > {
+    const admin = this.admin();
+    if (!admin) {
+      return {
+        ok: false,
+        code: 'CREDIT_ENGINE_UNAVAILABLE',
+        message: 'The credit database is not configured.',
+      };
+    }
+    const { data, error } = await admin.rpc('generation_pause_for_credits', {
+      p_operation_id: input.operationId,
+      p_user_id: input.userId,
+      p_checkpoint: input.checkpoint,
+      p_reason: input.reason ?? 'INSUFFICIENT_CREDITS',
+    });
+    const result = (data ?? {}) as {
+      ok?: boolean;
+      error?: string;
+      duplicate?: boolean;
+      availableCredits?: number | string;
+      operation?: unknown;
+    };
+    const operation = toGenerationOperation(result.operation);
+    if (error || result.ok !== true || !operation) {
+      return {
+        ok: false,
+        code: result.error ?? 'PAUSE_FAILED',
+        message: rpcError(error),
+      };
+    }
+    return {
+      ok: true,
+      duplicate: Boolean(result.duplicate),
+      availableCredits: toLedgerString(result.availableCredits ?? 0),
+      operation,
+    };
+  }
+
+  async prepareGenerationResume(input: {
+    operationId: string;
+    userId: string;
+  }): Promise<
+    Result<{
+      duplicate: boolean;
+      availableCredits: string;
+      operation: GenerationOperation;
+    }>
+  > {
+    const admin = this.admin();
+    if (!admin) {
+      return {
+        ok: false,
+        code: 'CREDIT_ENGINE_UNAVAILABLE',
+        message: 'The credit database is not configured.',
+      };
+    }
+    const { data, error } = await admin.rpc('generation_prepare_resume', {
+      p_operation_id: input.operationId,
+      p_user_id: input.userId,
+    });
+    const result = (data ?? {}) as {
+      ok?: boolean;
+      error?: string;
+      duplicate?: boolean;
+      availableCredits?: number | string;
+      operation?: unknown;
+    };
+    const operation = toGenerationOperation(result.operation);
+    if (error || result.ok !== true || !operation) {
+      return {
+        ok: false,
+        code: result.error ?? 'RESUME_FAILED',
+        message: rpcError(error),
+        details: {
+          availableCredits: result.availableCredits,
+        },
+      };
+    }
+    return {
+      ok: true,
+      duplicate: Boolean(result.duplicate),
+      availableCredits: toLedgerString(result.availableCredits ?? 0),
+      operation,
+    };
+  }
+
+  async cancelGenerationJob(input: {
+    operationId: string;
+    userId: string;
+    reason?: string;
+  }): Promise<
+    Result<{ duplicate: boolean; operation: GenerationOperation }>
+  > {
+    const admin = this.admin();
+    if (!admin) {
+      return {
+        ok: false,
+        code: 'CREDIT_ENGINE_UNAVAILABLE',
+        message: 'The credit database is not configured.',
+      };
+    }
+    const { data, error } = await admin.rpc('generation_cancel_job', {
+      p_operation_id: input.operationId,
+      p_user_id: input.userId,
+      p_reason: input.reason ?? 'USER_STOPPED',
+    });
+    const result = (data ?? {}) as {
+      ok?: boolean;
+      error?: string;
+      duplicate?: boolean;
+      operation?: unknown;
+    };
+    const operation = toGenerationOperation(result.operation);
+    if (error || result.ok !== true || !operation) {
+      return {
+        ok: false,
+        code: result.error ?? 'CANCEL_FAILED',
+        message: rpcError(error),
+      };
+    }
+    return {
+      ok: true,
+      duplicate: Boolean(result.duplicate),
+      operation,
+    };
+  }
+
+  async getLatestGenerationOperationForProject(
+    userId: string,
+    totalumProjectId: string
+  ): Promise<GenerationOperation | null> {
+    const admin = this.admin();
+    if (!admin) return null;
+    const { data, error } = await admin
+      .from('generation_operations')
+      .select('*')
+      .eq('user_id', userId)
+      .eq('totalum_project_id', totalumProjectId)
+      .order('created_at', { ascending: false })
+      .limit(5);
+    if (error || !Array.isArray(data)) return null;
+    for (const row of data) {
+      const op = toGenerationOperation(row);
+      if (op) return op;
+    }
+    return null;
   }
 
   async getGenerationOperationForRun(input: {

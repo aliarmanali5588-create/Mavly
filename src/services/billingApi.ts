@@ -123,10 +123,20 @@ function unwrap<T>(payload: {
   return payload.data as T;
 }
 
+export interface CheckoutReturnContext {
+  resumeJob?: string;
+  project?: string;
+  checkoutRef?: string;
+}
+
 /** Creates a hosted checkout and returns its URL. */
 export async function createBillingCheckout(
   accessToken: string,
-  input: { plan: MavlyPlanId; cycle: MavlyBillingCycle }
+  input: {
+    plan: MavlyPlanId;
+    cycle: MavlyBillingCycle;
+    returnContext?: CheckoutReturnContext;
+  }
 ): Promise<BillingCheckout> {
   const response = await fetch('/api/billing/checkout', {
     method: 'POST',
@@ -134,7 +144,11 @@ export async function createBillingCheckout(
       ...authHeaders(accessToken),
       'Content-Type': 'application/json',
     },
-    body: JSON.stringify({ plan: input.plan, cycle: input.cycle }),
+    body: JSON.stringify({
+      plan: input.plan,
+      cycle: input.cycle,
+      ...(input.returnContext ? { returnContext: input.returnContext } : {}),
+    }),
   });
   return unwrap<BillingCheckout>(await readPayload(response), response);
 }
@@ -272,7 +286,8 @@ export async function fetchCreditPackCatalog(
 /** Starts a one-time checkout for the selected pack. */
 export async function createCreditPackPurchase(
   accessToken: string,
-  packId: MavlyCreditPackId
+  packId: MavlyCreditPackId,
+  returnContext?: CheckoutReturnContext
 ): Promise<CreditPurchase> {
   const response = await fetch('/api/billing/credit-packs/checkout', {
     method: 'POST',
@@ -280,7 +295,10 @@ export async function createCreditPackPurchase(
       ...authHeaders(accessToken),
       'Content-Type': 'application/json',
     },
-    body: JSON.stringify({ packId }),
+    body: JSON.stringify({
+      packId,
+      ...(returnContext ? { returnContext } : {}),
+    }),
   });
   return unwrap<CreditPurchase>(await readPayload(response), response);
 }

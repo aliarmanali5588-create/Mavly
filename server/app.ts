@@ -22,6 +22,8 @@ import { createAdminReferralsRouter } from './routes/adminReferralsRouter.ts';
 import { createAdminVercelRouter } from './routes/adminVercelRouter.ts';
 import { createGitHubRouter } from './routes/githubRouter.ts';
 import { createGitHubWebhookRouter } from './routes/githubWebhookRouter.ts';
+import { createNotificationsRouter } from './routes/notificationsRouter.ts';
+import { createLifecycleCronRouter } from './routes/lifecycleCronRouter.ts';
 import type { ServerConfig } from './config.ts';
 
 /**
@@ -63,6 +65,8 @@ export function createApiApp(config: ServerConfig): Express {
   app.use('/api/github', createGitHubRouter(config));
   app.use('/api/totalum', createTotalumRouter(config));
   app.use('/api/credits', createCreditsRouter(config));
+  app.use('/api/notifications', createNotificationsRouter(config));
+  app.use('/api/internal/cron', createLifecycleCronRouter(config));
   app.use('/api/entitlements', createEntitlementsRouter(config));
   app.use('/api/referrals', createReferralsRouter(config));
   app.use('/api/account', createAccountRouter(config));

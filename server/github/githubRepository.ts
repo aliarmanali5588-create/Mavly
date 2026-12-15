@@ -175,6 +175,27 @@ export class GitHubRepository {
     if (error) dbError('GitHub connection revoke', error);
   }
 
+  /**
+   * Marks every connection for one installation with a new status.
+   *
+   * Used by the App lifecycle webhooks: `disconnected` when the App is
+   * uninstalled, `suspended` when GitHub suspends the installation. Returns
+   * the rows that changed, so the caller can tell "no such installation" from
+   * "already in that state".
+   */
+  async updateConnectionStatusByInstallation(
+    installationId: string,
+    status: 'disconnected' | 'suspended'
+  ): Promise<GitHubConnectionRecord[]> {
+    const { data, error } = await this.client
+      .from('github_connections')
+      .update({ connection_status: status, updated_at: new Date().toISOString() })
+      .eq('installation_id', installationId)
+      .select('*');
+    if (error) dbError('GitHub installation status update', error);
+    return (data as GitHubConnectionRecord[] | null) ?? [];
+  }
+
   // Repository mapping -----------------------------------------------------
 
   async findRepoMapping(
@@ -201,6 +222,25 @@ export class GitHubRepository {
       .maybeSingle();
     if (error) dbError('GitHub repository id lookup', error);
     return (data as GitHubProjectRepositoryRecord | null) ?? null;
+  }
+
+  /**
+   * Finds every mapping for a set of GitHub repository ids.
+   *
+   * Used by `installation_repositories` removals: one delivery can remove
+   * several repositories, and each affected mapping must be marked. An empty
+   * id list returns an empty result rather than an unfiltered table scan.
+   */
+  async findRepoMappingsByRepositoryIds(
+    repositoryIds: string[]
+  ): Promise<GitHubProjectRepositoryRecord[]> {
+    if (repositoryIds.length === 0) return [];
+    const { data, error } = await this.client
+      .from('github_project_repositories')
+      .select('*')
+      .in('repository_id', repositoryIds);
+    if (error) dbError('GitHub repository id batch lookup', error);
+    return (data as GitHubProjectRepositoryRecord[] | null) ?? [];
   }
 
   async insertRepoMapping(
@@ -414,5 +454,20 @@ export class GitHubRepository {
       dbError('Webhook delivery insert', error);
     }
     return true;
+  }
+
+  /**
+   * Releases a delivery id so a retry can re-attempt the work.
+   *
+   * Only called when the handler threw: the delivery was recorded but the
+   * update did not land, and leaving the id spent would make GitHub's retry a
+   * silent no-op.
+   */
+  async deleteWebhookDelivery(deliveryId: string): Promise<void> {
+    const { error } = await this.client
+      .from('github_webhook_events')
+      .delete()
+      .eq('delivery_id', deliveryId);
+    if (error) dbError('Webhook delivery release', error);
   }
 }

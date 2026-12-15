@@ -8,10 +8,16 @@ import {
   BillingApiError,
   createCreditPackPurchase,
   fetchCreditPackCatalog,
+  fetchCreditState,
   type CreditPackCatalog,
   type CreditPackOption,
   type MavlyCreditPackId,
 } from '../../services/billingApi';
+import {
+  createCheckoutRef,
+  readResumePurchaseContext,
+  storePendingCreditPurchase,
+} from '../../lib/creditPurchaseContext';
 
 /**
  * Credit Packs — one structured card with a dropdown selector.
@@ -100,20 +106,51 @@ export const CreditPacksSection: React.FC = () => {
     setPhase('processing');
     setError(null);
 
-    void createCreditPackPurchase(accessToken, selected.id)
-      .then((purchase) => {
+    void (async () => {
+      try {
+        const resume = readResumePurchaseContext();
+        let balanceBefore: number | null = null;
+        if (resume) {
+          try {
+            const state = await fetchCreditState(accessToken);
+            balanceBefore = Number(state.balance);
+          } catch {
+            balanceBefore = null;
+          }
+        }
+        const checkoutRef = resume ? createCheckoutRef() : undefined;
+        if (resume && checkoutRef) {
+          storePendingCreditPurchase({
+            resumeJob: resume.resumeJob,
+            project: resume.project,
+            checkoutRef,
+            startedAt: Date.now(),
+            balanceBefore,
+          });
+        }
+        const purchase = await createCreditPackPurchase(
+          accessToken,
+          selected.id,
+          resume
+            ? {
+                resumeJob: resume.resumeJob,
+                project: resume.project,
+                checkoutRef,
+              }
+            : undefined
+        );
         setPhase('redirecting');
         // The hosted URL is server-issued; the browser never constructs it.
         window.location.assign(purchase.checkoutUrl);
-      })
-      .catch((err) => {
+      } catch (err) {
         setPhase('idle');
         setError(
           err instanceof BillingApiError
             ? err.message
             : 'Checkout could not be started. Please try again.'
         );
-      });
+      }
+    })();
   }, [accessToken, selected, isBusy]);
 
   return (

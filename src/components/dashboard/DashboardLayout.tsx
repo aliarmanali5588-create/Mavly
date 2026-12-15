@@ -389,6 +389,13 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({
             <DashboardPricingPage
               onNavigateToLogin={() => onNavigate('/login')}
               onSelectPlan={startCheckout}
+              onResumeWork={(jobId, projectId) =>
+                onNavigate(
+                  `/projectworkspace?project=${encodeURIComponent(
+                    projectId
+                  )}&resumeJob=${encodeURIComponent(jobId)}`
+                )
+              }
             />
           )}
 

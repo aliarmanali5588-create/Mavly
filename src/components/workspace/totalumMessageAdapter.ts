@@ -37,6 +37,9 @@ const STAGE_LABELS: Record<string, string> = {
   done: 'Done',
   failed: 'Failed',
   cancelled: 'Cancelled',
+  paused: 'Paused — credits needed',
+  paused_insufficient_credits: 'Paused — credits needed',
+  resume_pending: 'Resuming',
   incomplete: 'Incomplete',
 };
 

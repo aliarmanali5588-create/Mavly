@@ -585,6 +585,7 @@ function AppRoutes() {
   if (normalizedPath === PROJECT_WORKSPACE_ROUTE) {
     const workspaceSearchParams = new URLSearchParams(search);
     const liveProjectId = workspaceSearchParams.get('project')?.trim() || null;
+    const resumeJobId = workspaceSearchParams.get('resumeJob')?.trim() || null;
 
     return (
       <RequireAuth nextPath={`${pathname}${search}`}>
@@ -593,6 +594,7 @@ function AppRoutes() {
             <ProjectWorkspacePage
               onNavigate={navigateTo}
               liveProjectId={liveProjectId}
+              resumeJobId={resumeJobId}
             />
           </Suspense>
         </MotionConfig>

@@ -6,6 +6,7 @@ import { MavlyButton } from '../MavlyButton';
 import { PricingSection } from '../PricingSection';
 import type { MavlyPlanId } from '../../services/billingApi';
 import { CreditPacksSection } from '../billing/CreditPacksSection';
+import { CreditPurchaseResumeBanner } from '../billing/CreditPurchaseResumeBanner';
 
 const easeMinimal = [0.16, 1, 0.3, 1] as const;
 
@@ -18,11 +19,13 @@ interface DashboardPricingPageProps {
     plan: MavlyPlanId;
     cycle: 'monthly' | 'yearly';
   }) => void;
+  onResumeWork?: (jobId: string, projectId: string) => void;
 }
 
 export const DashboardPricingPage: React.FC<DashboardPricingPageProps> = ({
   onNavigateToLogin,
   onSelectPlan,
+  onResumeWork,
 }) => {
   return (
     <div className="relative flex-1 w-full overflow-hidden bg-[var(--color-background)]">
@@ -51,6 +54,9 @@ export const DashboardPricingPage: React.FC<DashboardPricingPageProps> = ({
       </div>
 
       <div className="relative z-10">
+        {onResumeWork && (
+          <CreditPurchaseResumeBanner onResumeWork={onResumeWork} />
+        )}
         <PricingSection
           variant="dashboard"
           onNavigateToLogin={onNavigateToLogin}

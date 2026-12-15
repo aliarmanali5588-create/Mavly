@@ -472,6 +472,19 @@ export interface AgentBridgeSnapshot {
   errorMessage: string | null;
   previewUrl: string | null;
   updatedAt: string;
+  billingPause?: {
+    jobId: string;
+    operationId: string;
+    state: 'paused_insufficient_credits' | 'resume_pending' | 'cancelled';
+    availableCredits: string;
+    requiredCredits?: string;
+    reason: string;
+    checkpointedAt: string | null;
+    pausedAt?: string | null;
+    cancelledAt?: string | null;
+    hasCheckpoint: boolean;
+    checkpoint?: Record<string, unknown>;
+  };
 }
 
 export interface AgentBridgeEvent {
@@ -501,6 +514,8 @@ export function startTotalumAgent(
     attachmentIds?: string[];
     /** Stable idempotency key for reserve + submit + settle. */
     operationId?: string;
+    /** Continue a paused job from its saved checkpoint. */
+    resume?: boolean;
   }
 ) {
   return requestTotalumApi<{
@@ -514,6 +529,50 @@ export function startTotalumAgent(
     method: 'POST',
     body: payload,
   });
+}
+
+/** Checkpoints the latest remote snapshot and pauses the job for credits. */
+export function pauseTotalumAgentJob(
+  accessToken: string,
+  projectId: string,
+  operationId?: string
+) {
+  return requestTotalumApi<{
+    jobId: string;
+    operationId: string;
+    projectId: string;
+    state: string;
+    availableCredits: string;
+    requiredCredits?: string;
+    checkpointedAt: string | null;
+    duplicate: boolean;
+  }>(
+    `/api/totalum/projects/${encodeURIComponent(projectId)}/agent/pause`,
+    accessToken,
+    { method: 'POST', body: { operationId } }
+  );
+}
+
+/** Stops a paused or active job without deleting the project or files. */
+export function stopTotalumAgentJob(
+  accessToken: string,
+  projectId: string,
+  operationId?: string
+) {
+  return requestTotalumApi<{
+    jobId: string;
+    operationId: string;
+    projectId: string;
+    state: string;
+    cancelledAt: string | null;
+    checkpointPreserved: boolean;
+    projectPreserved: boolean;
+    duplicate: boolean;
+  }>(
+    `/api/totalum/projects/${encodeURIComponent(projectId)}/agent/job/stop`,
+    accessToken,
+    { method: 'POST', body: { operationId } }
+  );
 }
 
 export function uploadTotalumAttachment(

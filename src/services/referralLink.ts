@@ -62,7 +62,7 @@ export function buildReferralPreviewUrl(
   if (!savedUrl || !normalized) return '';
   try {
     const origin = new URL(savedUrl).origin;
-    return `${origin}/?ref=${encodeURIComponent(normalized)}`;
+    return `${origin}/signup?ref=${encodeURIComponent(normalized)}`;
   } catch {
     return '';
   }
@@ -73,11 +73,11 @@ export function referralStatusLabel(
 ): string {
   switch (status) {
     case 'qualified':
-      return 'Reward granted';
+      return 'Completed';
     case 'reversed':
       return 'Reversed';
     default:
-      return 'Awaiting first payment';
+      return 'Pending';
   }
 }
 

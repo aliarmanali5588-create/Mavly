@@ -157,7 +157,7 @@ export function validateReferralSlug(input: unknown): ReferralSlugValidation {
 }
 
 export interface ReferralConfig {
-  /** REFERRAL_REWARDS_ENABLED — false until the DB migration is verified. */
+  /** REFERRAL_REWARDS_ENABLED — enabled by default; set to false to pause the program. */
   rewardsEnabled: boolean;
   /** Fixed business rule: 100 non-expiring credits. Never configurable by a client. */
   rewardCredits: number;
@@ -211,7 +211,7 @@ function resolveAppOrigin(isProd: boolean): string {
 export function resolveReferralConfig(isProd: boolean): ReferralConfig {
   const baseUrl = resolveAppOrigin(isProd);
   return {
-    rewardsEnabled: readBoolean(process.env.REFERRAL_REWARDS_ENABLED, false),
+    rewardsEnabled: readBoolean(process.env.REFERRAL_REWARDS_ENABLED, true),
     rewardCredits: REFERRAL_REWARD_CREDITS,
     attributionWindowDays: readBoundedInteger(
       process.env.REFERRAL_ATTRIBUTION_WINDOW_DAYS,
@@ -235,10 +235,10 @@ export function resolveReferralConfig(isProd: boolean): ReferralConfig {
 /** Canonical, shareable URL for a saved slug. */
 export function buildReferralUrl(baseUrl: string, slug: string): string {
   const origin = baseUrl.replace(/\/+$/, '');
-  return `${origin}/?ref=${encodeURIComponent(slug)}`;
+  return `${origin}/signup?ref=${encodeURIComponent(slug)}`;
 }
 
 /** The public URL prefix shown next to the editable slug input. */
 export function buildReferralUrlPrefix(baseUrl: string): string {
-  return `${baseUrl.replace(/\/+$/, '')}/?ref=`;
+  return `${baseUrl.replace(/\/+$/, '')}/signup?ref=`;
 }

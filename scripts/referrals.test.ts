@@ -87,7 +87,10 @@ class InMemoryReferralEngine {
       status: 'granted' | 'reversed';
     }
   >();
-  private accounts = new Map<string, { purchased: number; subscription: number }>();
+  private accounts = new Map<
+    string,
+    { purchased: number; subscription: number; referral: number }
+  >();
   private payments: Payment[] = [];
   transactions: LedgerTx[] = [];
   events: Array<{ type: string; referredUserId: string | null }> = [];
@@ -100,18 +103,33 @@ class InMemoryReferralEngine {
     };
     this.profilesByReferralId.set(profile.referralId, profile);
     this.profilesByUser.set(userId, profile);
-    this.accounts.set(userId, { purchased: 0, subscription: 0 });
+    this.accounts.set(userId, { purchased: 0, subscription: 0, referral: 0 });
     return profile;
   }
 
-  balance(userId: string): { purchased: number; subscription: number } {
-    return { ...(this.accounts.get(userId) ?? { purchased: 0, subscription: 0 }) };
+  balance(userId: string): {
+    purchased: number;
+    subscription: number;
+    referral: number;
+  } {
+    return {
+      ...(this.accounts.get(userId) ?? {
+        purchased: 0,
+        subscription: 0,
+        referral: 0,
+      }),
+    };
   }
 
-  /** Models spending credits elsewhere through the shared purchased pool. */
+  /** Models spending purchased or subscription credits elsewhere. */
   spendPurchased(userId: string, amount: number): void {
     const account = this.account(userId);
     account.purchased = Math.max(0, account.purchased - amount);
+  }
+
+  /** A subscription reset clears only the subscription bucket. */
+  resetSubscriptionCredits(userId: string): void {
+    this.account(userId).subscription = 0;
   }
 
   setSlug(userId: string, slug: string): { ok: boolean; error?: string } {
@@ -234,9 +252,13 @@ class InMemoryReferralEngine {
     this.payments.push(payment);
   }
 
-  private account(userId: string): { purchased: number; subscription: number } {
+  private account(userId: string): {
+    purchased: number;
+    subscription: number;
+    referral: number;
+  } {
     if (!this.accounts.has(userId)) {
-      this.accounts.set(userId, { purchased: 0, subscription: 0 });
+      this.accounts.set(userId, { purchased: 0, subscription: 0, referral: 0 });
     }
     return this.accounts.get(userId)!;
   }
@@ -300,7 +322,7 @@ class InMemoryReferralEngine {
         type: 'referral_reward',
         amount: credits,
       });
-      this.account(attribution.referrerUserId).purchased += credits;
+      this.account(attribution.referrerUserId).referral += credits;
     }
 
     attribution.status = 'qualified';
@@ -308,62 +330,18 @@ class InMemoryReferralEngine {
     return { awarded: true };
   }
 
+  /** Referral bonuses are permanent: refunds and disputes change nothing. */
   reverse(input: { referredUserId: string; reason: string }): {
     reversed: boolean;
     applied: number;
   } {
-    const reward = this.rewards.get(input.referredUserId);
-    if (!reward || reward.status !== 'granted') {
-      return { reversed: false, applied: 0 };
-    }
-    const account = this.account(reward.referrerUserId);
-    const applied = Math.min(reward.credits, Math.max(account.purchased, 0));
-
-    if (applied > 0) {
-      const existing = this.transactions.filter(
-        (tx) => tx.key.startsWith(`referral:reversal:${input.referredUserId}:`)
-      ).length;
-      this.transactions.push({
-        key: `referral:reversal:${input.referredUserId}:${existing + 1}`,
-        userId: reward.referrerUserId,
-        type: 'referral_reversal',
-        amount: -applied,
-      });
-      account.purchased -= applied;
-    }
-
-    reward.reversed = applied;
-    reward.status = 'reversed';
-    const attribution = this.attributions.get(input.referredUserId);
-    if (attribution) attribution.status = 'reversed';
-    this.events.push({ type: 'reward_reversed', referredUserId: input.referredUserId });
-    return { reversed: true, applied };
+    void input;
+    return { reversed: false, applied: 0 };
   }
 
   restore(input: { referredUserId: string }): { restored: boolean; credits: number } {
-    const reward = this.rewards.get(input.referredUserId);
-    if (!reward || reward.status !== 'reversed') {
-      return { restored: false, credits: 0 };
-    }
-    const applied = reward.reversed;
-    if (applied > 0) {
-      const existing = this.transactions.filter(
-        (tx) => tx.key.startsWith(`referral:restore:${input.referredUserId}:`)
-      ).length;
-      this.transactions.push({
-        key: `referral:restore:${input.referredUserId}:${existing + 1}`,
-        userId: reward.referrerUserId,
-        type: 'referral_restore',
-        amount: applied,
-      });
-      this.account(reward.referrerUserId).purchased += applied;
-    }
-    reward.reversed = 0;
-    reward.status = 'granted';
-    const attribution = this.attributions.get(input.referredUserId);
-    if (attribution) attribution.status = 'qualified';
-    this.events.push({ type: 'reward_restored', referredUserId: input.referredUserId });
-    return { restored: true, credits: applied };
+    void input;
+    return { restored: false, credits: 0 };
   }
 }
 
@@ -418,7 +396,10 @@ test('slug validation rejects reserved, malformed and overlong names', () => {
   assert.equal(validateReferralSlug('-alice').ok, false);
   assert.equal(validateReferralSlug('alice_1').ok, false);
   assert.equal(validateReferralSlug('a'.repeat(33)).ok, false);
-  assert.equal(buildReferralUrl('https://www.mavly.xyz/', 'alice'), 'https://www.mavly.xyz/?ref=alice');
+  assert.equal(
+    buildReferralUrl('https://www.mavly.xyz/', 'alice'),
+    'https://www.mavly.xyz/signup?ref=alice'
+  );
 });
 
 test('the attribution token is signed, expiring and tamper-proof', () => {
@@ -538,6 +519,7 @@ test('self-referral, retroactive attribution and shared devices are blocked', ()
 test('signup alone awards zero; the first verified paid plan awards exactly 100 once', () => {
   const { engine, now } = seedAttributedPair();
   const before = engine.balance('referrer');
+  assert.equal(before.referral, 0);
   assert.equal(before.purchased, 0);
   assert.equal(engine.transactions.length, 0);
 
@@ -555,7 +537,8 @@ test('signup alone awards zero; the first verified paid plan awards exactly 100 
 
   const first = engine.award({ referredUserId: 'friend', paymentId: 'pay_1' });
   assert.deepEqual(first, { awarded: true });
-  assert.equal(engine.balance('referrer').purchased, 100);
+  assert.equal(engine.balance('referrer').referral, 100);
+  assert.equal(engine.balance('referrer').purchased, 0);
   assert.equal(engine.transactions.length, 1);
   assert.equal(engine.transactions[0]!.type, 'referral_reward');
   assert.equal(engine.transactions[0]!.amount, 100);
@@ -579,7 +562,7 @@ test('signup alone awards zero; the first verified paid plan awards exactly 100 
     'ALREADY_AWARDED'
   );
   assert.equal(engine.transactions.length, 1);
-  assert.equal(engine.balance('referrer').purchased, 100);
+  assert.equal(engine.balance('referrer').referral, 100);
 });
 
 test('a renewal can never be the first payment, and credit packs never qualify', () => {
@@ -642,6 +625,7 @@ test('a renewal can never be the first payment, and credit packs never qualify',
     second.award({ referredUserId: 'buyer', paymentId: 'pack_1' }).reason,
     'NOT_A_SUBSCRIPTION_PAYMENT'
   );
+  assert.equal(second.balance('alice').referral, 0);
   assert.equal(second.balance('alice').purchased, 0);
 });
 
@@ -677,10 +661,10 @@ test('concurrent award attempts still produce exactly one reward', async () => {
   const results = await Promise.all(Array.from({ length: 20 }, () => run()));
   assert.equal(results.filter((result) => result.awarded).length, 1);
   assert.equal(engine.transactions.length, 1);
-  assert.equal(engine.balance('referrer').purchased, 100);
+  assert.equal(engine.balance('referrer').referral, 100);
 });
 
-test('a refund appends a compensating row and never creates a negative balance', () => {
+test('refunds, disputes, cancellations and subscription resets never remove a referral bonus', () => {
   const { engine, now } = seedAttributedPair();
   engine.recordPayment({
     paymentId: 'pay_1',
@@ -691,87 +675,32 @@ test('a refund appends a compensating row and never creates a negative balance',
     subscriptionId: 'sub_1',
     paidAt: now,
   });
-  engine.award({ referredUserId: 'friend', paymentId: 'pay_1' });
+  assert.deepEqual(
+    engine.award({ referredUserId: 'friend', paymentId: 'pay_1' }),
+    { awarded: true }
+  );
 
-  // The referrer has already spent 60 of the 100 credits.
-  engine.spendPurchased('referrer', 60);
-
-  const reversal = engine.reverse({ referredUserId: 'friend', reason: 'refund' });
-  assert.deepEqual(reversal, { reversed: true, applied: 40 });
+  // The bonus sits in its own bucket, separate from purchased credits.
+  assert.equal(engine.balance('referrer').referral, 100);
   assert.equal(engine.balance('referrer').purchased, 0);
-  assert.equal(engine.transactions.at(-1)!.type, 'referral_reversal');
-  assert.equal(engine.transactions.at(-1)!.amount, -40);
 
-  // The ledger history is preserved: the original +100 row is untouched.
-  assert.equal(engine.transactions[0]!.type, 'referral_reward');
-  assert.equal(engine.transactions[0]!.amount, 100);
-
-  // Replaying the same refund changes nothing.
+  // A refund or lost dispute is not a silent clawback.
   assert.deepEqual(engine.reverse({ referredUserId: 'friend', reason: 'refund' }), {
     reversed: false,
     applied: 0,
   });
-  assert.equal(engine.balance('referrer').purchased, 0);
-});
-
-test('a won dispute restores the reward with a new ledger row', () => {
-  const { engine, now } = seedAttributedPair();
-  engine.recordPayment({
-    paymentId: 'pay_1',
-    userId: 'friend',
-    plan: 'Pro',
-    status: 'succeeded',
-    amountMinor: 2900,
-    subscriptionId: 'sub_1',
-    paidAt: now,
-  });
-  engine.award({ referredUserId: 'friend', paymentId: 'pay_1' });
-  engine.reverse({ referredUserId: 'friend', reason: 'dispute_lost' });
-  assert.equal(engine.balance('referrer').purchased, 0);
-
-  const restored = engine.restore({ referredUserId: 'friend' });
-  assert.deepEqual(restored, { restored: true, credits: 100 });
-  assert.equal(engine.balance('referrer').purchased, 100);
-  assert.equal(engine.transactions.at(-1)!.type, 'referral_restore');
-  assert.equal(engine.transactions.at(-1)!.amount, 100);
-
-  // Restoring twice is a no-op.
-  assert.deepEqual(engine.restore({ referredUserId: 'friend' }), {
-    restored: false,
-    credits: 0,
-  });
-});
-
-test('a won dispute only returns what the reversal could claw back', () => {
-  const { engine, now } = seedAttributedPair();
-  engine.recordPayment({
-    paymentId: 'pay_1',
-    userId: 'friend',
-    plan: 'Pro',
-    status: 'succeeded',
-    amountMinor: 2900,
-    subscriptionId: 'sub_1',
-    paidAt: now,
-  });
-  engine.award({ referredUserId: 'friend', paymentId: 'pay_1' });
-
-  // The reward was already spent, so the refund deducted nothing.
-  engine.spendPurchased('referrer', 100);
-  assert.deepEqual(engine.reverse({ referredUserId: 'friend', reason: 'refund' }), {
-    reversed: true,
+  assert.deepEqual(engine.reverse({ referredUserId: 'friend', reason: 'dispute_lost' }), {
+    reversed: false,
     applied: 0,
   });
 
-  // Winning the dispute must not mint replacement credits.
-  assert.deepEqual(engine.restore({ referredUserId: 'friend' }), {
-    restored: true,
-    credits: 0,
-  });
-  assert.equal(engine.balance('referrer').purchased, 0);
-  assert.equal(
-    engine.transactions.filter((tx) => tx.type === 'referral_restore').length,
-    0
-  );
+  // Spending other buckets or resetting the subscription bucket never touches it.
+  engine.spendPurchased('referrer', 100);
+  engine.resetSubscriptionCredits('referrer');
+  assert.equal(engine.balance('referrer').referral, 100);
+  assert.equal(engine.transactions.length, 1);
+  assert.equal(engine.transactions[0]!.type, 'referral_reward');
+  assert.equal(engine.transactions[0]!.amount, 100);
 });
 
 test('a referrer earns once per distinct referred user', () => {
@@ -810,7 +739,8 @@ test('a referrer earns once per distinct referred user', () => {
     );
   }
 
-  assert.equal(engine.balance('alice').purchased, 200);
+  assert.equal(engine.balance('alice').referral, 200);
+  assert.equal(engine.balance('alice').purchased, 0);
   assert.equal(engine.transactions.length, 2);
 });
 
@@ -870,22 +800,22 @@ test('bots are flagged and campaign values are sanitized', () => {
   );
 });
 
-test('the reward feature gate defaults to off and windows are bounded', () => {
+test('the reward feature gate defaults to on, can be paused, and windows are bounded', () => {
   const previous = process.env.REFERRAL_REWARDS_ENABLED;
   const previousWindow = process.env.REFERRAL_ATTRIBUTION_WINDOW_DAYS;
   try {
     delete process.env.REFERRAL_REWARDS_ENABLED;
     delete process.env.REFERRAL_ATTRIBUTION_WINDOW_DAYS;
-    const off = resolveReferralConfig(false);
-    assert.equal(off.rewardsEnabled, false);
-    assert.equal(off.rewardCredits, 100);
-    assert.equal(off.attributionWindowDays, 30);
-
-    process.env.REFERRAL_REWARDS_ENABLED = 'true';
-    process.env.REFERRAL_ATTRIBUTION_WINDOW_DAYS = '999';
     const on = resolveReferralConfig(false);
     assert.equal(on.rewardsEnabled, true);
-    assert.equal(on.attributionWindowDays, 90);
+    assert.equal(on.rewardCredits, 100);
+    assert.equal(on.attributionWindowDays, 30);
+
+    process.env.REFERRAL_REWARDS_ENABLED = 'false';
+    process.env.REFERRAL_ATTRIBUTION_WINDOW_DAYS = '999';
+    const paused = resolveReferralConfig(false);
+    assert.equal(paused.rewardsEnabled, false);
+    assert.equal(paused.attributionWindowDays, 90);
   } finally {
     if (previous === undefined) delete process.env.REFERRAL_REWARDS_ENABLED;
     else process.env.REFERRAL_REWARDS_ENABLED = previous;

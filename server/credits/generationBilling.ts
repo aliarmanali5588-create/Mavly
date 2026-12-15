@@ -455,6 +455,20 @@ export async function settleObservedGeneration(input: {
     };
   }
 
+  // A paused or cancelled job is a safe state, not a failure or a running run.
+  // Never let a late remote snapshot silently resume it.
+  if (operation.state === 'cancelled') {
+    return { handled: true, pending: true, state: 'cancelled' };
+  }
+  if (
+    !isTerminalAgentState(input.state) &&
+    (operation.state === 'paused_insufficient_credits' ||
+      operation.state === 'resume_pending' ||
+      operation.state === 'checkpointing')
+  ) {
+    return { handled: true, pending: true, state: operation.state };
+  }
+
   if (!isTerminalAgentState(input.state)) {
     await engine.markGenerationRunning(operation.id, input.runId);
     return { handled: true, pending: true, state: 'running' };

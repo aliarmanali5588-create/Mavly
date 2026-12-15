@@ -78,44 +78,18 @@ export function evaluateReferralQualification(
   return { eligible: true, reason: 'ELIGIBLE_PAID_SUBSCRIPTION' };
 }
 
-export type ReferralEventKind =
-  | 'qualification'
-  | 'refund'
-  | 'dispute_open'
-  | 'dispute_lost'
-  | 'dispute_won'
-  | 'ignore';
+export type ReferralEventKind = 'qualification' | 'ignore';
 
 /**
  * Maps the actual Dodo webhook event types documented under
  * https://docs.dodopayments.com/developer-resources/webhooks.
  *
- * Deliberately narrow:
- *   * Only payment.succeeded can create a conversion.
- *   * Only a successful refund reverses one.
- *   * dispute.opened / dispute.challenged hold the reward for review.
- *   * dispute.lost / accepted / expired reverse it.
- *   * dispute.won / cancelled restore it.
+ * Only payment.succeeded can create a conversion. Refunds, disputes,
+ * cancellations, renewals and plan changes never change a referral bonus:
+ * awarded credits are permanent.
  */
 export function classifyReferralEvent(eventType: string): ReferralEventKind {
-  switch (eventType) {
-    case 'payment.succeeded':
-      return 'qualification';
-    case 'refund.succeeded':
-      return 'refund';
-    case 'dispute.opened':
-    case 'dispute.challenged':
-      return 'dispute_open';
-    case 'dispute.lost':
-    case 'dispute.accepted':
-    case 'dispute.expired':
-      return 'dispute_lost';
-    case 'dispute.won':
-    case 'dispute.cancelled':
-      return 'dispute_won';
-    default:
-      return 'ignore';
-  }
+  return eventType === 'payment.succeeded' ? 'qualification' : 'ignore';
 }
 
 const BOT_PATTERN =

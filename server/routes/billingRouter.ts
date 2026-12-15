@@ -7,7 +7,6 @@ import { getSupabaseAdminClient } from '../supabaseAdmin.ts';
 import { DodoClient, DodoApiError, DodoNotConfiguredError } from '../payments/dodoClient.ts';
 import { BillingService } from '../payments/billingService.ts';
 import { getCreditEngine } from '../credits/creditEngine.ts';
-import { ReferralService } from '../referrals/service.ts';
 import { verifyDodoWebhookRequest } from '../payments/dodoWebhooks.ts';
 import {
   DEFAULT_CREDIT_PACK_ID,
@@ -72,10 +71,53 @@ function makeIdempotencyKey(prefix: string, parts: unknown[]): string {
     .slice(0, 32)}`;
 }
 
+const SAFE_CONTEXT_ID = /^[A-Za-z0-9_-]{1,120}$/;
+
+/**
+ * Builds the post-checkout return URL from the server success URL. The browser
+ * may only pass opaque job/project/checkout reference ids; the host and path
+ * always come from server config, so this cannot become an open redirect.
+ */
+function billingReturnUrl(config: ServerConfig, body: Record<string, unknown>): string | undefined {
+  const raw = body.returnContext;
+  if (!raw || typeof raw !== 'object') return undefined;
+  const ctx = raw as Record<string, unknown>;
+  const resumeJob =
+    typeof ctx.resumeJob === 'string' && SAFE_CONTEXT_ID.test(ctx.resumeJob)
+      ? ctx.resumeJob
+      : null;
+  const project =
+    typeof ctx.project === 'string' && SAFE_CONTEXT_ID.test(ctx.project)
+      ? ctx.project
+      : null;
+  const checkoutRef =
+    typeof ctx.checkoutRef === 'string' && SAFE_CONTEXT_ID.test(ctx.checkoutRef)
+      ? ctx.checkoutRef
+      : null;
+  if (!resumeJob && !project && !checkoutRef) return undefined;
+
+  let success: URL;
+  try {
+    success = new URL(config.dodo.successUrl);
+  } catch {
+    return undefined;
+  }
+  // A paused job always returns to the credit purchase page so the Resume
+  // Work action is shown next to the verified credit result.
+  const target = resumeJob
+    ? `${success.origin}/dashboard/pricing`
+    : success.toString();
+  const url = new URL(target);
+  url.searchParams.set('payment', 'success');
+  if (resumeJob) url.searchParams.set('resumeJob', resumeJob);
+  if (project) url.searchParams.set('project', project);
+  if (checkoutRef) url.searchParams.set('checkoutRef', checkoutRef);
+  return url.toString();
+}
+
 export function createBillingRouter(config: ServerConfig): Router {
   const router = Router();
   const billing = new BillingService(config);
-  const referrals = new ReferralService(config.referrals, config.hmacSecret);
 
   // -------------------------------------------------------------------------
   // Checkout
@@ -189,6 +231,7 @@ export function createBillingRouter(config: ServerConfig): Router {
           mavly_billing_cycle: cycle,
         },
         idempotencyKey,
+        returnUrl: billingReturnUrl(config, body),
       });
 
       // The checkout session row is what links a verified webhook to the
@@ -796,6 +839,7 @@ export function createBillingRouter(config: ServerConfig): Router {
           auth.user.id,
           packId,
         ]),
+        returnUrl: billingReturnUrl(config, body),
       });
 
       const { error: recordError } = await db.rpc(
@@ -974,26 +1018,6 @@ export function createBillingRouter(config: ServerConfig): Router {
         'The event could not be applied yet. Retry the delivery.'
       );
       return;
-    }
-
-    // The referral engine runs on the same verified event, and only after the
-    // billing update succeeded. It is idempotent
-    // (`referral:reward:<referred_user_id>`), so a duplicate delivery, a
-    // renewal or an upgrade can never create a second reward. Failures here
-    // must not turn an acknowledged billing webhook into a retry loop.
-    try {
-      await referrals.handleProviderEvent(
-        adminClient,
-        String(payload.type ?? ''),
-        payload.data && typeof payload.data === 'object'
-          ? (payload.data as Record<string, unknown>)
-          : {}
-      );
-    } catch (err) {
-      console.error('[billing] referral hook failed', {
-        eventId,
-        error: err instanceof Error ? err.message : String(err),
-      });
     }
 
     if (outcome !== 'ignored') {

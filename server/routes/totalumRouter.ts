@@ -10,6 +10,7 @@ import {
   getProjectSnapshot,
   isTerminalAgentState,
   storeAttachment,
+  type AgentBridgeSnapshot,
 } from '../agentBridge.ts';
 import {
   computeOwnershipHmac,
@@ -47,6 +48,8 @@ import {
   type BeginGenerationResult,
 } from '../credits/generationBilling.ts';
 import { reconcileGenerationOperations } from '../credits/generationReconciler.ts';
+import { convertTotalumToMavly } from '../credits/creditMath.ts';
+import type { GenerationOperation } from '../credits/creditEngine.ts';
 import {
   checkLimit,
   requireEntitlement,
@@ -760,6 +763,188 @@ export function createTotalumRouter(config: ServerConfig): Router {
       duplicate: outcome.state === 'settled' && charged === '0.00000000',
       unbilled: outcome.unbilled ?? '0.00000000',
     };
+  };
+
+  const buildJobCheckpoint = (
+    snapshot: AgentBridgeSnapshot,
+    operation: GenerationOperation | null
+  ): Record<string, unknown> => ({
+    runId: snapshot.runId,
+    remoteState: snapshot.state,
+    stage: snapshot.stage,
+    latestMessage: snapshot.latestMessage,
+    steps: snapshot.steps.slice(-100),
+    files: snapshot.files.slice(-100),
+    realtimeConversation: snapshot.realtimeConversation.slice(-100),
+    creditsSpent: snapshot.creditsSpent,
+    versionId: snapshot.versionId,
+    previewAt: snapshot.previewAt,
+    build: snapshot.build,
+    tests: snapshot.tests,
+    secretsNeeded: snapshot.secretsNeeded,
+    originalPrompt:
+      typeof operation?.metadata?.originalPrompt === 'string'
+        ? operation.metadata.originalPrompt
+        : null,
+    savedAt: new Date().toISOString(),
+  });
+
+  const attachBillingPause = (
+    snapshot: AgentBridgeSnapshot,
+    operation: GenerationOperation | null
+  ): AgentBridgeSnapshot => {
+    if (!operation) return snapshot;
+    if (
+      operation.state === 'paused_insufficient_credits' ||
+      operation.state === 'resume_pending'
+    ) {
+      return {
+        ...snapshot,
+        state: operation.state,
+        stage: 'paused',
+        errorMessage: null,
+        failure: null,
+        billingPause: {
+          jobId: operation.client_operation_id,
+          operationId: operation.id,
+          state: operation.state,
+          availableCredits: operation.available_credits_at_pause ?? '0',
+          requiredCredits: operation.reserved_credits,
+          reason: operation.pause_reason ?? 'INSUFFICIENT_CREDITS',
+          checkpointedAt: operation.checkpointed_at,
+          pausedAt: operation.paused_at,
+          hasCheckpoint: Object.keys(operation.checkpoint ?? {}).length > 0,
+          checkpoint: operation.checkpoint,
+        },
+      };
+    }
+    if (operation.state === 'cancelled') {
+      return {
+        ...snapshot,
+        state: 'cancelled',
+        stage: 'cancelled',
+        errorMessage: null,
+        failure: null,
+        billingPause: {
+          jobId: operation.client_operation_id,
+          operationId: operation.id,
+          state: 'cancelled',
+          availableCredits: operation.available_credits_at_pause ?? '0',
+          reason: operation.pause_reason ?? 'USER_STOPPED',
+          checkpointedAt: operation.checkpointed_at,
+          pausedAt: operation.paused_at,
+          cancelledAt: operation.cancelled_at,
+          hasCheckpoint: Object.keys(operation.checkpoint ?? {}).length > 0,
+          checkpoint: operation.checkpoint,
+        },
+      };
+    }
+    return snapshot;
+  };
+
+  /**
+   * Checks the latest job for this project. If credits are exhausted during an
+   * active run, checkpoints the current snapshot and pauses the job before the
+   * response reaches the browser. Returns the snapshot the UI should display.
+   */
+  const applyCreditPause = async (
+    userId: string,
+    projectId: string,
+    snapshot: AgentBridgeSnapshot
+  ): Promise<AgentBridgeSnapshot> => {
+    let operation = await creditEngine.getLatestGenerationOperationForProject(
+      userId,
+      projectId
+    );
+    if (!operation) return snapshot;
+
+    if (
+      operation.state === 'paused_insufficient_credits' ||
+      operation.state === 'resume_pending' ||
+      operation.state === 'cancelled'
+    ) {
+      return attachBillingPause(snapshot, operation);
+    }
+
+    const activeJob =
+      snapshot.state === 'init' ||
+      snapshot.state === 'queued' ||
+      snapshot.state === 'provisioning' ||
+      snapshot.state === 'sandbox' ||
+      snapshot.state === 'starting' ||
+      snapshot.state === 'thinking' ||
+      snapshot.state === 'working' ||
+      snapshot.state === 'running' ||
+      snapshot.state === 'build' ||
+      snapshot.state === 'deploy' ||
+      snapshot.state === 'fixing' ||
+      snapshot.state === 'wrapping-up' ||
+      snapshot.state === 'entry-page' ||
+      snapshot.state === 'finishing';
+    if (!activeJob) return snapshot;
+
+    if (
+      operation.state !== 'submitted' &&
+      operation.state !== 'running' &&
+      operation.state !== 'submitting' &&
+      operation.state !== 'checkpointing'
+    ) {
+      return snapshot;
+    }
+
+    const summaryResult = await creditEngine.readSummary(userId);
+    if (!summaryResult.ok) return snapshot;
+    const summary = summaryResult.summary;
+    const totalAvailable = Number(summary.totalAvailableCredits);
+    const reserved = Number(summary.reservedCredits);
+    const totalCredits = totalAvailable + reserved;
+    let liveUsage = 0;
+    if (
+      snapshot.creditsSpent !== null &&
+      config.credits.conversionRate
+    ) {
+      try {
+        liveUsage = Number(
+          convertTotalumToMavly(snapshot.creditsSpent, config.credits.conversionRate)
+        );
+      } catch {
+        liveUsage = 0;
+      }
+    }
+    const remaining = totalCredits - liveUsage;
+    const exhausted =
+      remaining <= 0 && (liveUsage > 0 || totalCredits <= 0);
+    if (!exhausted) return snapshot;
+
+    const checkpoint = buildJobCheckpoint(snapshot, operation);
+    const paused = await creditEngine.pauseGenerationForCredits({
+      operationId: operation.id,
+      userId,
+      checkpoint,
+      reason: 'INSUFFICIENT_CREDITS',
+    });
+    if (!paused.ok) {
+      console.error('[credits] automatic pause failed:', {
+        operationId: operation.id,
+        code: paused.code,
+        message: paused.message,
+      });
+      return snapshot;
+    }
+    operation = paused.operation;
+    await updateOwnedProjectInDb(
+      creditEngine.serviceClient()!,
+      projectId,
+      userId,
+      { agent_status: 'paused_insufficient_credits', last_build_error: null }
+    ).catch(() => undefined);
+    appendProjectEvent(projectId, 'status_change', snapshot.runId, {
+      state: 'paused_insufficient_credits',
+      stage: 'paused',
+      jobId: operation.client_operation_id,
+      availableCredits: paused.availableCredits,
+    });
+    return attachBillingPause(snapshot, operation);
   };
 
   /**
@@ -1736,8 +1921,68 @@ export function createTotalumRouter(config: ServerConfig): Router {
           return;
         }
 
-        const prompt =
+        const resumeRequested = body.resume === true;
+        const operationId =
+          typeof body.operationId === 'string' && body.operationId.trim()
+            ? body.operationId.trim().slice(0, 120)
+            : randomUUID();
+        let prompt =
           typeof body.prompt === 'string' ? body.prompt.trim() : '';
+
+        if (resumeRequested) {
+          const existingOperation = await creditEngine.getGenerationOperation(
+            user.id,
+            operationId
+          );
+          if (!existingOperation) {
+            sendError(
+              res,
+              404,
+              'PAUSED_JOB_NOT_FOUND',
+              'The saved job could not be found for this account.'
+            );
+            return;
+          }
+          const prepared = await creditEngine.prepareGenerationResume({
+            operationId: existingOperation.id,
+            userId: user.id,
+          });
+          if (!prepared.ok) {
+            const insufficient = prepared.code === 'INSUFFICIENT_CREDITS';
+            sendError(
+              res,
+              insufficient ? 402 : 409,
+              prepared.code,
+              insufficient
+                ? 'You need more credits before this job can resume.'
+                : prepared.message,
+              {
+                ...(prepared.details && typeof prepared.details === 'object'
+                  ? (prepared.details as Record<string, unknown>)
+                  : {}),
+                jobId: existingOperation.client_operation_id,
+                projectId,
+              }
+            );
+            return;
+          }
+          const checkpoint = prepared.operation.checkpoint ?? {};
+          const originalPrompt =
+            asString(prepared.operation.metadata?.originalPrompt) ?? prompt;
+          const lastMessage =
+            asString(checkpoint.latestMessage) ??
+            'the last saved checkpoint';
+          prompt = [
+            'Continue this Mavly task from the saved checkpoint.',
+            'Do not repeat completed work and do not duplicate file operations.',
+            originalPrompt ? `Original request: ${originalPrompt}` : null,
+            `Last saved progress: ${lastMessage}`,
+            'Continue from the next unfinished step.',
+          ]
+            .filter(Boolean)
+            .join(' ');
+        }
+
         if (!prompt) {
           sendError(res, 400, 'PROMPT_REQUIRED', 'Follow-up prompt is required.');
           return;
@@ -1777,11 +2022,6 @@ export function createTotalumRouter(config: ServerConfig): Router {
         const tier = normalizeAgentTier(
           body.tier ?? body.modelTier ?? req.ownedProject!.default_tier
         );
-
-        const operationId =
-          typeof body.operationId === 'string' && body.operationId.trim()
-            ? body.operationId.trim().slice(0, 120)
-            : randomUUID();
 
         // Reserve once, claim the submission once, and replay an already
         // submitted run. A retry with the same operationId can never submit
@@ -1842,6 +2082,13 @@ export function createTotalumRouter(config: ServerConfig): Router {
         }
 
         const generationOperation = billing.operation;
+        if (generationOperation && !resumeRequested) {
+          await creditEngine.rememberGenerationPrompt({
+            operationId: generationOperation.id,
+            userId: user.id,
+            prompt,
+          });
+        }
 
         const remoteRes = await callTotalumApi<Record<string, unknown>>(
           config,
@@ -1855,16 +2102,28 @@ export function createTotalumRouter(config: ServerConfig): Router {
 
         if (!remoteRes.ok) {
           if (generationOperation) {
-            const rejectedBeforeStart =
-              remoteRes.status >= 400 && remoteRes.status < 500;
-            await failGenerationSubmission({
-              engine: creditEngine,
-              operation: generationOperation,
-              reason:
-                remoteRes.error?.errorMessage ??
-                'Agent start failed before execution',
-              definitive: rejectedBeforeStart,
-            });
+            const reason =
+              remoteRes.error?.errorMessage ??
+              'Agent start failed before execution';
+            if (resumeRequested) {
+              // A failed resume attempt returns to the safe paused checkpoint
+              // instead of turning the paused job into a failure.
+              await creditEngine.pauseGenerationForCredits({
+                operationId: generationOperation.id,
+                userId: user.id,
+                checkpoint: generationOperation.checkpoint,
+                reason: 'RESUME_START_FAILED',
+              });
+            } else {
+              const rejectedBeforeStart =
+                remoteRes.status >= 400 && remoteRes.status < 500;
+              await failGenerationSubmission({
+                engine: creditEngine,
+                operation: generationOperation,
+                reason,
+                definitive: rejectedBeforeStart,
+              });
+            }
           }
           forwardTotalumFailure(res, remoteRes);
           return;
@@ -1930,6 +2189,179 @@ export function createTotalumRouter(config: ServerConfig): Router {
     }
   );
 
+  // Manually checkpoint and pause the active job for exhausted credits.
+  // The backend fetches the latest remote snapshot, so the saved progress is
+  // authoritative and the modal can appear only after the checkpoint commits.
+  router.post(
+    '/projects/:projectId/agent/pause',
+    requireOwnedProject,
+    async (req: AuthedRequest, res) => {
+      try {
+        const projectId = req.ownedProject!.project_id;
+        const user = req.verifiedUser!;
+        const client = req.supabaseAdmin!;
+        const body = (req.body ?? {}) as Record<string, unknown>;
+        const requestedJobId =
+          typeof body.operationId === 'string' && body.operationId.trim()
+            ? body.operationId.trim()
+            : null;
+
+        let operation = requestedJobId
+          ? await creditEngine.getGenerationOperation(user.id, requestedJobId)
+          : await creditEngine.getLatestGenerationOperationForProject(
+              user.id,
+              projectId
+            );
+        if (!operation) {
+          sendError(
+            res,
+            404,
+            'ACTIVE_JOB_NOT_FOUND',
+            'There is no active job to pause for this project.'
+          );
+          return;
+        }
+
+        const snapshotResult = await fetchAndBuildAgentSnapshot(
+          config,
+          projectId,
+          req.ownedProject!.preview_url
+        );
+        const snapshot = snapshotResult.ok
+          ? snapshotResult.snapshot
+          : getProjectSnapshot(projectId);
+        const checkpoint = snapshot
+          ? buildJobCheckpoint(snapshot, operation)
+          : operation.checkpoint;
+
+        const paused = await creditEngine.pauseGenerationForCredits({
+          operationId: operation.id,
+          userId: user.id,
+          checkpoint: checkpoint ?? {},
+          reason: 'INSUFFICIENT_CREDITS',
+        });
+        if (!paused.ok) {
+          sendError(res, 409, paused.code, paused.message);
+          return;
+        }
+        operation = paused.operation;
+        await updateOwnedProjectInDb(client, projectId, user.id, {
+          agent_status: 'paused_insufficient_credits',
+          last_build_error: null,
+        }).catch(() => undefined);
+        appendProjectEvent(projectId, 'status_change', operation.totalum_run_id, {
+          state: 'paused_insufficient_credits',
+          stage: 'paused',
+          jobId: operation.client_operation_id,
+          availableCredits: paused.availableCredits,
+        });
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({
+          errors: null,
+          data: {
+            jobId: operation.client_operation_id,
+            operationId: operation.id,
+            projectId,
+            state: 'paused_insufficient_credits',
+            availableCredits: paused.availableCredits,
+            requiredCredits: operation.reserved_credits,
+            checkpointedAt: operation.checkpointed_at,
+            duplicate: paused.duplicate,
+          },
+        });
+      } catch (err) {
+        if (sendProjectWriteFailure(res, err, 'agent pause save failed')) return;
+        console.error('[totalum] agent pause failed:', {
+          error: err instanceof Error ? err.message : String(err),
+        });
+        sendError(
+          res,
+          500,
+          'AGENT_PAUSE_FAILED',
+          'Unable to save the current progress before pausing.'
+        );
+      }
+    }
+  );
+
+  // Stops a paused or active job without deleting the project or its files.
+  router.post(
+    '/projects/:projectId/agent/job/stop',
+    requireOwnedProject,
+    async (req: AuthedRequest, res) => {
+      try {
+        const projectId = req.ownedProject!.project_id;
+        const user = req.verifiedUser!;
+        const client = req.supabaseAdmin!;
+        const body = (req.body ?? {}) as Record<string, unknown>;
+        const requestedJobId =
+          typeof body.operationId === 'string' && body.operationId.trim()
+            ? body.operationId.trim()
+            : null;
+
+        const operation = requestedJobId
+          ? await creditEngine.getGenerationOperation(user.id, requestedJobId)
+          : await creditEngine.getLatestGenerationOperationForProject(
+              user.id,
+              projectId
+            );
+        if (!operation) {
+          sendError(
+            res,
+            404,
+            'ACTIVE_JOB_NOT_FOUND',
+            'There is no job to stop for this project.'
+          );
+          return;
+        }
+
+        const cancelled = await creditEngine.cancelGenerationJob({
+          operationId: operation.id,
+          userId: user.id,
+          reason: 'USER_STOPPED',
+        });
+        if (!cancelled.ok) {
+          sendError(res, 409, cancelled.code, cancelled.message);
+          return;
+        }
+        await updateOwnedProjectInDb(client, projectId, user.id, {
+          agent_status: 'cancelled',
+          last_build_error: null,
+        }).catch(() => undefined);
+        appendProjectEvent(projectId, 'status_change', operation.totalum_run_id, {
+          state: 'cancelled',
+          stage: 'cancelled',
+          jobId: cancelled.operation.client_operation_id,
+        });
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({
+          errors: null,
+          data: {
+            jobId: cancelled.operation.client_operation_id,
+            operationId: cancelled.operation.id,
+            projectId,
+            state: 'cancelled',
+            cancelledAt: cancelled.operation.cancelled_at,
+            checkpointPreserved: true,
+            projectPreserved: true,
+            duplicate: cancelled.duplicate,
+          },
+        });
+      } catch (err) {
+        if (sendProjectWriteFailure(res, err, 'agent stop save failed')) return;
+        console.error('[totalum] agent stop failed:', {
+          error: err instanceof Error ? err.message : String(err),
+        });
+        sendError(
+          res,
+          500,
+          'AGENT_STOP_FAILED',
+          'Unable to stop the job safely. Please try again.'
+        );
+      }
+    }
+  );
+
   // Poll Totalum agent status
   router.get(
     '/projects/:projectId/agent/status',
@@ -1952,13 +2384,25 @@ export function createTotalumRouter(config: ServerConfig): Router {
         }
 
         const data = remoteRes.data ?? {};
-        const statusValue = asString(data.status);
+        const latestJob = await creditEngine.getLatestGenerationOperationForProject(
+          user.id,
+          projectId
+        );
+        const jobControlled =
+          latestJob &&
+          (latestJob.state === 'paused_insufficient_credits' ||
+            latestJob.state === 'resume_pending' ||
+            latestJob.state === 'cancelled')
+            ? latestJob
+            : null;
+        let statusValue = asString(data.status);
+        if (jobControlled) statusValue = jobControlled.state;
         const summary = summarizeRealtimeConversation(
           data.realtimeConversation
         );
         const isFinished = statusValue === 'done' || statusValue === 'idle';
 
-        if (statusValue || summary.errorMessage || isFinished) {
+        if (!jobControlled && (statusValue || summary.errorMessage || isFinished)) {
           await updateOwnedProjectInDb(client, projectId, user.id, {
             ...(statusValue ? { agent_status: statusValue } : {}),
             ...(summary.errorMessage
@@ -1974,9 +2418,27 @@ export function createTotalumRouter(config: ServerConfig): Router {
           data: {
             ...data,
             status: statusValue ?? req.ownedProject!.agent_status,
-            errorMessage: summary.errorMessage,
+            errorMessage: jobControlled ? null : summary.errorMessage,
             latestMessage: summary.latestMessage,
             secretsNeeded: summary.secretsNeeded,
+            ...(jobControlled
+              ? {
+                  billingPause: {
+                    jobId: jobControlled.client_operation_id,
+                    operationId: jobControlled.id,
+                    state: jobControlled.state,
+                    availableCredits:
+                      jobControlled.available_credits_at_pause ?? '0',
+                    requiredCredits: jobControlled.reserved_credits,
+                    reason: jobControlled.pause_reason ?? 'INSUFFICIENT_CREDITS',
+                    checkpointedAt: jobControlled.checkpointed_at,
+                    pausedAt: jobControlled.paused_at,
+                    cancelledAt: jobControlled.cancelled_at,
+                    hasCheckpoint:
+                      Object.keys(jobControlled.checkpoint ?? {}).length > 0,
+                  },
+                }
+              : {}),
           },
         });
       } catch (err) {
@@ -2067,10 +2529,15 @@ export function createTotalumRouter(config: ServerConfig): Router {
         if (!result.ok || !result.snapshot) {
           const cached = getProjectSnapshot(projectId);
           if (cached) {
+            const cachedJob =
+              await creditEngine.getLatestGenerationOperationForProject(
+                req.verifiedUser!.id,
+                projectId
+              );
             res.json({
               errors: null,
               data: {
-                snapshot: cached,
+                snapshot: attachBillingPause(cached, cachedJob),
                 events: getProjectEventsSince(projectId, afterSeq),
                 stale: true,
               },
@@ -2088,17 +2555,22 @@ export function createTotalumRouter(config: ServerConfig): Router {
           return;
         }
 
-        diffAndRecordSnapshot(projectId, result.snapshot);
-        await settleGenerationFromSnapshot(
+        const liveSnapshot = await applyCreditPause(
           req.verifiedUser!.id,
           projectId,
           result.snapshot
+        );
+        diffAndRecordSnapshot(projectId, liveSnapshot);
+        await settleGenerationFromSnapshot(
+          req.verifiedUser!.id,
+          projectId,
+          liveSnapshot
         );
         res.setHeader('Cache-Control', 'no-store');
         res.json({
           errors: null,
           data: {
-            snapshot: result.snapshot,
+            snapshot: liveSnapshot,
             events: getProjectEventsSince(projectId, afterSeq),
             stale: false,
           },
@@ -2225,7 +2697,11 @@ export function createTotalumRouter(config: ServerConfig): Router {
           return;
         }
 
-        const snapshot = result.snapshot;
+        const snapshot = await applyCreditPause(
+          user.id,
+          projectId,
+          result.snapshot
+        );
         const emitted = diffAndRecordSnapshot(projectId, snapshot);
 
         if (isInitial) {
