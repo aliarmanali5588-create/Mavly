@@ -5,7 +5,13 @@ import type { HomepageSectionId } from './Navbar';
 
 const easeMinimal = [0.16, 1, 0.3, 1] as const;
 
-export type LegalRoute = '/terms' | '/privacy' | '/cookies';
+export type LegalRoute =
+  | '/terms'
+  | '/privacy'
+  | '/refund-policy'
+  | '/cookie-policy'
+  | '/acceptable-use'
+  | '/cookies';
 
 interface FooterProps {
   onResetHome: () => void;
@@ -91,7 +97,9 @@ const LEGAL_LINKS: Array<{
 }> = [
   { label: 'Terms & Conditions', route: '/terms' },
   { label: 'Privacy Policy', route: '/privacy' },
-  { label: 'Cookie Policy', route: '/cookies' },
+  { label: 'Refund Policy', route: '/refund-policy' },
+  { label: 'Cookie Policy', route: '/cookie-policy' },
+  { label: 'Acceptable Use', route: '/acceptable-use' },
 ];
 
 const SOCIAL_LINKS = [

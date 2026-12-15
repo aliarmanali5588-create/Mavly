@@ -9,6 +9,7 @@ import {
   toDecimal,
 } from './creditMath.ts';
 import type { CreditEngineSettings } from './config.ts';
+import { monthlyCreditsForPlan } from './allowances.ts';
 
 /**
  * The server-side credit engine.
@@ -590,6 +591,18 @@ export class CreditEngine {
           }
         }
       }
+    }
+
+    if (!paidAccessActive) {
+      periodAllocated = toDecimal(0);
+    } else {
+      const planKey = (effectivePlanName ?? '').toLowerCase();
+      const baseAllowance = monthlyCreditsForPlan(planKey);
+      const expectedAllowance = baseAllowance ? toDecimal(baseAllowance) : toDecimal(0);
+      if (periodAllocated.lt(expectedAllowance) && expectedAllowance.gt(0)) {
+        periodAllocated = expectedAllowance;
+      }
+      periodAllocated = Decimal.max(periodAllocated, 0);
     }
 
     // Consumption order is subscription, admin plan, purchased, referral.

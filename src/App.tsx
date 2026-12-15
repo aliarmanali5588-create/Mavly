@@ -49,11 +49,21 @@ import { MavlyLogo } from './components/MavlyLogo';
 const LoginPage = lazy(() =>
   import('./components/LoginPage').then((m) => ({ default: m.LoginPage })),
 );
-const LegalPage = lazy(() =>
-  import('./components/LegalPage').then((m) => ({ default: m.LegalPage })),
-);
+
 const TermsPage = lazy(() =>
   import('./components/TermsPage').then((m) => ({ default: m.TermsPage })),
+);
+const PrivacyPolicyPage = lazy(() =>
+  import('./components/PrivacyPolicyPage').then((m) => ({ default: m.PrivacyPolicyPage })),
+);
+const RefundPolicyPage = lazy(() =>
+  import('./components/RefundPolicyPage').then((m) => ({ default: m.RefundPolicyPage })),
+);
+const CookiePolicyPage = lazy(() =>
+  import('./components/CookiePolicyPage').then((m) => ({ default: m.CookiePolicyPage })),
+);
+const AcceptableUsePage = lazy(() =>
+  import('./components/AcceptableUsePage').then((m) => ({ default: m.AcceptableUsePage })),
 );
 const AuthCallbackPage = lazy(() =>
   import('./components/auth/AuthCallbackPage').then((m) => ({
@@ -486,15 +496,41 @@ function AppRoutes() {
     );
   }
 
-  if (normalizedPath === '/privacy' || normalizedPath === '/cookies') {
+  if (normalizedPath === '/privacy') {
     return (
       <MotionConfig reducedMotion="user">
         <Suspense fallback={<RouteLoadingFallback />}>
-          <LegalPage
-            route={normalizedPath as LegalRoute}
-            onNavigateHome={() => navigateTo('/')}
-            onNavigateLegal={(route) => navigateTo(route)}
-          />
+          <PrivacyPolicyPage onNavigateHome={() => navigateTo('/')} />
+        </Suspense>
+      </MotionConfig>
+    );
+  }
+
+  if (normalizedPath === '/refund-policy') {
+    return (
+      <MotionConfig reducedMotion="user">
+        <Suspense fallback={<RouteLoadingFallback />}>
+          <RefundPolicyPage onNavigateHome={() => navigateTo('/')} />
+        </Suspense>
+      </MotionConfig>
+    );
+  }
+
+  if (normalizedPath === '/cookie-policy' || normalizedPath === '/cookies') {
+    return (
+      <MotionConfig reducedMotion="user">
+        <Suspense fallback={<RouteLoadingFallback />}>
+          <CookiePolicyPage onNavigateHome={() => navigateTo('/')} />
+        </Suspense>
+      </MotionConfig>
+    );
+  }
+
+  if (normalizedPath === '/acceptable-use') {
+    return (
+      <MotionConfig reducedMotion="user">
+        <Suspense fallback={<RouteLoadingFallback />}>
+          <AcceptableUsePage onNavigateHome={() => navigateTo('/')} />
         </Suspense>
       </MotionConfig>
     );

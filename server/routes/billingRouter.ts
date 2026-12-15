@@ -235,6 +235,7 @@ export function createBillingRouter(config: ServerConfig): Router {
       const existingPlan = String(activeSubRow.plan ?? '').toLowerCase();
       const existingCycle = String(activeSubRow.billing_cycle ?? '').toLowerCase();
       const periodEnd = activeSubRow.current_period_end;
+      const subscriptionId = String(activeSubRow.provider_subscription_id ?? '');
       const stillCurrent =
         !periodEnd || new Date(String(periodEnd)).getTime() > Date.now();
       if (stillCurrent && existingPlan !== 'free' && existingPlan !== '') {
@@ -247,16 +248,105 @@ export function createBillingRouter(config: ServerConfig): Router {
           );
           return;
         }
-        const existingLabel = isMavlyPlanId(existingPlan)
-          ? MAVLY_PLANS[existingPlan].name
-          : String(activeSubRow.plan ?? 'current');
-        sendError(
-          res,
-          409,
-          'USE_PLAN_CHANGE',
-          `You already have an active ${existingLabel} subscription. Confirm a plan change instead of creating a duplicate subscription.`
-        );
-        return;
+        if (subscriptionId && isMavlyPlanId(plan)) {
+          try {
+            const currentCycle: MavlyBillingCycle =
+              existingCycle === 'yearly' ? 'yearly' : 'monthly';
+            const cycleProductId = productIdForCycle(config.dodo, plan, currentCycle);
+            if (cycleProductId) {
+              const currentMinor = isMavlyPlanId(existingPlan)
+                ? authoritativeAmountMinor(existingPlan, currentCycle)
+                : 0;
+              const nextMinor = authoritativeAmountMinor(plan, currentCycle);
+              const isUpgrade = nextMinor >= currentMinor;
+              const prorationBillingMode = isUpgrade
+                ? 'prorated_immediately'
+                : 'prorated_immediately_keep_cycle';
+              const attemptId = makeAttemptId(body.attemptId);
+              const returnUrl = billingReturnUrl(config, body, {
+                attemptId,
+                kind: 'plan_change',
+              });
+              const dodo = new DodoClient(config.dodo);
+              const changeResult = await dodo.changePlan({
+                subscriptionId,
+                productId: cycleProductId,
+                prorationBillingMode,
+                onPaymentFailure: 'prevent_change',
+                collectViaPaymentLink: isUpgrade,
+                cancelOlderPaymentLink: isUpgrade,
+                effectiveAt: 'immediately',
+                returnUrl,
+                idempotencyKey: makeIdempotencyKey('mavly_change_plan', [
+                  auth.user.id,
+                  attemptId,
+                  subscriptionId,
+                  plan,
+                  currentCycle,
+                ]),
+              });
+
+              if (changeResult.payment_link) {
+                const sessionKey = changeResult.payment_id ?? `pc_${attemptId}`;
+                try {
+                  await db.rpc('record_checkout_session_v2', {
+                    p_provider: 'dodo',
+                    p_session_id: sessionKey,
+                    p_user_id: auth.user.id,
+                    p_user_email: auth.user.email,
+                    p_plan: MAVLY_PLANS[plan].recordName,
+                    p_billing_cycle: currentCycle,
+                    p_amount_minor: nextMinor,
+                    p_currency: 'USD',
+                    p_attempt_id: attemptId,
+                    p_checkout_kind: 'plan_change',
+                    p_product_id: cycleProductId,
+                    p_checkout_url: changeResult.payment_link,
+                    p_target_subscription_id: subscriptionId,
+                    p_expires_at: changeResult.expires_on,
+                  });
+                } catch {
+                  // ignore
+                }
+
+                res.setHeader('Cache-Control', 'no-store');
+                res.json({
+                  errors: null,
+                  data: {
+                    requiresPaymentAction: true,
+                    checkoutUrl: changeResult.payment_link,
+                    sessionId: sessionKey,
+                    attemptId,
+                    plan,
+                    billingCycle: currentCycle,
+                    amountMinor: nextMinor,
+                    currency: 'USD',
+                  },
+                });
+                return;
+              }
+
+              await billing.reconcileSubscription(db, subscriptionId, auth.user.id).catch(() => null);
+              const entitlement = await billing.readEntitlement(db, auth.user.id);
+              res.setHeader('Cache-Control', 'no-store');
+              res.json({
+                errors: null,
+                data: {
+                  requiresPaymentAction: false,
+                  attemptId,
+                  plan: entitlement.plan,
+                  status: entitlement.status,
+                  billingCycle: entitlement.billingCycle,
+                },
+              });
+              return;
+            }
+          } catch (err) {
+            console.warn('[billing] checkout plan switch auto-routing failed', {
+              error: err instanceof Error ? err.message : String(err),
+            });
+          }
+        }
       }
     }
 
