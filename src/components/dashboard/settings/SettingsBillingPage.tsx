@@ -19,6 +19,7 @@ import {
   fetchBillingSubscription,
   formatRenewalDate,
   isPaidPlanActive,
+  syncBilling,
   type BillingPaymentRecord,
   type BillingSubscription,
 } from '../../../services/billingApi';
@@ -119,6 +120,24 @@ export const SettingsBillingPage: React.FC<SettingsBillingPageProps> = ({
       window.removeEventListener('mavly:credits-updated', onCreditsUpdated);
     };
   }, [load]);
+
+  const handleSync = useCallback(async () => {
+    if (!accessToken || isLoading || isActing) return;
+    setIsLoading(true);
+    setError(null);
+    try {
+      await syncBilling(accessToken);
+      await load();
+      window.dispatchEvent(new CustomEvent('mavly:credits-updated'));
+    } catch (err) {
+      setError(
+        err instanceof BillingApiError
+          ? err.message
+          : 'Your subscription could not be synced with Dodo Payments.'
+      );
+      setIsLoading(false);
+    }
+  }, [accessToken, isLoading, isActing, load]);
 
   const handlePortal = async () => {
     if (!accessToken || isActing) return;
@@ -247,8 +266,8 @@ export const SettingsBillingPage: React.FC<SettingsBillingPageProps> = ({
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              onClick={() => void load()}
-              disabled={isLoading}
+              onClick={() => void handleSync()}
+              disabled={isLoading || isActing}
               className="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--color-border)] bg-[var(--color-surface-elevated)] px-3 text-[12.5px] font-medium text-[var(--color-text-secondary)] transition-colors hover:border-[var(--color-accent)]/50 hover:text-[var(--color-text-primary)] disabled:cursor-not-allowed disabled:opacity-60 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)]"
             >
               <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.9} />

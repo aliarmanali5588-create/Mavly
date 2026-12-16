@@ -375,7 +375,18 @@ export function createBillingRouter(config: ServerConfig): Router {
               return;
             }
 
-            const remote = await billing.reconcileSubscription(db, subscriptionId, auth.user.id).catch(() => null);
+            const remote = await billing
+              .reconcileSubscription(db, subscriptionId, auth.user.id)
+              .catch((reconcileErr) => {
+                console.warn('[billing] checkout plan-switch reconcile failed', {
+                  subscriptionId,
+                  error:
+                    reconcileErr instanceof Error
+                      ? reconcileErr.message
+                      : String(reconcileErr),
+                });
+                return null;
+              });
             if (remote && remote.product_id && remote.product_id !== cycleProductId) {
               sendError(
                 res,
@@ -609,10 +620,10 @@ export function createBillingRouter(config: ServerConfig): Router {
     const { client: adminClient } = getSupabaseAdminClient(config);
     const db = adminClient ?? auth.client;
 
-    const entitlement = await billing.readEntitlement(db, auth.user.id);
+    let entitlement = await billing.readEntitlement(db, auth.user.id);
 
-    // A provider reconciliation keeps the stored renewal date honest without
-    // ever granting access on its own.
+    // A provider reconciliation keeps the stored plan, status, and renewal date
+    // authoritative without ever trusting client redirects.
     let renewalDate = entitlement.currentPeriodEnd;
     if (config.dodo.apiKey && entitlement.subscriptionId) {
       try {
@@ -621,6 +632,8 @@ export function createBillingRouter(config: ServerConfig): Router {
           entitlement.subscriptionId,
           auth.user.id
         );
+        entitlement = await billing.readEntitlement(db, auth.user.id);
+        renewalDate = entitlement.currentPeriodEnd;
         if (remote?.next_billing_date) {
           const parsed = new Date(remote.next_billing_date);
           if (!Number.isNaN(parsed.getTime())) {
@@ -1225,7 +1238,10 @@ export function createBillingRouter(config: ServerConfig): Router {
           })
           .then(async (resRpc) => {
             if (resRpc.error) {
-              await db.rpc('record_checkout_session', {
+              console.warn('[billing] record_checkout_session_v2 fallback', {
+                message: resRpc.error.message,
+              });
+              const v1 = await db.rpc('record_checkout_session', {
                 p_provider: 'dodo',
                 p_session_id: sessionKey,
                 p_user_id: auth.user.id,
@@ -1235,6 +1251,11 @@ export function createBillingRouter(config: ServerConfig): Router {
                 p_amount_minor: nextMinor,
                 p_currency: 'USD',
               });
+              if (v1.error) {
+                console.error('[billing] record_checkout_session failed', {
+                  message: v1.error.message,
+                });
+              }
             }
           });
 

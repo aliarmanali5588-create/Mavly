@@ -408,15 +408,20 @@ export const PricingSection: React.FC<PricingSectionProps> = ({
       return;
     }
     let cancelled = false;
-    void fetchBillingSubscription(accessToken)
-      .then((next) => {
-        if (!cancelled) setSubscriptionFallback(next);
-      })
-      .catch(() => {
-        // Keep the entitlements-derived state when this read also fails.
-      });
+    const refresh = () => {
+      void fetchBillingSubscription(accessToken)
+        .then((next) => {
+          if (!cancelled) setSubscriptionFallback(next);
+        })
+        .catch(() => {
+          // Keep the entitlements-derived state when this read also fails.
+        });
+    };
+    refresh();
+    window.addEventListener('mavly:credits-updated', refresh);
     return () => {
       cancelled = true;
+      window.removeEventListener('mavly:credits-updated', refresh);
     };
   }, [accessToken, authStatus]);
 

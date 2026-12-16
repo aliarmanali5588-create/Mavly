@@ -164,8 +164,10 @@ function normalizeSubscription(raw: unknown): DodoSubscription {
     status: asString(row.status),
     currency: asString(row.currency),
     recurring_pre_tax_amount: asNumber(row.recurring_pre_tax_amount),
-    next_billing_date: asString(row.next_billing_date),
-    previous_billing_date: asString(row.previous_billing_date),
+    next_billing_date:
+      asString(row.next_billing_date) ?? asString(row.current_period_end),
+    previous_billing_date:
+      asString(row.previous_billing_date) ?? asString(row.current_period_start),
     cancelled_at: asString(row.cancelled_at),
     cancel_at_next_billing_date:
       typeof row.cancel_at_next_billing_date === 'boolean'

@@ -9,6 +9,7 @@ import {
   createBillingCheckout,
   fetchCheckoutStatus,
   fetchCreditState,
+  syncBilling,
   type MavlyBillingCycle,
   type MavlyPlanId,
 } from '../../services/billingApi';
@@ -32,6 +33,7 @@ type CheckoutPhase =
   | 'processing'
   | 'redirecting'
   | 'confirming'
+  | 'verifying_pending'
   | 'incomplete'
   | 'success'
   | 'failed'
@@ -216,6 +218,11 @@ const PHASE_COPY: Record<
     heading: 'Verifying payment...',
     detail: 'Checking your transaction status directly with Dodo Payments.',
   },
+  verifying_pending: {
+    heading: 'Payment verification in progress',
+    detail:
+      'Your payment is still being finalized by Dodo Payments. Refresh or click Sync on Billing in a moment to see the verified update.',
+  },
   incomplete: {
     heading: 'Checkout not completed',
     detail:
@@ -342,16 +349,32 @@ export const MavlyCheckoutProvider: React.FC<MavlyCheckoutProviderProps> = ({
       }
 
       let pendingChecks = 0;
+      let sawProcessing = false;
       for (let i = 0; i < 6; i += 1) {
         if (cancelled) return;
         try {
-          const result = await fetchCheckoutStatus(accessToken, {
+          let result = await fetchCheckoutStatus(accessToken, {
             attemptId,
             sessionId,
             paymentId,
             subscriptionId,
           });
           if (cancelled) return;
+
+          if (result.status === 'processing') {
+            sawProcessing = true;
+            if (i === 5) {
+              await syncBilling(accessToken).catch(() => null);
+              if (cancelled) return;
+              result = await fetchCheckoutStatus(accessToken, {
+                attemptId,
+                sessionId,
+                paymentId,
+                subscriptionId,
+              });
+              if (cancelled) return;
+            }
+          }
 
           if (result.status === 'succeeded') {
             clearPendingAttempt();
@@ -430,10 +453,18 @@ export const MavlyCheckoutProvider: React.FC<MavlyCheckoutProviderProps> = ({
       }
 
       if (!cancelled) {
-        setMessage(
-          'Your payment is still processing with Dodo Payments. Refresh in a moment to see the verified update.'
-        );
-        setPhase('incomplete');
+        if (sawProcessing) {
+          setMessage(
+            'Your payment is still confirming with Dodo Payments. Refresh or click Sync on Billing in a moment to see the verified update.'
+          );
+          setPhase('verifying_pending');
+          window.dispatchEvent(new CustomEvent('mavly:credits-updated'));
+        } else {
+          setMessage(
+            'Checkout has not finished confirming yet. Refresh in a moment to see the verified update.'
+          );
+          setPhase('incomplete');
+        }
       }
     })();
 
@@ -769,6 +800,8 @@ export const MavlyCheckoutProvider: React.FC<MavlyCheckoutProviderProps> = ({
               >
                 {isWaiting ? (
                   <Loader2 className="h-4 w-4 animate-spin" strokeWidth={2} />
+                ) : phase === 'verifying_pending' ? (
+                  <Loader2 className="h-4 w-4" strokeWidth={2} />
                 ) : phase === 'success' ? (
                   <CheckCircle2 className="h-4 w-4" strokeWidth={2} />
                 ) : phase === 'failed' ? (

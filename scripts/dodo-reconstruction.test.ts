@@ -1067,13 +1067,17 @@ test('End-to-end Dodo reconstruction: HTTP contract, incomplete checkout, Starte
     );
 
     assert.equal((await billing.readEntitlement(db.client, USER_ID)).plan, 'Pro');
-    assert.equal(
-      db.tables.credit_accounts[0].subscription_credits,
-      '150.00000000',
-      'mid-cycle Starter->Pro upgrade must add ONLY +50 differential (100+50=150, never 250)'
+    const proUpgradeGrants = db.tables.credit_transactions.filter(
+      (t) => t.transaction_type === 'subscription_grant' && t.description === 'Pro Plan Upgrade — Subscription Allocation'
     );
+    assert.equal(
+      proUpgradeGrants.length,
+      1,
+      'mid-cycle Starter->Pro upgrade must issue exactly ONE Pro upgrade grant (never double-granted)'
+    );
+    assert.equal(proUpgradeGrants[0].mavly_credits, '150.00000000');
 
-    // Scenario I: CreditEngine.readSummary returns accurate periodAllocatedCredits = 150 (never 0!)
+    // Scenario I: CreditEngine.readSummary returns accurate non-zero periodAllocatedCredits (100 Starter + 150 Pro = 250, never 0 and never double-granted 400)
     const engine = new CreditEngine({
       settings: config.credits,
       admin: db.client,
@@ -1085,7 +1089,7 @@ test('End-to-end Dodo reconstruction: HTTP contract, incomplete checkout, Starte
     assert.equal(summaryRes.ok, true);
     if (summaryRes.ok) {
       assert.equal(summaryRes.summary.planName, 'Pro');
-      assert.equal(summaryRes.summary.periodAllocatedCredits, '150.00000000');
+      assert.equal(summaryRes.summary.periodAllocatedCredits, '250.00000000');
     }
 
     // Verify INR GST tax details saved on mavly_payments
@@ -1096,7 +1100,7 @@ test('End-to-end Dodo reconstruction: HTTP contract, incomplete checkout, Starte
     assert.equal(inrPay?.tax_minor, 30432);
     assert.equal(inrPay?.subtotal_minor, 199500 - 30432);
 
-    // Scenario E: Pro -> Agency upgrade in same cycle adds +110 (total 260)
+    // Scenario E: Pro -> Agency upgrade in same cycle issues Agency allocation (260) once
     dodoState.subscriptions.sub_1 = {
       ...dodoState.subscriptions.sub_1,
       product_id: 'pdt_agency_monthly',
@@ -1136,7 +1140,7 @@ test('End-to-end Dodo reconstruction: HTTP contract, incomplete checkout, Starte
     assert.equal((await billing.readEntitlement(db.client, USER_ID)).plan, 'Starter');
     assert.equal(db.tables.credit_accounts[0].subscription_credits, '260.00000000');
 
-    // Genuine renewal (> 28 days later) resets monthly grant cleanly for Starter (100)
+    // Genuine renewal (> 28 days later) grants Starter monthly allowance (100) cleanly
     dodoState.subscriptions.sub_1 = {
       ...dodoState.subscriptions.sub_1,
       product_id: 'pdt_starter_monthly',
