@@ -517,22 +517,10 @@ export function describeOAuthError(
   }
 
   if (
-    haystack.includes('unreserved auth signup') ||
-    haystack.includes('verified ip intelligence') ||
-    haystack.includes('security challenge')
-  ) {
-    return 'Your sign-up verification expired before completion. Please return to the login page and try again.';
-  }
-
-  if (
     haystack.includes('rate limit') ||
     haystack.includes('too many')
   ) {
     return 'Too many sign-up attempts from this connection. Please wait a moment and try again.';
-  }
-
-  if (haystack.includes('disposable')) {
-    return 'Disposable email addresses are not supported. Please use a permanent email address.';
   }
 
   if (
@@ -547,8 +535,7 @@ export function describeOAuthError(
     normalizedCode === 'server_error' ||
     normalizedCode === 'unexpected_failure' ||
     haystack.includes('database error saving new user') ||
-    haystack.includes('error running hook') ||
-    haystack.includes('signup security verification')
+    haystack.includes('error running hook')
   ) {
     return 'We could not finish creating your account right now. Please return to the login page and try again.';
   }

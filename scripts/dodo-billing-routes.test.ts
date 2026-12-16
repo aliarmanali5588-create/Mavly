@@ -47,7 +47,6 @@ const config: ServerConfig = {
   supabaseAnonKey: 'stub-anon-key',
   supabaseServiceRoleKey: '',
   supabaseAuthHookSecret: '',
-  ipInfoToken: '',
   dodo,
   vercel: resolveVercelConfig({}),
   github: resolveGitHubConfig({}),

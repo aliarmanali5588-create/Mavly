@@ -586,7 +586,6 @@ test('the webhook route rejects an invalid signature with 401 and accepts a vali
     supabaseAnonKey: 'stub-anon-key',
     supabaseServiceRoleKey: '',
     supabaseAuthHookSecret: '',
-    ipInfoToken: '',
     dodo: resolveDodoConfig(false),
     vercel: resolveVercelConfig({}),
     github: resolveGitHubConfig({

@@ -14,11 +14,6 @@ import {
   userMatchesOAuthProvider,
 } from '../../lib/authOAuth';
 import { MavlyLogo } from '../MavlyLogo';
-import { DeviceLimitModal } from './DeviceLimitModal';
-import {
-  consumeDeviceLimitAttempt,
-  releaseDeviceSignupReservation,
-} from '../../lib/deviceFingerprint';
 
 const AUTH_URL_PARAMS = [
   'code',
@@ -86,7 +81,6 @@ function cleanAuthParamsFromUrl(): void {
  */
 export const AuthCallbackPage: React.FC = () => {
   const [error, setError] = useState<string | null>(null);
-  const [deviceLimitReached, _setDeviceLimitReached] = useState(false);
   const [isCompleting, setIsCompleting] = useState(true);
 
   useEffect(() => {
@@ -129,24 +123,11 @@ export const AuthCallbackPage: React.FC = () => {
 
       if (providerError || providerErrorDescription) {
         cleanAuthParamsFromUrl();
-        consumeDeviceLimitAttempt();
-        void releaseDeviceSignupReservation();
         logAuthFailureDiagnostic('oauth_callback_provider_error', {
           provider: pendingFlow?.provider ?? null,
           error_code: providerError ?? null,
           has_description: Boolean(providerErrorDescription),
         });
-        /* IP_ACCOUNT_LIMIT_TEMPORARILY_DISABLED
-        if (
-          providerErrorDescription?.includes('DEVICE_ACCOUNT_LIMIT_REACHED') ||
-          (precheckReachedLimit &&
-            providerError?.toLowerCase().includes('hook'))
-        ) {
-          setDeviceLimitReached(true);
-          setIsCompleting(false);
-          return;
-        }
-        */
         fail(describeOAuthError(providerError, providerErrorDescription));
         return;
       }
@@ -247,8 +228,6 @@ export const AuthCallbackPage: React.FC = () => {
           expectedProvider &&
           !userMatchesOAuthProvider(verified.session.user, expectedProvider)
         ) {
-          consumeDeviceLimitAttempt();
-          void releaseDeviceSignupReservation();
           try {
             await client.auth.signOut({ scope: 'local' });
           } catch {
@@ -263,14 +242,10 @@ export const AuthCallbackPage: React.FC = () => {
           return;
         }
 
-        consumeDeviceLimitAttempt();
-        await releaseDeviceSignupReservation();
         if (!cancelled) setIsCompleting(false);
         cleanAuthParamsFromUrl();
         window.location.replace(next);
       } catch (err) {
-        consumeDeviceLimitAttempt();
-        void releaseDeviceSignupReservation();
         cleanAuthParamsFromUrl();
         const message = err instanceof Error ? err.message : '';
         const codeFromError =
@@ -300,10 +275,6 @@ export const AuthCallbackPage: React.FC = () => {
 
   return (
     <main className="flex min-h-[100dvh] w-full items-center justify-center bg-[var(--color-background)] px-4 py-10">
-      <DeviceLimitModal
-        open={deviceLimitReached}
-        onClose={() => window.location.replace('/login')}
-      />
       <section
         aria-label={error ? 'Sign-in problem' : 'Completing sign-in'}
         aria-live="polite"

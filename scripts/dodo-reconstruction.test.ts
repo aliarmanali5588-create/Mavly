@@ -208,7 +208,6 @@ function makeMockConfig(): ServerConfig {
     supabaseAnonKey: 'stub-anon-key',
     supabaseServiceRoleKey: '',
     supabaseAuthHookSecret: '',
-    ipInfoToken: '',
     dodo: resolveDodoConfig(false),
     vercel: resolveVercelConfig({}),
     github: resolveGitHubConfig({}),

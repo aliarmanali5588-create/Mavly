@@ -16,9 +16,16 @@ test('describeOAuthError returns specific non-sensitive messages for callback an
     describeOAuthError('server_error', 'Error running hook URI'),
     /could not finish creating your account/i
   );
+  // Migration 030 removed IP intelligence and the device registry, so those
+  // codes can no longer be produced by signup. They must fall through to the
+  // generic message instead of naming a security check that no longer exists.
   assert.match(
     describeOAuthError('403', 'UNRESERVED_AUTH_SIGNUP'),
-    /sign-up verification expired/i
+    /could not complete sign-in/i
+  );
+  assert.match(
+    describeOAuthError('503', 'IP_INTELLIGENCE_UNAVAILABLE'),
+    /could not complete sign-in/i
   );
   assert.match(
     describeOAuthError('rate_limited', 'RATE_LIMITED'),

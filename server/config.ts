@@ -61,7 +61,6 @@ export interface ServerConfig {
   supabaseAnonKey: string;
   supabaseServiceRoleKey: string;
   supabaseAuthHookSecret: string;
-  ipInfoToken: string;
 
   /** Dodo Payments server-side credentials. Never sent to the browser. */
   dodo: DodoPaymentsConfig;
@@ -246,7 +245,6 @@ export function assertServerConfig(): ServerConfig {
     process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() ?? '';
   const supabaseAuthHookSecret =
     process.env.SUPABASE_AUTH_HOOK_SECRET?.trim() ?? '';
-  const ipInfoToken = process.env.IPINFO_TOKEN?.trim() ?? '';
 
   const dodo = resolveDodoConfig(isProd);
   const credits = resolveCreditEngineSettings(process.env);
@@ -330,7 +328,6 @@ export function assertServerConfig(): ServerConfig {
     supabaseAnonKey,
     supabaseServiceRoleKey,
     supabaseAuthHookSecret,
-    ipInfoToken,
     dodo,
     credits,
     referrals,

@@ -173,7 +173,6 @@ function makeConfig(): ServerConfig {
     supabaseAnonKey: 'stub-anon-key',
     supabaseServiceRoleKey: '',
     supabaseAuthHookSecret: '',
-    ipInfoToken: '',
     vercel: resolveVercelConfig({}),
     github: resolveGitHubConfig({}),
     cloudflare: resolveCloudflareConfig({}),

@@ -28,7 +28,6 @@ function makeConfig(overrides: Partial<ServerConfig['dodo']> = {}): ServerConfig
     supabaseAnonKey: '',
     supabaseServiceRoleKey: '',
     supabaseAuthHookSecret: '',
-    ipInfoToken: '',
     dodo: {
       ...baseDodo,
       apiKey: 'dodo_test_123',

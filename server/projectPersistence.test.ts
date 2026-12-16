@@ -215,7 +215,6 @@ async function withServer(
     supabaseAnonKey: 'test-anon-key',
     supabaseServiceRoleKey: '',
     supabaseAuthHookSecret: '',
-    ipInfoToken: '',
     vercel: resolveVercelConfig({}),
     github: resolveGitHubConfig({}),
     cloudflare: resolveCloudflareConfig({}),

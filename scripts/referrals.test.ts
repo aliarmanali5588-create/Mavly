@@ -195,7 +195,6 @@ class InMemoryReferralEngine {
     clickId: string;
     accountCreatedAt: number;
     now: number;
-    sharedDevice?: boolean;
   }): { ok: boolean; status?: Attribution['status']; error?: string } {
     const existing = this.attributions.get(input.referredUserId);
     if (existing) return { ok: true, status: existing.status };
@@ -229,19 +228,18 @@ class InMemoryReferralEngine {
       return { ok: false, error: 'ATTRIBUTION_EXPIRED' };
     }
 
-    const blocked = input.sharedDevice === true;
     const attribution: Attribution = {
       referredUserId: input.referredUserId,
       referrerUserId: referrerProfile.userId,
       referralId: input.referralId,
       clickId: input.clickId,
-      status: blocked ? 'blocked' : 'pending',
+      status: 'pending',
     };
     this.attributions.set(input.referredUserId, attribution);
     click.claimedBy = input.referredUserId;
     this.profilesByUser.get(input.referredUserId)!.referredBy = referrerProfile.userId;
     this.events.push({
-      type: blocked ? 'attribution_blocked' : 'attribution_claimed',
+      type: 'attribution_claimed',
       referredUserId: input.referredUserId,
     });
     return { ok: true, status: attribution.status };
@@ -345,7 +343,7 @@ class InMemoryReferralEngine {
   }
 }
 
-function seedAttributedPair(options: { sharedDevice?: boolean } = {}) {
+function seedAttributedPair() {
   const engine = new InMemoryReferralEngine();
   engine.createUser('referrer');
   engine.createUser('friend');
@@ -363,7 +361,6 @@ function seedAttributedPair(options: { sharedDevice?: boolean } = {}) {
     clickId: click.clickId,
     accountCreatedAt: now - 30_000,
     now,
-    sharedDevice: options.sharedDevice,
   });
   return { engine, click, claim, now };
 }
@@ -477,7 +474,7 @@ test('first-touch attribution is permanent and ignores later claims', () => {
   );
 });
 
-test('self-referral, retroactive attribution and shared devices are blocked', () => {
+test('self-referral and retroactive attribution are blocked', () => {
   const engine = new InMemoryReferralEngine();
   engine.createUser('alice');
   engine.setSlug('alice', 'alice');
@@ -508,12 +505,10 @@ test('self-referral, retroactive attribution and shared devices are blocked', ()
     'NOT_ELIGIBLE'
   );
 
-  const { engine: sharedEngine, claim } = seedAttributedPair({ sharedDevice: true });
-  assert.equal(claim.status, 'blocked');
-  assert.equal(
-    sharedEngine.award({ referredUserId: 'friend', paymentId: 'pay_1' }).reason,
-    'ATTRIBUTION_BLOCKED'
-  );
+  // Migration 030 removed the device registry, so a second account on the
+  // same device is no longer a blocking signal.
+  const { claim } = seedAttributedPair();
+  assert.equal(claim.status, 'pending');
 });
 
 test('signup alone awards zero; the first verified paid plan awards exactly 100 once', () => {

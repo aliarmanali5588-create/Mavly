@@ -43,6 +43,7 @@ import {
 } from './context/AccountStatusContext';
 import { sanitizeRedirectPath } from './lib/authOAuth';
 import { MavlyLogo } from './components/MavlyLogo';
+import { SpeedInsights } from '@vercel/speed-insights/next';
 
 // Route and below-fold sections load on demand so the landing page does not
 // parse dashboard, workspace, admin or auth code up front.
@@ -680,6 +681,7 @@ function AppRoutes() {
 
   return (
     <MotionConfig reducedMotion="user">
+      <SpeedInsights />
       <div
         id="top"
         className="min-h-[100dvh] w-full bg-[var(--color-background)] text-[var(--color-text-primary)]"

@@ -8,7 +8,6 @@ import React, {
 } from 'react';
 import { useAuth } from './AuthContext';
 import { supabase } from '../lib/supabaseClient';
-import { recordDeviceSession } from '../lib/deviceFingerprint';
 
 export type AccountAccessStatus =
   | 'loading'
@@ -140,28 +139,7 @@ export const AccountStatusProvider: React.FC<{ children: React.ReactNode }> = ({
     }
 
     void refresh();
-    if (recordedUserRef.current !== user.id) {
-      recordedUserRef.current = user.id;
-      const provider =
-        typeof user.app_metadata?.provider === 'string'
-          ? user.app_metadata.provider
-          : 'session';
-      void recordDeviceSession({ accessToken, authProvider: provider })
-        .then((result) => {
-          if (!result.allowed) {
-            console.warn(
-              '[device-security] existing login activity was not recorded:',
-              result.errorCode ?? result.errorMessage
-            );
-          }
-        })
-        .catch((error: unknown) => {
-          console.warn(
-            '[device-security] existing login activity could not be recorded:',
-            error
-          );
-        });
-    }
+    recordedUserRef.current = user.id;
   }, [authStatus, user, accessToken, refresh]);
 
   useEffect(() => {

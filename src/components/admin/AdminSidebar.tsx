@@ -6,7 +6,6 @@ import {
   ClipboardList,
   CreditCard,
   LayoutGrid,
-  ShieldCheck,
   SlidersHorizontal,
   Users,
   X,
@@ -29,7 +28,6 @@ export const ADMIN_NAV_ITEMS: readonly {
     label: 'Platform Controls',
     icon: SlidersHorizontal,
   },
-  { route: ADMIN_ROUTES.security, label: 'Device Security', icon: ShieldCheck },
   { route: ADMIN_ROUTES.activity, label: 'Activity Log', icon: ClipboardList },
 ];
 

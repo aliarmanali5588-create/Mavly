@@ -94,21 +94,6 @@ create table if not exists public.mavly_payments (
   paid_at timestamptz,
   created_at timestamptz not null default now()
 );
-create table if not exists public.mavly_devices (
-  id uuid primary key default gen_random_uuid(),
-  exception_granted boolean not null default false
-);
-create table if not exists public.mavly_device_accounts (
-  id uuid primary key default gen_random_uuid(),
-  device_id uuid not null references public.mavly_devices (id),
-  user_id uuid not null references auth.users (id),
-  status text not null default 'active'
-);
-create table if not exists public.mavly_signup_attempts (
-  id uuid primary key default gen_random_uuid(),
-  user_id uuid references auth.users (id),
-  risk_score integer not null default 0
-);
 create table if not exists public.credit_usage_events (
   id uuid primary key default gen_random_uuid(),
   user_id uuid not null references auth.users (id) on delete cascade,
@@ -228,12 +213,9 @@ $$;
   );
   eq('retroactive attribution blocked', claim.r.error, 'NOT_ELIGIBLE');
 
-  // Shared device blocks second account.
-  const device = (await one('insert into public.mavly_devices default values returning id')).id;
-  await db.query(
-    'insert into public.mavly_device_accounts (device_id,user_id) values ($1,$2),($1,$3)',
-    [device, A, D]
-  );
+  // Migration 030 drops the device registry. referral_claim_attribution reads
+  // it inside an `exception when undefined_table` block, so attribution must
+  // still succeed with no shared-device signal.
   const dClick = await one(
     `select public.referral_track_click('alice', $1, 'mac', false, false, '{}'::jsonb, '/') as r`,
     ['d'.repeat(32)]
@@ -242,7 +224,15 @@ $$;
     'select public.referral_claim_attribution($1,$2,$3,$4,$5) as r',
     [D, referralId, dClick.r.clickId, 30, '[]']
   );
-  eq('shared device attribution blocked', claim.r.status, 'blocked');
+  eq('attribution succeeds without the device registry', claim.r.status, 'pending');
+  eq(
+    'no device risk flags remain',
+    (await one(
+      'select risk_flags from public.referral_attributions where referred_user_id=$1',
+      [D]
+    ))?.risk_flags,
+    []
+  );
 
   // Signup alone awards nothing.
   let bal = await one('select purchased_credits from public.user_credit_accounts where user_id=$1', [A]);
@@ -386,21 +376,23 @@ $$;
   const me = await one('select public.referral_me($1) as r', [A]);
   eq('me slug', me.r.slug, 'alice-design');
   eq('me aliases include retired slug', me.r.aliases.includes('alice'), true);
-  eq('me stats pending', Number(me.r.stats.pending), 1);
+  // D is now a real referral: the shared-device block no longer exists.
+  eq('me stats pending', Number(me.r.stats.pending), 2);
   eq('me stats completed', Number(me.r.stats.qualified), 2);
   eq('me stats credits earned', Number(me.r.stats.creditsEarned), 200);
   eq('me completed activity is masked', me.r.activity.some((item: any) => item.email === 'f***@example.com'), true);
   eq('me reward history has two entries', me.r.rewards.length, 2);
   eq('every reward history entry is 100', me.r.rewards.every((item: any) => Number(item.credits) === 100), true);
 
-  // Blocked attempt must not award.
+  // The shared-device block was removed with the device registry, so D's
+  // attribution is now a normal pending referral and its payment awards.
   await db.query(
     `insert into public.mavly_payments (provider, provider_payment_id, user_id, plan, amount_minor, status, provider_subscription_id, paid_at)
      values ('dodo','pay_d',$1,'Starter',1900,'succeeded','sub_d', now())`,
     [D]
   );
   award = await one('select public.referral_award($1,$2,$3) as r', [D, 'pay_d', 100]);
-  eq('blocked attribution cannot award', award.r.reason, 'ATTRIBUTION_BLOCKED');
+  eq('second account awards once the device block is gone', award.r.reason, undefined);
 
   // CRUD permissions: only trusted roles may execute award fulfillment.
   const privileges = await one(`

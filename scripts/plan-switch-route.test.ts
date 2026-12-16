@@ -322,7 +322,6 @@ function makeConfig(supabaseUrl: string, dodoUrl: string): ServerConfig {
     supabaseAnonKey: 'anon-key',
     supabaseServiceRoleKey: 'service-role-key',
     supabaseAuthHookSecret: '',
-    ipInfoToken: '',
     dodo: {
       ...baseDodo,
       apiKey: 'dodo_test_key',
