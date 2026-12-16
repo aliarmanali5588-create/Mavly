@@ -99,6 +99,7 @@ export interface VercelDomainConfig {
     | string
     | null;
   recommendedIPv4?: Array<{ rank?: number; value: string[] }>;
+  recommendedIPv6?: Array<{ rank?: number; value: string[] }>;
   verificationRecord?: { type?: string; name?: string; value?: string } | null;
 }
 

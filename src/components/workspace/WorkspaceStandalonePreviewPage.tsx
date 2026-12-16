@@ -1,23 +1,28 @@
 import React, { useMemo, useState } from 'react';
 import { IllustrativeWebsitePreview } from './IllustrativeWebsitePreview';
 import {
-  COLOR_PALETTE_PRESETS,
-  FONT_PRESETS,
   INITIAL_SITE_SETTINGS,
   PREVIEW_PAGES,
-  THEME_PRESETS,
   WORKSPACE_PREVIEW_STORAGE_KEY,
-  type ColorPalettePreset,
-  type FontPreset,
   type PreviewPageId,
-  type ThemePreset,
   type WorkspaceSiteSettings,
 } from './workspaceData';
+import {
+  createDefaultDesignSystem,
+  parseDesignSystemInput,
+  type ProjectDesignSystem,
+} from '../../../shared/designSystem';
+import {
+  fontViewFromDesign,
+  paletteViewFromDesign,
+  themeViewFromDesign,
+} from './designSystemView';
 
 interface SavedPreviewSnapshot {
   themeId?: string;
   paletteId?: string;
   fontId?: string;
+  designSystem?: unknown;
   siteSettings?: WorkspaceSiteSettings;
 }
 
@@ -45,13 +50,19 @@ export const WorkspaceStandalonePreviewPage: React.FC = () => {
 
   const [activePage, setActivePage] = useState<PreviewPageId>(initialPage);
 
-  const selectedTheme: ThemePreset =
-    THEME_PRESETS.find((t) => t.id === snapshot.themeId) ?? THEME_PRESETS[0];
-  const selectedPalette: ColorPalettePreset =
-    COLOR_PALETTE_PRESETS.find((p) => p.id === snapshot.paletteId) ??
-    COLOR_PALETTE_PRESETS[0];
-  const selectedFont: FontPreset =
-    FONT_PRESETS.find((f) => f.id === snapshot.fontId) ?? FONT_PRESETS[0];
+  const designSystem: ProjectDesignSystem = (() => {
+    if (snapshot.designSystem) {
+      const parsed = parseDesignSystemInput(snapshot.designSystem, {
+        projectId: 'sample',
+        fallback: createDefaultDesignSystem('sample'),
+      });
+      if (parsed.ok) return parsed.value;
+    }
+    return createDefaultDesignSystem('sample');
+  })();
+  const selectedTheme = themeViewFromDesign(designSystem);
+  const selectedPalette = paletteViewFromDesign(designSystem);
+  const selectedFont = fontViewFromDesign(designSystem);
   const siteSettings: WorkspaceSiteSettings =
     snapshot.siteSettings ?? INITIAL_SITE_SETTINGS;
 

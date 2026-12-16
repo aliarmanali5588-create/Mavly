@@ -87,6 +87,9 @@ class FakeVercel {
   domains = new Map<string, { projectId: string; verified: boolean }>();
   rollbacks: Array<{ projectId: string; deploymentId: string }> = [];
   readyState = 'BUILDING';
+  domainVerified = true;
+  domainVerification: Array<Record<string, unknown>> = [];
+  domainConfig: Record<string, unknown> | null = null;
   private nextId = 1;
   materializeOnCreate = false;
   failUploadSha: string | null = null;
@@ -161,8 +164,13 @@ class FakeVercel {
 
   async addProjectDomain(projectId: string, body: Record<string, unknown>): Promise<VercelResult<Record<string, unknown>>> {
     const name = String(body.name);
-    this.domains.set(name, { projectId, verified: true });
-    return ok({ name, projectId, verified: true, verification: [] });
+    this.domains.set(name, { projectId, verified: this.domainVerified });
+    return ok({
+      name,
+      projectId,
+      verified: this.domainVerified,
+      verification: this.domainVerification,
+    });
   }
 
   async getProjectDomain(projectId: string, domain: string): Promise<VercelResult<Record<string, unknown>>> {
@@ -172,7 +180,12 @@ class FakeVercel {
   }
 
   async verifyProjectDomain(projectId: string, domain: string): Promise<VercelResult<Record<string, unknown>>> {
-    return ok({ name: domain, projectId, verified: true, verification: [] });
+    return ok({
+      name: domain,
+      projectId,
+      verified: this.domainVerified,
+      verification: this.domainVerification,
+    });
   }
 
   async removeProjectDomain(): Promise<VercelResult<Record<string, unknown>>> {
@@ -180,7 +193,14 @@ class FakeVercel {
   }
 
   async getDomainConfig(): Promise<VercelResult<Record<string, unknown>>> {
-    return ok({ cnames: ['cname.vercel-dns.com'], misconfigured: false });
+    return ok(
+      this.domainConfig ?? {
+        cnames: ['cname.vercel-dns.com'],
+        configuredBy: 'CNAME',
+        misconfigured: false,
+        recommendedCNAME: [{ rank: 1, value: 'cname.vercel-dns.com' }],
+      }
+    );
   }
 
   async rollbackProject(
@@ -382,7 +402,12 @@ class MemoryRepo {
   }
 }
 
-function createHarness(options: { source?: LoadedSource } = {}) {
+function createHarness(
+  options: {
+    source?: LoadedSource;
+    checkHttps?: (hostname: string) => Promise<boolean>;
+  } = {}
+) {
   const vercel = new FakeVercel();
   const repo = new MemoryRepo();
   let sourceCalls = 0;
@@ -395,6 +420,7 @@ function createHarness(options: { source?: LoadedSource } = {}) {
       const source = options.source ?? SOURCE;
       return { ok: true, source };
     },
+    checkHttps: options.checkHttps ?? (async () => true),
   });
   return { vercel, repo, service, sourceCalls: () => sourceCalls };
 }
@@ -704,15 +730,20 @@ test('rollback returns to a verified successful deployment', async () => {
 // Domains
 // ---------------------------------------------------------------------------
 
-test('the Mavly subdomain maps to the correct project', async () => {
+test('the Mavly subdomain maps to the correct project and activates after READY', async () => {
   const h = createHarness();
   await publish(h.service, 'op-1');
   const subdomain = subdomainForProject(PROJECT, 'sites.test');
   assert.equal(subdomain.ok && subdomain.hostname, 'mavtube.sites.test');
+  const pending = h.repo.domains[0]!;
+  assert.equal(pending.vercel_project_id, h.repo.mappings[0]!.vercel_project_id);
+  assert.equal(pending.verification_state, 'deployment_pending');
+  h.vercel.readyState = 'READY';
+  await h.service.refreshStatus({ userId: USER, mavlyProjectId: PROJECT });
   const domain = h.repo.domains[0]!;
   assert.equal(domain.hostname, 'mavtube.sites.test');
   assert.equal(domain.vercel_project_id, h.repo.mappings[0]!.vercel_project_id);
-  assert.equal(domain.verification_state, 'verified');
+  assert.equal(domain.verification_state, 'active');
 });
 
 test('a duplicate hostname is rejected for another website', async () => {
@@ -797,4 +828,188 @@ test('omission rules keep local and credential files out of deployments', () => 
   }
   assert.equal(omissionReason('src/App.tsx'), null);
   assert.equal(omissionReason('.env.example'), null);
+});
+
+test('a custom domain shows exact Vercel DNS records and is active only after verification and SSL', async () => {
+  const h = createHarness();
+  await publish(h.service, 'op-1');
+  h.vercel.readyState = 'READY';
+  await h.service.refreshStatus({ userId: USER, mavlyProjectId: PROJECT });
+
+  h.vercel.domainVerified = false;
+  h.vercel.domainVerification = [
+    {
+      type: 'TXT',
+      domain: '_vercel.www.viralagent.one',
+      value: 'vc-domain-verify=abc123',
+      reason: 'Domain ownership verification',
+    },
+  ];
+  h.vercel.domainConfig = {
+    cnames: ['old-target.example'],
+    misconfigured: true,
+    recommendedCNAME: [{ rank: 1, value: 'custom.vercel-dns.com' }],
+  };
+  const attached = await h.service.attachCustomDomain({
+    userId: USER,
+    mavlyProjectId: PROJECT,
+    hostname: 'www.viralagent.one',
+  });
+  assert.equal(attached.ok, true);
+  if (!attached.ok) return;
+  assert.equal(attached.domain.active, false);
+  assert.equal(attached.domain.verificationState, 'ownership_verification_pending');
+  assert.deepEqual(
+    attached.domain.dnsInstructions.map((item) => [item.type, item.name, item.value]),
+    [
+      ['CNAME', 'www.viralagent.one', 'custom.vercel-dns.com'],
+      ['TXT', '_vercel.www.viralagent.one', 'vc-domain-verify=abc123'],
+    ]
+  );
+
+  const pendingOverview = await h.service.getDomainsOverview({
+    userId: USER,
+    mavlyProjectId: PROJECT,
+  });
+  assert.equal(pendingOverview.ok, true);
+  if (!pendingOverview.ok) return;
+  assert.equal(pendingOverview.overview.productionUrl, `https://${PROJECT}.sites.test`);
+  const pendingCustom = pendingOverview.overview.domains.find(
+    (domain) => domain.hostname === 'www.viralagent.one'
+  );
+  assert.equal(pendingCustom?.active, false);
+
+  h.vercel.domainVerified = true;
+  h.vercel.domainConfig = {
+    cnames: ['custom.vercel-dns.com'],
+    configuredBy: 'CNAME',
+    misconfigured: false,
+    recommendedCNAME: [{ rank: 1, value: 'custom.vercel-dns.com' }],
+  };
+  const verified = await h.service.refreshDomain({
+    userId: USER,
+    mavlyProjectId: PROJECT,
+    hostname: 'www.viralagent.one',
+  });
+  assert.equal(verified.ok, true);
+  if (!verified.ok) return;
+  assert.equal(verified.domain.active, true);
+  assert.equal(verified.domain.verificationState, 'active');
+  assert.equal(verified.domain.isPrimary, true);
+  const activeOverview = await h.service.getDomainsOverview({
+    userId: USER,
+    mavlyProjectId: PROJECT,
+  });
+  assert.equal(activeOverview.ok, true);
+  if (!activeOverview.ok) return;
+  assert.equal(activeOverview.overview.productionUrl, 'https://www.viralagent.one');
+  const lastUpdate = h.repo.mavlyUpdates[h.repo.mavlyUpdates.length - 1]!;
+  assert.equal(lastUpdate.production_url, 'https://www.viralagent.one');
+});
+
+test('https pending keeps a custom domain in SSL provisioning, not active', async () => {
+  let httpsReady = false;
+  const h = createHarness({ checkHttps: async () => httpsReady });
+  await publish(h.service, 'op-1');
+  h.vercel.readyState = 'READY';
+  await h.service.refreshStatus({ userId: USER, mavlyProjectId: PROJECT });
+
+  const attached = await h.service.attachCustomDomain({
+    userId: USER,
+    mavlyProjectId: PROJECT,
+    hostname: 'viralagent.one',
+  });
+  assert.equal(attached.ok, true);
+  if (!attached.ok) return;
+  assert.equal(attached.domain.verificationState, 'ssl_provisioning');
+  assert.equal(attached.domain.active, false);
+  assert.equal(attached.domain.isPrimary, false);
+
+  httpsReady = true;
+  const verified = await h.service.refreshDomain({
+    userId: USER,
+    mavlyProjectId: PROJECT,
+    hostname: 'viralagent.one',
+  });
+  assert.equal(verified.ok, true);
+  if (!verified.ok) return;
+  assert.equal(verified.domain.verificationState, 'active');
+  assert.equal(verified.domain.active, true);
+  assert.equal(verified.domain.isPrimary, true);
+});
+
+test('removing an active custom domain promotes the Mavly subdomain again', async () => {
+  const h = createHarness();
+  await publish(h.service, 'op-1');
+  h.vercel.readyState = 'READY';
+  await h.service.refreshStatus({ userId: USER, mavlyProjectId: PROJECT });
+  const attached = await h.service.attachCustomDomain({
+    userId: USER,
+    mavlyProjectId: PROJECT,
+    hostname: 'app.viralagent.one',
+  });
+  assert.equal(attached.ok, true);
+  if (!attached.ok) return;
+  assert.equal(attached.domain.isPrimary, true);
+
+  const removed = await h.service.removeDomain({
+    userId: USER,
+    mavlyProjectId: PROJECT,
+    hostname: 'app.viralagent.one',
+  });
+  assert.equal(removed.ok, true);
+  const overview = await h.service.getDomainsOverview({
+    userId: USER,
+    mavlyProjectId: PROJECT,
+  });
+  assert.equal(overview.ok, true);
+  if (!overview.ok) return;
+  assert.equal(overview.overview.productionUrl, `https://${PROJECT}.sites.test`);
+  const subdomain = overview.overview.domains.find(
+    (domain) => domain.domainType === 'mavly_subdomain'
+  );
+  assert.equal(subdomain?.isPrimary, true);
+});
+
+test('overview hides production URL before READY and disabled flag never calls providers', async () => {
+  const h = createHarness();
+  await publish(h.service, 'op-1');
+  const buildingOverview = await h.service.getDomainsOverview({
+    userId: USER,
+    mavlyProjectId: PROJECT,
+  });
+  assert.equal(buildingOverview.ok, true);
+  if (!buildingOverview.ok) return;
+  assert.equal(buildingOverview.overview.hostingState, 'building');
+  assert.equal(buildingOverview.overview.productionUrl, null);
+
+  const disabled = new VercelDeploymentService({
+    config: resolveVercelConfig({
+      VERCEL_TOKEN: 'test-token',
+      VERCEL_TEAM_ID: 'team_test',
+      VERCEL_CUSTOMER_DEPLOYMENTS_ENABLED: 'false',
+    }),
+    vercel: h.vercel as unknown as DeploymentVercelClient,
+    repo: h.repo as unknown as DeploymentRepository,
+    loadSource: async () => ({
+      ok: false,
+      code: 'DISABLED',
+      message: 'Disabled in this test.',
+    }),
+  });
+  const disabledOverview = await disabled.getDomainsOverview({
+    userId: USER,
+    mavlyProjectId: PROJECT,
+  });
+  assert.equal(disabledOverview.ok, true);
+  if (!disabledOverview.ok) return;
+  assert.equal(disabledOverview.overview.enabled, false);
+  const blocked = await disabled.attachCustomDomain({
+    userId: USER,
+    mavlyProjectId: PROJECT,
+    hostname: 'blocked.example.com',
+  });
+  assert.equal(blocked.ok, false);
+  if (blocked.ok) return;
+  assert.equal(blocked.code, 'CUSTOMER_DEPLOYMENTS_DISABLED');
 });

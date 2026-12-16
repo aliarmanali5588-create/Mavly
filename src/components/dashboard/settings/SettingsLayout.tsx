@@ -58,7 +58,7 @@ export const SettingsLayout: React.FC<SettingsLayoutProps> = ({
           WORKSPACE SETTINGS
         </p>
         <p className="mt-1 text-[13.5px] text-[var(--color-text-muted)]">
-          Account, domain previews, plan details, and billing records for Mavly.
+          Account, project domains, plan details, and billing records for Mavly.
         </p>
       </div>
 

@@ -2,6 +2,7 @@ import {
   requestTotalumApi,
   type TotalumProjectSummary,
 } from './totalumApi';
+import type { ProjectDesignSystem } from '../../shared/designSystem';
 
 export type DatabaseEnv = 'dev' | 'live';
 
@@ -70,6 +71,10 @@ export interface ProjectDomain {
   hostname: string;
   status: string;
   sslStatus: string;
+  verificationState?: string;
+  certificateStatus?: string | null;
+  httpsStatus?: string | null;
+  verified?: boolean;
   domain?: string;
   kind?: string;
   canonicalHost?: string | null;
@@ -378,4 +383,230 @@ export function getProjectState(
   );
 }
 
+export interface DesignSystemResponse {
+  designSystem: ProjectDesignSystem;
+  persisted: boolean;
+  ready: boolean;
+}
+
+export function getProjectDesignSystem(
+  accessToken: string,
+  projectId: string
+): Promise<DesignSystemResponse> {
+  return requestTotalumApi<DesignSystemResponse>(
+    projectPath(projectId, '/design-system'),
+    accessToken,
+    { timeoutMs: 25000 }
+  );
+}
+
+export function saveProjectDesignSystem(
+  accessToken: string,
+  projectId: string,
+  designSystem: ProjectDesignSystem,
+  baseRevision: number
+): Promise<{ designSystem: ProjectDesignSystem }> {
+  return requestTotalumApi<{ designSystem: ProjectDesignSystem }>(
+    projectPath(projectId, '/design-system'),
+    accessToken,
+    {
+      method: 'PUT',
+      body: { designSystem, baseRevision },
+      timeoutMs: 25000,
+    }
+  );
+}
+
+export function createDesignPreviewSession(
+  accessToken: string,
+  projectId: string,
+  designSystem: ProjectDesignSystem
+): Promise<{ url: string; snapshotId: string }> {
+  return requestTotalumApi<{ url: string; snapshotId: string }>(
+    projectPath(projectId, '/design-system/preview-session'),
+    accessToken,
+    {
+      method: 'POST',
+      body: { designSystem },
+      timeoutMs: 25000,
+    }
+  );
+}
+
+export function generateAiDesignSystem(
+  accessToken: string,
+  projectId: string,
+  prompt: string
+): Promise<{ designSystem: ProjectDesignSystem }> {
+  return requestTotalumApi<{ designSystem: ProjectDesignSystem }>(
+    projectPath(projectId, '/design-system/generate'),
+    accessToken,
+    {
+      method: 'POST',
+      body: { prompt },
+      timeoutMs: 60000,
+    }
+  );
+}
+
 export type { TotalumProjectSummary };
+
+export interface HostingDnsInstruction {
+  type: string;
+  name: string;
+  value: string;
+  purpose: string;
+}
+
+export interface HostingDomain {
+  hostname: string;
+  domainType: 'mavly_subdomain' | 'custom';
+  vercelProjectId: string;
+  verificationState: string;
+  verified: boolean;
+  active: boolean;
+  isPrimary: boolean;
+  verification: unknown;
+  dnsRecords: unknown;
+  dnsInstructions: HostingDnsInstruction[];
+  requiresDns: boolean;
+  cloudflareRecordId: string | null;
+  dnsRecordType: string | null;
+  dnsRecordContent: string | null;
+  dnsProxied: boolean | null;
+  dnsTtl: number | null;
+  cloudflareStatus: string | null;
+  vercelVerificationState: string | null;
+  certificateState: string | null;
+  httpsState: string | null;
+  lastVerifiedAt: string | null;
+  lastProviderErrorCode: string | null;
+}
+
+export interface HostingOverview {
+  provider: 'vercel';
+  enabled: boolean;
+  configured: boolean;
+  configErrors: string[];
+  dnsAutomation: {
+    enabled: boolean;
+    configured: boolean;
+    zoneName: string;
+    customerSubdomainSuffix: string;
+    apiHealthy: boolean | null;
+    lastCheckedAt: string | null;
+    lastError: string | null;
+  } | null;
+  project: {
+    vercelProjectId: string;
+    vercelProjectName: string;
+    vercelTeamId: string | null;
+    framework: string | null;
+    productionDomain: string | null;
+    vercelProjectUrl: string | null;
+    latestSuccessfulDeploymentId: string | null;
+    deploymentStatus: string;
+    createdAt: string;
+    updatedAt: string;
+  } | null;
+  deployment: {
+    id: string;
+    operationId: string;
+    state: string;
+    step: string | null;
+    deploymentId: string | null;
+    deploymentUrl: string | null;
+    target: string;
+    errorMessage: string | null;
+    errorDetails: Record<string, unknown> | null;
+    isCurrentProduction: boolean;
+    createdAt: string;
+    readyAt: string | null;
+  } | null;
+  hostingState:
+    | 'not_published'
+    | 'project_pending'
+    | 'deployment_pending'
+    | 'building'
+    | 'ready'
+    | 'failed'
+    | 'cancelled';
+  productionUrl: string | null;
+  subdomain: {
+    expectedHostname: string;
+    domain: HostingDomain | null;
+    active: boolean;
+  };
+  domains: HostingDomain[];
+}
+
+export function getProjectHosting(
+  accessToken: string,
+  projectId: string
+): Promise<HostingOverview> {
+  return requestTotalumApi<HostingOverview>(
+    projectPath(projectId, '/domains'),
+    accessToken,
+    { timeoutMs: 30000 }
+  );
+}
+
+export function attachCustomProjectDomain(
+  accessToken: string,
+  projectId: string,
+  hostname: string
+): Promise<ProjectDomain & { domain?: HostingDomain }> {
+  return requestTotalumApi<ProjectDomain & { domain?: HostingDomain }>(
+    projectPath(projectId, '/domains/custom'),
+    accessToken,
+    {
+      method: 'POST',
+      body: { hostname },
+      timeoutMs: 30000,
+    }
+  );
+}
+
+export function attachProjectSubdomain(
+  accessToken: string,
+  projectId: string
+): Promise<ProjectDomain & { domain?: HostingDomain }> {
+  return requestTotalumApi<ProjectDomain & { domain?: HostingDomain }>(
+    projectPath(projectId, '/domains/subdomain'),
+    accessToken,
+    {
+      method: 'POST',
+      timeoutMs: 30000,
+    }
+  );
+}
+
+export function verifyProjectHostingDomain(
+  accessToken: string,
+  projectId: string,
+  hostname: string
+): Promise<ProjectDomain & { domain?: HostingDomain }> {
+  return requestTotalumApi<ProjectDomain & { domain?: HostingDomain }>(
+    projectPath(projectId, `/domains/${encodeURIComponent(hostname)}/verify`),
+    accessToken,
+    {
+      method: 'POST',
+      timeoutMs: 30000,
+    }
+  );
+}
+
+export function removeProjectHostingDomain(
+  accessToken: string,
+  projectId: string,
+  hostname: string
+): Promise<{ removed: boolean }> {
+  return requestTotalumApi<{ removed: boolean }>(
+    projectPath(projectId, `/domains/${encodeURIComponent(hostname)}`),
+    accessToken,
+    {
+      method: 'DELETE',
+      timeoutMs: 30000,
+    }
+  );
+}

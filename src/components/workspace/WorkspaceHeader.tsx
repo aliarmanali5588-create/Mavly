@@ -43,6 +43,52 @@ import {
 const easeMinimal = [0.16, 1, 0.3, 1] as const;
 const easeSegmented = [0.4, 0, 0.2, 1] as const;
 
+type PublishUiState =
+  | 'not_published'
+  | 'building'
+  | 'deploying'
+  | 'domain_pending'
+  | 'published'
+  | 'failed';
+
+function resolvePublishUiState(
+  deployState: WorkspaceDeployState | undefined,
+  productionUrl: string | null
+): PublishUiState {
+  const status = (deployState?.status || 'not_deployed').trim().toLowerCase();
+  if (
+    status === 'failed' ||
+    status === 'error' ||
+    status === 'cancelled' ||
+    status === 'canceled' ||
+    status === 'reconciliation_required'
+  ) {
+    return 'failed';
+  }
+  if (status === 'published' || status === 'deployment_ready') {
+    return productionUrl ? 'published' : 'domain_pending';
+  }
+  if (status === 'building' || status === 'build') return 'building';
+  if (
+    deployState?.isDeploying ||
+    status === 'queued' ||
+    status === 'preparing_files' ||
+    status === 'creating_vercel_project' ||
+    status === 'uploading_files' ||
+    status === 'creating_deployment' ||
+    status === 'domain_verifying' ||
+    status === 'deploying' ||
+    status === 'running' ||
+    status === 'upload' ||
+    status === 'migration' ||
+    status === 'probe' ||
+    status === 'fixing'
+  ) {
+    return 'deploying';
+  }
+  return 'not_published';
+}
+
 export interface WorkspaceDeployState {
   status: string;
   step: string | null;
@@ -50,6 +96,7 @@ export interface WorkspaceDeployState {
   needsDestructiveConfirm: boolean;
   errorMessage: string | null;
   deploymentUrl?: string | null;
+  productionUrl?: string | null;
   canRollback?: boolean;
   lastSuccessfulDeploymentId?: string | null;
 }
@@ -125,6 +172,7 @@ export const WorkspaceHeader: React.FC<WorkspaceHeaderProps> = ({
   const [pageDropdownOpen, setPageDropdownOpen] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
   const [copiedShareUrl, setCopiedShareUrl] = useState(false);
+  const [copiedProductionUrl, setCopiedProductionUrl] = useState(false);
   const [isReloading, setIsReloading] = useState(false);
 
   const creditsRef = useRef<HTMLDivElement>(null);
@@ -134,7 +182,31 @@ export const WorkspaceHeader: React.FC<WorkspaceHeaderProps> = ({
   const pageDropdownMobileRef = useRef<HTMLDivElement>(null);
   const moreRef = useRef<HTMLDivElement>(null);
   const copyTimerRef = useRef<number | null>(null);
+  const productionCopyTimerRef = useRef<number | null>(null);
   const reloadTimerRef = useRef<number | null>(null);
+
+  // Never show a Totalum runtime URL as the customer production URL.
+  const safeProductionUrl =
+    productionUrl && !/totalum-project\.com/i.test(productionUrl)
+      ? productionUrl
+      : null;
+  const publishUiState = resolvePublishUiState(deployState, safeProductionUrl);
+  const publishBusy =
+    publishUiState === 'building' || publishUiState === 'deploying';
+  const shownProductionUrl =
+    publishUiState === 'published' ? safeProductionUrl : null;
+  const publishStatusLabel =
+    publishUiState === 'not_published'
+      ? 'Not Deployed'
+      : publishUiState === 'building'
+        ? 'Building'
+        : publishUiState === 'deploying'
+          ? 'Deploying to Vercel'
+          : publishUiState === 'domain_pending'
+            ? 'Deployment Ready'
+            : publishUiState === 'published'
+              ? 'Published'
+              : 'Deployment Failed';
 
   const activePageLabel =
     PREVIEW_PAGES.find((p) => p.id === activePage)?.label ?? 'Home';
@@ -185,16 +257,19 @@ export const WorkspaceHeader: React.FC<WorkspaceHeaderProps> = ({
       if (reloadTimerRef.current !== null) {
         window.clearTimeout(reloadTimerRef.current);
       }
+      if (productionCopyTimerRef.current !== null) {
+        window.clearTimeout(productionCopyTimerRef.current);
+      }
     };
   }, []);
 
   const effectiveShareUrl = isLiveProject
-    ? productionUrl || livePreviewUrl || ILLUSTRATIVE_PREVIEW_URL
+    ? safeProductionUrl || livePreviewUrl || ILLUSTRATIVE_PREVIEW_URL
     : ILLUSTRATIVE_PREVIEW_URL;
 
   const effectiveExternalHref =
-    isLiveProject && (livePreviewUrl || productionUrl)
-      ? (livePreviewUrl || productionUrl)!
+    isLiveProject && (livePreviewUrl || safeProductionUrl)
+      ? (livePreviewUrl || safeProductionUrl)!
       : standalonePreviewHref;
 
   const handleCopyPreviewLink = async () => {
@@ -212,6 +287,25 @@ export const WorkspaceHeader: React.FC<WorkspaceHeaderProps> = ({
     copyTimerRef.current = window.setTimeout(() => {
       setCopiedShareUrl(false);
       copyTimerRef.current = null;
+    }, 2200);
+  };
+
+  const handleCopyProductionUrl = async () => {
+    if (!shownProductionUrl) return;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(shownProductionUrl);
+      }
+    } catch {
+      // Clipboard fallback
+    }
+    setCopiedProductionUrl(true);
+    if (productionCopyTimerRef.current !== null) {
+      window.clearTimeout(productionCopyTimerRef.current);
+    }
+    productionCopyTimerRef.current = window.setTimeout(() => {
+      setCopiedProductionUrl(false);
+      productionCopyTimerRef.current = null;
     }, 2200);
   };
 
@@ -727,7 +821,7 @@ export const WorkspaceHeader: React.FC<WorkspaceHeaderProps> = ({
                       </h2>
                       <p className="mt-0.5 text-[12px] leading-[1.45] text-[var(--color-text-muted)]">
                         {isLiveProject
-                          ? productionUrl
+                          ? safeProductionUrl
                             ? 'Live published production link ready to share.'
                             : 'Development preview link for testing your build.'
                           : 'Illustrative preview URL. Live publishing and sharing permissions are not connected yet.'}
@@ -842,7 +936,9 @@ export const WorkspaceHeader: React.FC<WorkspaceHeaderProps> = ({
                   {isLiveProject ? (
                     <>
                       <p className="mt-3 text-[12.5px] leading-[1.55] text-[var(--color-text-secondary)]">
-                        Build and deploy your latest generated website to Vercel, then publish it on your production address.
+                        {publishUiState === 'not_published'
+                          ? 'Your website is currently available in preview. Publish it to make it publicly accessible.'
+                          : 'Build and deploy your latest generated website to Vercel, then publish it on your production address.'}
                       </p>
 
                       {deployState && (
@@ -862,37 +958,72 @@ export const WorkspaceHeader: React.FC<WorkspaceHeaderProps> = ({
                             )}
                           </div>
                           <p className="mt-1 flex items-center gap-1.5 font-medium text-[var(--color-text-primary)]">
-                            {deployState.isDeploying && (
+                            {(publishBusy || deployState.isDeploying) && (
                               <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--color-accent)]" />
                             )}
-                            <span>
-                              {deployState.step
-                                ? `${deployState.status} · ${deployState.step}`
-                                : deployState.status || 'Not deployed'}
-                            </span>
+                            <span>{publishStatusLabel}</span>
                           </p>
+                          {publishUiState === 'building' && (
+                            <p className="mt-1 text-[11.5px] text-[var(--color-text-muted)]">
+                              Building your latest website on Vercel.
+                            </p>
+                          )}
+                          {publishUiState === 'deploying' && (
+                            <p className="mt-1 text-[11.5px] text-[var(--color-text-muted)]">
+                              Uploading files and starting the Vercel deployment.
+                            </p>
+                          )}
+                          {publishUiState === 'domain_pending' && (
+                            <>
+                              <p className="mt-1 text-[11.5px] font-medium text-[var(--color-accent)]">
+                                Domain Configuration Pending
+                              </p>
+                              <p className="mt-1 text-[11.5px] text-[var(--color-text-muted)]">
+                                DNS and SSL verification is still pending. The production URL appears after verification.
+                              </p>
+                            </>
+                          )}
                         </div>
                       )}
 
-                      {productionUrl && (
+                      {shownProductionUrl && (
                         <div className="mt-2.5 rounded-xl border border-[var(--color-accent)]/30 bg-[var(--color-accent-tint-soft)] px-3 py-2 text-[12px]">
-                          <span className="block text-[10.5px] font-medium uppercase tracking-[0.05em] text-[var(--color-text-muted)]">
-                            Production URL
-                          </span>
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[10.5px] font-medium uppercase tracking-[0.05em] text-[var(--color-text-muted)]">
+                              Production URL
+                            </span>
+                            <button
+                              type="button"
+                              onClick={handleCopyProductionUrl}
+                              className="inline-flex cursor-pointer items-center gap-1 text-[11px] font-medium text-[var(--color-accent)] hover:underline"
+                            >
+                              {copiedProductionUrl ? (
+                                <>
+                                  <Check className="h-3.5 w-3.5" strokeWidth={2} />
+                                  <span>Copied</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Copy className="h-3.5 w-3.5" strokeWidth={1.85} />
+                                  <span>Copy</span>
+                                </>
+                              )}
+                            </button>
+                          </div>
                           <a
-                            href={productionUrl}
+                            href={shownProductionUrl}
                             target="_blank"
                             rel="noopener noreferrer"
                             className="mt-0.5 flex items-center justify-between gap-2 font-medium text-[var(--color-accent)] hover:underline"
                           >
-                            <span className="truncate">{productionUrl}</span>
+                            <span className="truncate">{shownProductionUrl}</span>
                             <ExternalLink className="h-3.5 w-3.5 shrink-0" />
                           </a>
                         </div>
                       )}
 
                       {deployState?.deploymentUrl &&
-                        deployState.deploymentUrl !== productionUrl && (
+                        deployState.deploymentUrl !== shownProductionUrl && (
                           <div className="mt-2 rounded-xl border border-[var(--color-divider)] bg-[var(--color-surface-subtle)] px-3 py-2 text-[12px]">
                             <span className="block text-[10.5px] font-medium uppercase tracking-[0.05em] text-[var(--color-text-muted)]">
                               Vercel deployment
@@ -939,14 +1070,16 @@ export const WorkspaceHeader: React.FC<WorkspaceHeaderProps> = ({
                         </div>
                       )}
 
-                      {deployState?.errorMessage && !deployState.needsDestructiveConfirm && (
-                        <p
-                          role="alert"
-                          className="mt-2.5 rounded-lg border border-[var(--color-danger-border)] bg-[var(--color-danger-bg)] px-2.5 py-2 text-[12px] text-[var(--color-danger)]"
-                        >
-                          {deployState.errorMessage}
-                        </p>
-                      )}
+                      {(deployState?.errorMessage || publishUiState === 'failed') &&
+                        !deployState?.needsDestructiveConfirm && (
+                          <p
+                            role="alert"
+                            className="mt-2.5 rounded-lg border border-[var(--color-danger-border)] bg-[var(--color-danger-bg)] px-2.5 py-2 text-[12px] text-[var(--color-danger)]"
+                          >
+                            {deployState?.errorMessage ||
+                              'The deployment failed. Please try again.'}
+                          </p>
+                        )}
 
                       <div className="mt-3.5 flex items-center justify-between gap-2">
                         <button
@@ -977,17 +1110,22 @@ export const WorkspaceHeader: React.FC<WorkspaceHeaderProps> = ({
                           type="button"
                           variant="primary"
                           size="sm"
-                          disabled={Boolean(deployState?.isDeploying)}
+                          disabled={Boolean(deployState?.isDeploying) || publishBusy}
                           onClick={() => onTriggerDeploy?.(false)}
                         >
-                          {deployState?.isDeploying ? (
+                          {deployState?.isDeploying || publishBusy ? (
                             <>
                               <Loader2 className="h-3.5 w-3.5 animate-spin" />
                               <span>Deploying...</span>
                             </>
                           ) : (
                             <span>
-                              {productionUrl ? 'Republish' : 'Publish to Live'}
+                              {publishUiState === 'published' ||
+                              publishUiState === 'domain_pending'
+                                ? 'Republish'
+                                : publishUiState === 'failed'
+                                  ? 'Retry Publish'
+                                  : 'Publish to Live'}
                             </span>
                           )}
                         </MavlyButton>

@@ -97,11 +97,6 @@ function normalizeRemotePreviewUrl(
   );
 }
 
-function normalizeRemoteProductionUrl(
-  remote: Record<string, unknown>
-): string | null {
-  return normalizeRemoteUrl(remote.productionProjectUrl);
-}
 
 function clientOptions(accessToken?: string) {
   return {
@@ -508,7 +503,9 @@ export async function reconcileOwnedProjectFromRemoteDb(
           ? input.remote.agentProcessStatus
           : 'queued',
       preview_url: normalizeRemotePreviewUrl(input.remote),
-      production_url: normalizeRemoteProductionUrl(input.remote),
+      // Totalum hosts preview/runtime only. The customer production URL is
+      // written only after a Vercel production deployment is confirmed.
+      production_url: null,
       deployment_status: 'not_deployed',
       last_build_error: null,
     });

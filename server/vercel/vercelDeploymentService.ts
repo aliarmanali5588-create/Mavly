@@ -21,7 +21,12 @@ import {
   type FrameworkBuildConfig,
 } from './vercelFramework.ts';
 import type { LoadedSource } from './totalumSource.ts';
-import type { DnsAutomation } from '../cloudflare/dnsAutomationTypes.ts';
+import type {
+  DnsAutomation,
+  DnsAutomationStatusSummary,
+} from '../cloudflare/dnsAutomationTypes.ts';
+import type { ProjectDesignSystem } from '../../shared/designSystem.ts';
+import { applyDesignSystemToSource } from '../designSystem/sourceInjection.ts';
 
 /**
  * Orchestrates one Mavly publish operation against Vercel.
@@ -91,6 +96,10 @@ export interface ServiceDeps {
   ) => Promise<
     { ok: true; source: LoadedSource } | { ok: false; code: string; message: string }
   >;
+  /** Loads the latest persisted per-project design system for publishing. */
+  loadDesignSystem?: (mavlyProjectId: string) => Promise<ProjectDesignSystem | null>;
+  /** Optional HTTPS readiness probe used for custom domain verification. */
+  checkHttps?: (hostname: string) => Promise<boolean>;
   now?: () => Date;
 }
 
@@ -140,14 +149,24 @@ export interface PublishSuccess extends DeploymentView {
   warnings: string[];
 }
 
+export interface DomainDnsInstruction {
+  type: string;
+  name: string;
+  value: string;
+  purpose: string;
+}
+
 export interface DomainView {
   hostname: string;
   domainType: 'mavly_subdomain' | 'custom';
+  vercelProjectId: string;
   verificationState: string;
   verified: boolean;
+  active: boolean;
   isPrimary: boolean;
   verification: unknown;
   dnsRecords: unknown;
+  dnsInstructions: DomainDnsInstruction[];
   requiresDns: boolean;
   cloudflareRecordId: string | null;
   dnsRecordType: string | null;
@@ -160,6 +179,55 @@ export interface DomainView {
   httpsState: string | null;
   lastVerifiedAt: string | null;
   lastProviderErrorCode: string | null;
+}
+
+export interface HostingOverview {
+  provider: 'vercel';
+  enabled: boolean;
+  configured: boolean;
+  configErrors: string[];
+  dnsAutomation: DnsAutomationStatusSummary | null;
+  project: {
+    vercelProjectId: string;
+    vercelProjectName: string;
+    vercelTeamId: string | null;
+    framework: string | null;
+    productionDomain: string | null;
+    vercelProjectUrl: string | null;
+    latestSuccessfulDeploymentId: string | null;
+    deploymentStatus: string;
+    createdAt: string;
+    updatedAt: string;
+  } | null;
+  deployment: {
+    id: string;
+    operationId: string;
+    state: string;
+    step: string | null;
+    deploymentId: string | null;
+    deploymentUrl: string | null;
+    target: string;
+    errorMessage: string | null;
+    errorDetails: Record<string, unknown> | null;
+    isCurrentProduction: boolean;
+    createdAt: string;
+    readyAt: string | null;
+  } | null;
+  hostingState:
+    | 'not_published'
+    | 'project_pending'
+    | 'deployment_pending'
+    | 'building'
+    | 'ready'
+    | 'failed'
+    | 'cancelled';
+  productionUrl: string | null;
+  subdomain: {
+    expectedHostname: string;
+    domain: DomainView | null;
+    active: boolean;
+  };
+  domains: DomainView[];
 }
 
 const ACTIVE_STATES = new Set<DeploymentState>([
@@ -273,6 +341,163 @@ export function isValidCustomHostname(hostname: string): boolean {
   return true;
 }
 
+function recordOf(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function normalizedHost(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim().toLowerCase().replace(/\.$/, '');
+  return trimmed || null;
+}
+
+function normalizedRecordType(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const type = value.trim().toUpperCase();
+  return ['A', 'AAAA', 'CNAME', 'TXT'].includes(type) ? type : null;
+}
+
+/**
+ * Extracts the exact DNS records Vercel recommends or requires. The service
+ * never guesses a target: only values returned by Vercel or a managed
+ * Cloudflare record already persisted by Mavly are shown.
+ */
+export function buildDomainDnsInstructions(input: {
+  hostname: string;
+  verification?: unknown;
+  dnsConfig?: unknown;
+  cloudflareRecordType?: string | null;
+  cloudflareRecordContent?: string | null;
+}): DomainDnsInstruction[] {
+  const hostname = input.hostname.trim().toLowerCase().replace(/\.$/, '');
+  const out: DomainDnsInstruction[] = [];
+  const add = (
+    typeValue: unknown,
+    nameValue: unknown,
+    contentValue: unknown,
+    purpose: string
+  ) => {
+    const type = normalizedRecordType(typeValue);
+    const value = typeof contentValue === 'string' ? contentValue.trim() : '';
+    if (!type || !value) return;
+    const name = normalizedHost(nameValue) ?? hostname;
+    if (out.some((item) => item.type === type && item.name === name && item.value === value)) {
+      return;
+    }
+    out.push({ type, name, value, purpose });
+  };
+
+  if (input.cloudflareRecordType && input.cloudflareRecordContent) {
+    add(
+      input.cloudflareRecordType,
+      hostname,
+      input.cloudflareRecordContent,
+      'Route traffic to Vercel'
+    );
+  }
+
+  const config = recordOf(input.dnsConfig);
+  if (config) {
+    const rankOne = (value: unknown): string[] => {
+      if (typeof value === 'string') return value.trim() ? [value] : [];
+      const asTargets = (raw: unknown): string[] => {
+        if (typeof raw === 'string') return raw.trim() ? [raw] : [];
+        if (!Array.isArray(raw)) return [];
+        return raw.filter(
+          (item): item is string => typeof item === 'string' && item.trim() !== ''
+        );
+      };
+      const single = recordOf(value);
+      if (single) return asTargets(single.value);
+      if (!Array.isArray(value)) return [];
+      const entries = value
+        .map((entry) => recordOf(entry))
+        .filter((entry): entry is Record<string, unknown> => entry !== null)
+        .sort((a, b) => Number(a.rank ?? Number.MAX_SAFE_INTEGER) - Number(b.rank ?? Number.MAX_SAFE_INTEGER));
+      const chosen = entries.find((entry) => entry.rank === 1) ?? entries[0];
+      return chosen ? asTargets(chosen.value) : [];
+    };
+
+    for (const target of rankOne(config.recommendedCNAME)) {
+      add('CNAME', hostname, target, 'Route traffic to Vercel');
+    }
+    for (const target of rankOne(config.recommendedIPv4)) {
+      add('A', hostname, target, 'Route traffic to Vercel');
+    }
+    for (const target of rankOne(config.recommendedIPv6)) {
+      add('AAAA', hostname, target, 'Route traffic to Vercel');
+    }
+
+    const configuredBy = typeof config.configuredBy === 'string' ? config.configuredBy.toUpperCase() : '';
+    if (out.length === 0 && config.misconfigured !== true) {
+      if (configuredBy === 'CNAME' && Array.isArray(config.cnames)) {
+        for (const target of config.cnames) add('CNAME', hostname, target, 'Route traffic to Vercel');
+      }
+      if ((configuredBy === 'A' || configuredBy === 'A_RECORD') && Array.isArray(config.aRecords)) {
+        for (const target of config.aRecords) add('A', hostname, target, 'Route traffic to Vercel');
+      }
+    }
+
+    const verificationRecord = recordOf(config.verificationRecord);
+    if (verificationRecord) {
+      add(
+        verificationRecord.type,
+        verificationRecord.name,
+        verificationRecord.value,
+        'Verify domain ownership'
+      );
+    }
+  }
+
+  if (Array.isArray(input.verification)) {
+    for (const item of input.verification) {
+      const challenge = recordOf(item);
+      if (!challenge) continue;
+      add(
+        challenge.type,
+        challenge.domain ?? challenge.name,
+        challenge.value,
+        typeof challenge.reason === 'string' && challenge.reason.trim()
+          ? challenge.reason
+          : 'Verify domain ownership'
+      );
+    }
+  } else {
+    const challenge = recordOf(input.verification);
+    if (challenge) {
+      add(
+        challenge.type,
+        challenge.domain ?? challenge.name,
+        challenge.value,
+        typeof challenge.reason === 'string' && challenge.reason.trim()
+          ? challenge.reason
+          : 'Verify domain ownership'
+      );
+    }
+  }
+
+  return out;
+}
+
+async function defaultCheckHttps(hostname: string): Promise<boolean> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8_000);
+  try {
+    const response = await fetch(`https://${hostname}/`, {
+      method: 'GET',
+      redirect: 'manual',
+      signal: controller.signal,
+    });
+    return response.status < 500;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 function isActiveState(state: string | null): boolean {
   return Boolean(state && ACTIVE_STATES.has(state as DeploymentState));
 }
@@ -314,19 +539,29 @@ export function summarizeBuildEvents(
 }
 
 function isVerifiedState(state: string): boolean {
-  return state === 'verified' || state === 'active';
+  return state === 'active';
 }
 
 function domainView(record: VercelDomainRecord): DomainView {
+  const active = record.verification_state === 'active';
   return {
     hostname: record.hostname,
     domainType: record.domain_type,
+    vercelProjectId: record.vercel_project_id,
     verificationState: record.verification_state,
-    verified: isVerifiedState(record.verification_state),
+    verified: active,
+    active,
     isPrimary: record.is_primary,
     verification: record.verification,
     dnsRecords: record.dns_records,
-    requiresDns: !isVerifiedState(record.verification_state),
+    dnsInstructions: buildDomainDnsInstructions({
+      hostname: record.hostname,
+      verification: record.verification,
+      dnsConfig: record.dns_records,
+      cloudflareRecordType: record.dns_record_type ?? null,
+      cloudflareRecordContent: record.dns_record_content ?? null,
+    }),
+    requiresDns: !active,
     cloudflareRecordId: record.cloudflare_record_id ?? null,
     dnsRecordType: record.dns_record_type ?? null,
     dnsRecordContent: record.dns_record_content ?? null,
@@ -358,6 +593,55 @@ export class VercelDeploymentService {
     return this.deps.vercel;
   }
 
+  private async probeHttps(hostname: string): Promise<boolean> {
+    try {
+      if (this.deps.checkHttps) return await this.deps.checkHttps(hostname);
+      return await defaultCheckHttps(hostname);
+    } catch {
+      return false;
+    }
+  }
+
+  /** Recomputes the single active primary domain and persists the resulting production URL. */
+  private async syncPrimaryDomain(
+    mavlyProjectId: string,
+    mapping: VercelProjectMapping,
+    preferHostname?: string
+  ): Promise<string | null> {
+    const domains = await this.repo.listDomains(mavlyProjectId);
+    const active = domains.filter((domain) => isVerifiedState(domain.verification_state));
+    const preferred =
+      (preferHostname ? active.find((d) => d.hostname === preferHostname) : null) ??
+      active.find((domain) => domain.is_primary) ??
+      active.find((domain) => domain.domain_type === 'mavly_subdomain') ??
+      active[0] ??
+      null;
+    await this.repo.clearPrimaryDomains(mavlyProjectId);
+    if (preferred) {
+      await this.repo.updateDomain(preferred.id, { is_primary: true });
+    }
+    const productionDomain = preferred?.hostname ?? null;
+    if (mapping.production_domain !== productionDomain) {
+      await this.repo.updateProjectMapping(mapping.id, {
+        production_domain: productionDomain,
+      });
+    }
+    if (mapping.latest_successful_deployment_id) {
+      try {
+        await this.repo.updateMavlyProjectDeployment(
+          mavlyProjectId,
+          mapping.mavly_owner_id,
+          { production_url: productionDomain ? `https://${productionDomain}` : null }
+        );
+      } catch (err) {
+        console.error('[vercel] primary domain production URL write failed:', {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+    return productionDomain;
+  }
+
   private get repo(): DeploymentRepository {
     return this.deps.repo;
   }
@@ -383,15 +667,35 @@ export class VercelDeploymentService {
     return null;
   }
 
+  private teamFailure(mapping: VercelProjectMapping): ServiceFailure | null {
+    if (
+      mapping.vercel_team_id &&
+      this.config.teamId &&
+      mapping.vercel_team_id !== this.config.teamId
+    ) {
+      return {
+        ok: false,
+        status: 409,
+        code: 'VERCEL_TEAM_MISMATCH',
+        message:
+          'This Vercel project does not belong to the configured Mavly team. No domain action was performed.',
+      };
+    }
+    return null;
+  }
+
   private viewFromRecord(
     record: VercelDeploymentRecord,
     mapping: VercelProjectMapping | null,
     lastSuccessfulId: string | null
   ): DeploymentView {
+    // A production URL is the customer's verified domain after at least one
+    // successful production deployment, never the raw Vercel deployment URL
+    // and never Totalum preview hosting.
     const productionUrl =
-      mapping?.production_domain
+      mapping?.production_domain && mapping.latest_successful_deployment_id
         ? `https://${mapping.production_domain}`
-        : deploymentHttpUrl(record.vercel_deployment_url);
+        : null;
     return {
       ok: true,
       status: record.state,
@@ -430,7 +734,10 @@ export class VercelDeploymentService {
       input.mavlyProjectId,
       input.userId
     );
-    if (existing) return { ok: true, mapping: existing };
+    if (existing) {
+      const teamFailure = this.teamFailure(existing);
+      return teamFailure ?? { ok: true, mapping: existing };
+    }
 
     const name = buildVercelProjectName(
       this.config.projectPrefix,
@@ -690,9 +997,23 @@ export class VercelDeploymentService {
     }
     const buildConfig = detection.config;
 
-    const deployableFiles: SourceFile[] = [...source.source.files];
+    const baseDeployableFiles: SourceFile[] = [...source.source.files];
     if (buildConfig.needsSpaFallback && !filesByName.has('vercel.json')) {
-      deployableFiles.push({ path: 'vercel.json', content: spaFallbackFile() });
+      baseDeployableFiles.push({ path: 'vercel.json', content: spaFallbackFile() });
+    }
+
+    let deployableFiles = baseDeployableFiles;
+    if (this.deps.loadDesignSystem) {
+      try {
+        const design = await this.deps.loadDesignSystem(input.mavlyProjectId);
+        if (design) {
+          deployableFiles = applyDesignSystemToSource(baseDeployableFiles, design);
+        }
+      } catch (err) {
+        console.error('[design-system] publish injection read failed:', {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
     }
 
     const manifestResult = buildFileManifest(deployableFiles, {
@@ -971,9 +1292,10 @@ export class VercelDeploymentService {
         vercelProjectId: mapping?.vercel_project_id ?? null,
         deploymentId: null,
         deploymentUrl: null,
-        productionUrl: mapping?.production_domain
-          ? `https://${mapping.production_domain}`
-          : null,
+        productionUrl:
+          mapping?.production_domain && mapping.latest_successful_deployment_id
+            ? `https://${mapping.production_domain}`
+            : null,
         lastSuccessfulDeploymentId:
           mapping?.latest_successful_deployment_id ?? null,
         canRollback: false,
@@ -1056,33 +1378,81 @@ export class VercelDeploymentService {
     });
     await this.repo.markOnlyProduction(record.mavly_project_id, record.id);
 
+    // Persist the successful deployment before domain readiness checks so
+    // those checks know the production deployment is READY.
+    let activeMapping = mapping;
+    if (mapping) {
+      activeMapping =
+        (await this.repo.updateProjectMapping(mapping.id, {
+          latest_successful_deployment_id: deployment.id,
+          vercel_project_url: deploymentHttpUrl(deployment.url ?? null),
+          deployment_status: 'published',
+        })) ?? mapping;
+    }
+
+    // Domains that were waiting only for the deployment can now be verified.
+    if (activeMapping) {
+      const pendingDomains = (await this.repo.listDomains(record.mavly_project_id)).filter(
+        (domain) => domain.verification_state === 'deployment_pending'
+      );
+      for (const pending of pendingDomains) {
+        try {
+          await this.attachDomain({
+            userId: record.mavly_owner_id,
+            mavlyProjectId: record.mavly_project_id,
+            mapping: activeMapping,
+            hostname: pending.hostname,
+            domainType: pending.domain_type,
+          });
+        } catch (err) {
+          console.error('[vercel] domain activation after deployment failed:', {
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+    }
+
     // DNS automation runs only after the deployment is READY. A pending DNS
     // result does not fail the deployment; the domain keeps an honest state.
-    if (mapping && this.deps.dnsAutomation?.enabled) {
+    if (activeMapping && this.deps.dnsAutomation?.enabled) {
       try {
         await this.deps.dnsAutomation.finalizeProject({
           userId: record.mavly_owner_id,
           mavlyProjectId: record.mavly_project_id,
-          mapping,
+          mapping: activeMapping,
         });
-        await this.promoteActivePrimary(record.mavly_project_id, mapping);
       } catch (err) {
         console.error('[cloudflare] DNS finalize after deployment failed:', {
           error: err instanceof Error ? err.message : String(err),
         });
       }
     }
+    if (activeMapping) {
+      try {
+        await this.promoteActivePrimary(record.mavly_project_id, activeMapping);
+      } catch (err) {
+        console.error('[vercel] primary domain promotion failed:', {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
 
+    const refreshedMapping = activeMapping
+      ? (await this.repo.findProjectMapping(
+          record.mavly_project_id,
+          record.mavly_owner_id
+        )) ?? activeMapping
+      : null;
     const primary = (await this.repo.listDomains(record.mavly_project_id)).find(
       (domain) => domain.is_primary && isVerifiedState(domain.verification_state)
     );
-    const productionDomain = primary?.hostname ?? mapping?.production_domain ?? null;
+    const productionDomain = primary?.hostname ?? null;
     const productionUrl = productionDomain
       ? `https://${productionDomain}`
-      : deploymentHttpUrl(deployment.url ?? record.vercel_deployment_url);
+      : null;
 
-    if (mapping) {
-      await this.repo.updateProjectMapping(mapping.id, {
+    if (refreshedMapping) {
+      await this.repo.updateProjectMapping(refreshedMapping.id, {
         latest_successful_deployment_id: deployment.id,
         production_domain: productionDomain,
         vercel_project_url: deploymentHttpUrl(deployment.url ?? null),
@@ -1107,7 +1477,7 @@ export class VercelDeploymentService {
 
     return this.viewFromRecord(
       updated ?? record,
-      mapping,
+      refreshedMapping,
       deployment.id
     );
   }
@@ -1132,6 +1502,19 @@ export class VercelDeploymentService {
       await this.repo.updateProjectMapping(mapping.id, {
         production_domain: preferred.hostname,
       });
+      if (mapping.deployment_status === 'published') {
+        try {
+          await this.repo.updateMavlyProjectDeployment(
+            mapping.mavly_project_id,
+            mapping.mavly_owner_id,
+            { production_url: `https://${preferred.hostname}` }
+          );
+        } catch (err) {
+          console.error('[vercel] verified domain persist failed:', {
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
     }
     return preferred.hostname;
   }
@@ -1254,9 +1637,9 @@ export class VercelDeploymentService {
     }
 
     await this.repo.markOnlyProduction(params.mavlyProjectId, record.id);
-    const productionUrl =
-      deploymentHttpUrl(record.vercel_deployment_url) ??
-      (mapping.production_domain ? `https://${mapping.production_domain}` : null);
+    const productionUrl = mapping.production_domain
+      ? `https://${mapping.production_domain}`
+      : null;
     await this.repo.updateProjectMapping(mapping.id, {
       latest_successful_deployment_id: record.vercel_deployment_id,
       deployment_status: 'published',
@@ -1290,6 +1673,14 @@ export class VercelDeploymentService {
   }): Promise<
     { ok: true; domain: DomainView } | { ok: false; code: string; message: string }
   > {
+    const unavailable = this.unavailable();
+    if (unavailable) {
+      return { ok: false, code: unavailable.code, message: unavailable.message };
+    }
+    const teamFailure = this.teamFailure(params.mapping);
+    if (teamFailure) {
+      return { ok: false, code: teamFailure.code, message: teamFailure.message };
+    }
     const subdomain = subdomainForProject(
       params.mavlyProjectId,
       this.config.customerDomainSuffix
@@ -1311,6 +1702,10 @@ export class VercelDeploymentService {
   }): Promise<
     { ok: true; domain: DomainView } | { ok: false; code: string; message: string }
   > {
+    const unavailable = this.unavailable();
+    if (unavailable) {
+      return { ok: false, code: unavailable.code, message: unavailable.message };
+    }
     const hostname = params.hostname.trim().toLowerCase().replace(/\.$/, '');
     if (!isValidCustomHostname(hostname)) {
       return {
@@ -1318,6 +1713,30 @@ export class VercelDeploymentService {
         code: 'INVALID_DOMAIN',
         message:
           'Enter a valid custom domain such as app.example.com. Mavly-owned domains are not accepted.',
+      };
+    }
+    const existing = await this.repo.findDomain(hostname);
+    if (existing && existing.mavly_owner_id !== params.userId) {
+      return {
+        ok: false,
+        code: 'HOSTNAME_TAKEN',
+        message: 'That hostname is already connected to another Mavly website.',
+      };
+    }
+    if (
+      hostname === this.config.customerDomainSuffix ||
+      hostname.endsWith(`.${this.config.customerDomainSuffix}`)
+    ) {
+      if (existing && existing.mavly_project_id === params.mavlyProjectId) {
+        return { ok: true, domain: domainView(existing) };
+      }
+      return {
+        ok: false,
+        code: existing ? 'HOSTNAME_TAKEN' : 'INVALID_DOMAIN',
+        message:
+          existing
+            ? 'That hostname is already connected to another Mavly website.'
+            : 'Enter a valid custom domain such as app.example.com. Mavly-owned domains are not accepted.',
       };
     }
     const mapping = await this.repo.findProjectMapping(
@@ -1331,12 +1750,15 @@ export class VercelDeploymentService {
         message: 'Publish the website before you connect a custom domain.',
       };
     }
+    const teamFailure = this.teamFailure(mapping);
+    if (teamFailure) {
+      return { ok: false, code: teamFailure.code, message: teamFailure.message };
+    }
     if (hostname === mapping.production_domain) {
-      return {
-        ok: false,
-        code: 'DOMAIN_ALREADY_PRIMARY',
-        message: 'That domain is already the primary domain.',
-      };
+      const existing = await this.repo.findDomain(hostname);
+      if (existing && existing.mavly_project_id === params.mavlyProjectId) {
+        return { ok: true, domain: domainView(existing) };
+      }
     }
     return this.attachDomain({
       userId: params.userId,
@@ -1421,17 +1843,77 @@ export class VercelDeploymentService {
     }
 
     const dns = await this.vercel.getDomainConfig(params.hostname);
-    const dnsRecords = dns.ok ? dns.data : null;
+    const dnsConfig = dns.ok ? dns.data : null;
+    const verificationChallenges = Array.isArray(domainRecord.verification)
+      ? domainRecord.verification
+      : [];
     // With DNS automation, the subdomain is not live until Cloudflare, Vercel
     // verification and HTTPS all pass. That runs after the deployment is READY.
     const dnsManaged =
       params.domainType === 'mavly_subdomain' &&
       this.deps.dnsAutomation?.enabled === true;
-    const verificationState = dnsManaged
-      ? 'vercel_config_pending'
-      : verified
-        ? 'verified'
-        : 'pending_dns';
+    const configPresent = Boolean(
+      dnsConfig &&
+        dnsConfig.misconfigured !== true &&
+        typeof dnsConfig.configuredBy === 'string' &&
+        dnsConfig.configuredBy.trim().length > 0
+    );
+
+    let verificationState: string;
+    let certificateState: string | null = null;
+    let httpsState: string | null = null;
+    let lastProviderErrorCode: string | null = null;
+    let lastVerifiedAt: string | null = null;
+
+    if (dnsManaged) {
+      verificationState = 'vercel_config_pending';
+      certificateState = 'pending';
+      httpsState = 'pending';
+    } else if (!verified) {
+      verificationState =
+        verificationChallenges.length > 0
+          ? 'ownership_verification_pending'
+          : 'dns_configuration_required';
+      lastProviderErrorCode =
+        verificationChallenges.length > 0
+          ? 'DOMAIN_OWNERSHIP_VERIFICATION_REQUIRED'
+          : 'DNS_CONFIGURATION_REQUIRED';
+    } else if (!configPresent) {
+      verificationState = 'dns_configuration_required';
+      lastProviderErrorCode = 'DNS_CONFIGURATION_REQUIRED';
+    } else if (
+      params.mapping.deployment_status !== 'published' &&
+      !params.mapping.latest_successful_deployment_id
+    ) {
+      // DNS may already resolve, but a domain never becomes active before the
+      // production deployment is READY. Refresh after READY activates it.
+      verificationState = 'deployment_pending';
+      lastProviderErrorCode = 'DEPLOYMENT_NOT_READY';
+    } else {
+      const httpsOk = await this.probeHttps(params.hostname);
+      if (httpsOk) {
+        verificationState = 'active';
+        certificateState = 'ready';
+        httpsState = 'verified';
+        lastVerifiedAt = new Date().toISOString();
+      } else {
+        verificationState = 'ssl_provisioning';
+        certificateState = 'pending';
+        httpsState = 'pending';
+        lastProviderErrorCode = 'SSL_CERTIFICATE_PENDING';
+      }
+    }
+
+    const providerPatch = {
+      verification_state: verificationState,
+      verification: domainRecord.verification ?? null,
+      dns_records: dnsConfig,
+      vercel_verification_state: verified ? 'verified' : 'pending',
+      certificate_state: certificateState,
+      https_state: httpsState,
+      last_verified_at: lastVerifiedAt,
+      last_provider_error_code: lastProviderErrorCode,
+    };
 
     let record = existing;
     if (!record) {
@@ -1442,10 +1924,8 @@ export class VercelDeploymentService {
           mavly_owner_id: params.userId,
           vercel_project_id: params.mapping.vercel_project_id,
           domain_type: params.domainType,
-          verification_state: verificationState,
           is_primary: false,
-          verification: domainRecord.verification ?? null,
-          dns_records: dnsRecords,
+          ...providerPatch,
         });
       } catch (err) {
         if (err instanceof VercelRepositoryError && err.dbCode === '23505') {
@@ -1463,24 +1943,7 @@ export class VercelDeploymentService {
         }
       }
     } else {
-      record =
-        (await this.repo.updateDomain(record.id, {
-          verification_state: verificationState,
-          verification: domainRecord.verification ?? null,
-          dns_records: dnsRecords,
-        })) ?? record;
-    }
-
-    // The first verified domain becomes the primary production domain.
-    const domains = await this.repo.listDomains(params.mavlyProjectId);
-    const hasPrimary = domains.some((domain) => domain.is_primary);
-    if (!dnsManaged && verified && record && (!hasPrimary || params.domainType === 'custom')) {
-      await this.repo.clearPrimaryDomains(params.mavlyProjectId);
-      record =
-        (await this.repo.updateDomain(record.id, { is_primary: true })) ?? record;
-      await this.repo.updateProjectMapping(params.mapping.id, {
-        production_domain: params.hostname,
-      });
+      record = (await this.repo.updateDomain(record.id, providerPatch)) ?? record;
     }
 
     if (!record) {
@@ -1491,7 +1954,15 @@ export class VercelDeploymentService {
       };
     }
 
-    return { ok: true, domain: domainView(record) };
+    await this.syncPrimaryDomain(
+      params.mavlyProjectId,
+      params.mapping,
+      verificationState === 'active' && params.domainType === 'custom'
+        ? params.hostname
+        : undefined
+    );
+    const fresh = await this.repo.findDomain(params.hostname);
+    return { ok: true, domain: domainView(fresh ?? record) };
   }
 
   async refreshDomain(params: {
@@ -1499,6 +1970,8 @@ export class VercelDeploymentService {
     mavlyProjectId: string;
     hostname: string;
   }): Promise<{ ok: true; domain: DomainView } | ServiceFailure> {
+    const unavailable = this.unavailable();
+    if (unavailable) return unavailable;
     const record = await this.repo.findDomain(params.hostname.trim().toLowerCase());
     if (
       !record ||
@@ -1524,6 +1997,8 @@ export class VercelDeploymentService {
         message: 'This website has no Vercel project yet.',
       };
     }
+    const teamFailure = this.teamFailure(mapping);
+    if (teamFailure) return teamFailure;
     const result = await this.attachDomain({
       userId: params.userId,
       mavlyProjectId: params.mavlyProjectId,
@@ -1549,6 +2024,7 @@ export class VercelDeploymentService {
           mavlyProjectId: params.mavlyProjectId,
           mapping,
         });
+        await this.promoteActivePrimary(params.mavlyProjectId, mapping);
       } catch (err) {
         console.error('[cloudflare] DNS verification retry failed:', {
           error: err instanceof Error ? err.message : String(err),
@@ -1569,8 +2045,120 @@ export class VercelDeploymentService {
       params.userId
     );
     if (!mapping) return { ok: true, domains: [] };
+    const teamFailure = this.teamFailure(mapping);
+    if (teamFailure) return teamFailure;
     const domains = await this.repo.listDomains(params.mavlyProjectId);
     return { ok: true, domains: domains.map(domainView) };
+  }
+
+  async getDomainsOverview(params: {
+    userId: string;
+    mavlyProjectId: string;
+  }): Promise<{ ok: true; overview: HostingOverview } | ServiceFailure> {
+    const mapping = await this.repo.findProjectMapping(
+      params.mavlyProjectId,
+      params.userId
+    );
+    if (mapping) {
+      const teamFailure = this.teamFailure(mapping);
+      if (teamFailure) return teamFailure;
+    }
+    const domains = mapping
+      ? await this.repo.listDomains(params.mavlyProjectId)
+      : [];
+    const domainViews = domains.map(domainView);
+    const deployments = mapping
+      ? await this.repo.listRecentDeployments(params.mavlyProjectId, 5)
+      : [];
+    const latest = deployments[0] ?? null;
+
+    let hostingState: HostingOverview['hostingState'];
+    if (!mapping) {
+      hostingState = 'not_published';
+    } else if (!latest) {
+      hostingState = mapping.deployment_status === 'failed' ? 'failed' : 'project_pending';
+    } else if (latest.state === 'published' || latest.state === 'deployment_ready') {
+      hostingState = 'ready';
+    } else if (latest.state === 'building') {
+      hostingState = 'building';
+    } else if (['queued', 'preparing_files', 'creating_vercel_project', 'uploading_files', 'creating_deployment', 'domain_verifying'].includes(latest.state)) {
+      hostingState = 'deployment_pending';
+    } else if (latest.state === 'cancelled') {
+      hostingState = 'cancelled';
+    } else {
+      hostingState = 'failed';
+    }
+
+    const expectedSubdomain = subdomainForProject(
+      params.mavlyProjectId,
+      this.config.customerDomainSuffix
+    );
+    const expectedHostname = expectedSubdomain.ok ? expectedSubdomain.hostname : '';
+    const activeDomains = domainViews.filter((domain) => domain.active);
+    const primaryActive =
+      activeDomains.find((domain) => domain.isPrimary) ??
+      activeDomains.find((domain) => domain.domainType === 'mavly_subdomain') ??
+      activeDomains[0] ??
+      null;
+    const productionUrl =
+      mapping?.latest_successful_deployment_id && primaryActive
+        ? `https://${primaryActive.hostname}`
+        : null;
+    const subdomainView =
+      domainViews.find(
+        (domain) =>
+          domain.domainType === 'mavly_subdomain' &&
+          domain.hostname === expectedHostname
+      ) ?? null;
+
+    return {
+      ok: true,
+      overview: {
+        provider: 'vercel',
+        enabled: this.config.enabled,
+        configured: this.config.configured,
+        configErrors: [...this.config.errors].slice(0, 10),
+        dnsAutomation: this.deps.dnsAutomation?.describe() ?? null,
+        project: mapping
+          ? {
+              vercelProjectId: mapping.vercel_project_id,
+              vercelProjectName: mapping.vercel_project_name,
+              vercelTeamId: mapping.vercel_team_id,
+              framework: mapping.framework,
+              productionDomain: mapping.production_domain,
+              vercelProjectUrl: mapping.vercel_project_url,
+              latestSuccessfulDeploymentId: mapping.latest_successful_deployment_id,
+              deploymentStatus: mapping.deployment_status,
+              createdAt: mapping.created_at,
+              updatedAt: mapping.updated_at,
+            }
+          : null,
+        deployment: latest
+          ? {
+              id: latest.id,
+              operationId: latest.operation_id,
+              state: latest.state,
+              step: latest.step,
+              deploymentId: latest.vercel_deployment_id,
+              deploymentUrl: latest.vercel_deployment_url,
+              target: latest.deployment_target,
+              errorMessage: latest.error_message,
+              errorDetails: latest.error_details,
+              isCurrentProduction: latest.is_current_production,
+              createdAt: latest.created_at,
+              readyAt: latest.ready_at,
+            }
+          : null,
+        hostingState,
+        productionUrl,
+        subdomain: {
+          expectedHostname,
+          domain: subdomainView,
+          active: Boolean(subdomainView?.active),
+        },
+        domains: domainViews,
+      },
+    };
   }
 
   async removeDomain(params: {
@@ -1578,6 +2166,8 @@ export class VercelDeploymentService {
     mavlyProjectId: string;
     hostname: string;
   }): Promise<{ ok: true } | ServiceFailure> {
+    const unavailable = this.unavailable();
+    if (unavailable) return unavailable;
     const hostname = params.hostname.trim().toLowerCase();
     const record = await this.repo.findDomain(hostname);
     if (
@@ -1592,12 +2182,23 @@ export class VercelDeploymentService {
         message: 'Domain not found.',
       };
     }
-    if (record.is_primary) {
+    const mapping = await this.repo.findProjectMapping(
+      params.mavlyProjectId,
+      params.userId
+    );
+    if (mapping) {
+      const teamFailure = this.teamFailure(mapping);
+      if (teamFailure) return teamFailure;
+    }
+    // The managed Mavly subdomain is the fallback production address. A custom
+    // domain can be removed even when it is currently primary; Mavly promotes
+    // the next active domain afterwards.
+    if (record.is_primary && record.domain_type === 'mavly_subdomain') {
       return {
         ok: false,
         status: 409,
         code: 'PRIMARY_DOMAIN',
-        message: 'The primary domain cannot be removed.',
+        message: 'The managed Mavly subdomain cannot be removed.',
       };
     }
 
@@ -1632,6 +2233,9 @@ export class VercelDeploymentService {
       }
     }
     await this.repo.deleteDomain(record.id);
+    if (mapping) {
+      await this.syncPrimaryDomain(params.mavlyProjectId, mapping);
+    }
     return { ok: true };
   }
 }

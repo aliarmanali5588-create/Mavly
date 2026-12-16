@@ -28,6 +28,7 @@
     "test:billing-routes": "tsx --test scripts/dodo-billing-routes.test.ts",
     "test:billing-product-ids": "tsx --test scripts/dodo-product-id-env.test.ts",
     "test:vercel-deployments": "tsx --test scripts/vercel-deployments.test.ts",
+    "test:design-system": "tsx --test scripts/design-system.test.ts",
     "test:cloudflare-dns": "tsx --test scripts/cloudflare-dns.test.ts",
     "test:github-version-control": "tsx --test scripts/github-version-control.test.ts",
     "test:migration-030": "tsx --test scripts/migration-030-removal.test.ts"

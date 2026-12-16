@@ -129,10 +129,9 @@ export const SiteSettingsPanel: React.FC<SiteSettingsPanelProps> = ({
       : typeof settings?.temporalDevelopmentProjectUrl === 'string'
         ? settings.temporalDevelopmentProjectUrl
         : project?.previewUrl ?? null;
-  const productionUrl =
-    typeof settings?.productionProjectUrl === 'string'
-      ? settings.productionProjectUrl
-      : project?.productionUrl ?? null;
+  // Totalum `productionProjectUrl` is preview/runtime hosting. Only the
+  // Vercel-confirmed production URL supplied by the workspace is shown.
+  const productionUrl = project?.productionUrl ?? null;
   const createdAt =
     typeof settings?.createdAt === 'string'
       ? settings.createdAt
@@ -280,13 +279,8 @@ export const SiteSettingsPanel: React.FC<SiteSettingsPanelProps> = ({
                 ['Engine state', valueOrDash(engineState)],
                 ['Lifecycle', valueOrDash(lifecycleState)],
                 ['Development preview', previewUrl ?? '—'],
-                ['Production URL', productionUrl ?? '—'],
-                [
-                  'Custom domain',
-                  settings?.customDomain?.hostname
-                    ? `${settings.customDomain.hostname} · ${settings.customDomain.status ?? 'pending'}`
-                    : 'Not connected',
-                ],
+                ['Production URL', productionUrl ?? 'Not published'],
+                ['Hosting provider', 'Vercel'],
                 ['Created', formatDate(createdAt)],
                 [
                   'Development credit cap',

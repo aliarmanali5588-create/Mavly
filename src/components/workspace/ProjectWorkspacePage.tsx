@@ -28,6 +28,30 @@ import {
   type UploadedAttachment,
 } from '../../services/totalumApi';
 import {
+  createDesignPreviewSession,
+  generateAiDesignSystem,
+  getProjectDesignSystem,
+  getProjectDomain,
+  saveProjectDesignSystem,
+  type ProjectDomain,
+} from '../../services/totalumWorkspaceApi';
+import {
+  DESIGN_SYSTEM_VERSION,
+  applyFontCombinationToDesign,
+  applyPalettePresetToDesign,
+  applyThemePresetToDesign,
+  createDefaultDesignSystem,
+  normalizeHexColor,
+  type DesignColors,
+  type ProjectDesignSystem,
+  type ThemePresetId,
+} from '../../../shared/designSystem';
+import {
+  fontViewFromDesign,
+  paletteViewFromDesign,
+  themeViewFromDesign,
+} from './designSystemView';
+import {
   adaptTotalumSnapshotToUIMessages,
   formatTotalumStage,
   isTotalumRunActive,
@@ -52,12 +76,9 @@ import { PlatformAnnouncementBanner } from '../announcements/PlatformAnnouncemen
 import { CreditExhaustionModal } from '../billing/CreditExhaustionModal';
 import type { LiveBuildTimelineState } from './TotalumBuildTimelineCard';
 import {
-  COLOR_PALETTE_PRESETS,
-  FONT_PRESETS,
   INITIAL_SITE_SETTINGS,
   INITIAL_WORKSPACE_MESSAGES,
   PROJECT_WORKSPACE_PREVIEW_ROUTE,
-  THEME_PRESETS,
   WORKSPACE_PREVIEW_STORAGE_KEY,
   type ColorPalettePreset,
   type FontPreset,
@@ -96,6 +117,42 @@ const ACTIVE_AGENT_STATES = new Set([
 
 function isAgentStatusActive(status: string): boolean {
   return ACTIVE_AGENT_STATES.has(status.trim().toLowerCase());
+}
+
+function isPublishedDeployStatus(status: string): boolean {
+  const norm = status.trim().toLowerCase();
+  return norm === 'published' || norm === 'deployment_ready';
+}
+
+/** Only a verified domain with ready SSL/HTTPS can be shown as production. */
+function isVerifiedProductionDomain(domain: ProjectDomain | null): boolean {
+  if (!domain || !domain.hostname) return false;
+  if (domain.status !== 'active' || domain.sslStatus !== 'active') return false;
+  if (domain.verified === false) return false;
+  const verification = domain.verificationState;
+  if (
+    verification &&
+    verification !== 'verified' &&
+    verification !== 'active'
+  ) {
+    return false;
+  }
+  if (domain.certificateStatus && domain.certificateStatus !== 'ready') {
+    return false;
+  }
+  if (domain.httpsStatus && domain.httpsStatus !== 'verified') {
+    return false;
+  }
+  return true;
+}
+
+function hostnameFromUrl(value: string | null | undefined): string | null {
+  if (!value) return null;
+  try {
+    return new URL(value).hostname.toLowerCase();
+  } catch {
+    return null;
+  }
 }
 
 function isDeployStatusActive(status: string): boolean {
@@ -147,13 +204,23 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
     INITIAL_WORKSPACE_MESSAGES
   );
   const [codeRefreshSignal, setCodeRefreshSignal] = useState(0);
-  const [selectedTheme, setSelectedTheme] = useState<ThemePreset>(
-    THEME_PRESETS[0]
+  const [designSystem, setDesignSystem] = useState<ProjectDesignSystem>(() =>
+    createDefaultDesignSystem()
   );
-  const [selectedPalette, setSelectedPalette] = useState<ColorPalettePreset>(
-    COLOR_PALETTE_PRESETS[0]
-  );
-  const [selectedFont, setSelectedFont] = useState<FontPreset>(FONT_PRESETS[0]);
+  const [designReady, setDesignReady] = useState(!isLiveProject);
+  const [designSaveState, setDesignSaveState] = useState<
+    'idle' | 'applying' | 'saving' | 'saved' | 'error'
+  >('idle');
+  const [designSaveError, setDesignSaveError] = useState<string | null>(null);
+  const [designPreviewUrl, setDesignPreviewUrl] = useState<string | null>(null);
+  const [designPreviewLoading, setDesignPreviewLoading] = useState(false);
+  const [aiThemeState, setAiThemeState] = useState<'idle' | 'generating'>('idle');
+  const [aiThemeError, setAiThemeError] = useState<string | null>(null);
+  const [designHistory, setDesignHistory] = useState<{
+    past: ProjectDesignSystem[];
+    future: ProjectDesignSystem[];
+    projectId: string;
+  }>({ past: [], future: [], projectId: '' });
   const [activePreviewPage, setActivePreviewPage] =
     useState<PreviewPageId>('home');
   const [previewDevice, setPreviewDevice] = useState<PreviewDevice>('desktop');
@@ -208,8 +275,17 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
     isDeploying: false,
     needsDestructiveConfirm: false,
     errorMessage: null,
+    deploymentUrl: null,
+    productionUrl: null,
+    canRollback: false,
+    lastSuccessfulDeploymentId: null,
   });
+  const [productionDomain, setProductionDomain] =
+    useState<ProjectDomain | null>(null);
 
+  const liveProjectIdRef = useRef<string | null>(liveProjectId);
+  liveProjectIdRef.current = liveProjectId;
+  const initializedProjectRef = useRef<string | null>(null);
   const pollingStartRef = useRef<number>(Date.now());
   const retryDelayTimerRef = useRef<number | null>(null);
   const agentPollTimerRef = useRef<number | null>(null);
@@ -220,6 +296,22 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
   livePreviewStateRef.current = livePreviewState;
   const timelineStatusRef = useRef<string>(timelineState.status);
   timelineStatusRef.current = timelineState.status;
+
+  // Per-project design system save/preview coordination.
+  const designServerRevisionRef = useRef(0);
+  const designReadyRef = useRef(designReady);
+  const designDirtyRef = useRef(false);
+  const designSavingRef = useRef(false);
+  const designSaveTimerRef = useRef<number | null>(null);
+  const designPreviewTimerRef = useRef<number | null>(null);
+  const designLatestRef = useRef(designSystem);
+  const lastSavedDesignRef = useRef(designSystem);
+  const lastDesignHistoryRef = useRef<{ key: string; at: number }>({
+    key: '',
+    at: 0,
+  });
+  designReadyRef.current = designReady;
+  designLatestRef.current = designSystem;
 
   const probeLivePreview = useCallback(
     async (projectIdToCheck: string, attempt = 0) => {
@@ -260,6 +352,273 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
     },
     [accessToken]
   );
+
+  const refreshProductionDomain = useCallback(
+    async (projectIdToCheck: string) => {
+      if (!accessToken || !projectIdToCheck) return null;
+      try {
+        const domain = await getProjectDomain(accessToken, projectIdToCheck);
+        // Ignore a late answer for a project the workspace already left.
+        if (liveProjectIdRef.current !== projectIdToCheck) return null;
+        setProductionDomain(domain);
+        return domain;
+      } catch {
+        // Domain status may be unavailable (for example without the publish
+        // entitlement). Keep the production URL hidden instead of guessing.
+        return null;
+      }
+    },
+    [accessToken]
+  );
+
+  const refreshDesignPreview = useCallback(
+    async (token: string, projectId: string, design: ProjectDesignSystem) => {
+      if (liveProjectIdRef.current !== projectId) return;
+      setDesignPreviewLoading(true);
+      try {
+        const session = await createDesignPreviewSession(
+          token,
+          projectId,
+          design
+        );
+        if (liveProjectIdRef.current !== projectId) return;
+        setDesignPreviewUrl(session.url);
+      } catch {
+        if (liveProjectIdRef.current === projectId) {
+          setDesignPreviewUrl(null);
+        }
+      } finally {
+        if (liveProjectIdRef.current === projectId) {
+          setDesignPreviewLoading(false);
+        }
+      }
+    },
+    []
+  );
+
+  const scheduleDesignPreview = useCallback(
+    (token: string, projectId: string, design: ProjectDesignSystem) => {
+      if (designPreviewTimerRef.current !== null) {
+        window.clearTimeout(designPreviewTimerRef.current);
+      }
+      designPreviewTimerRef.current = window.setTimeout(() => {
+        designPreviewTimerRef.current = null;
+        void refreshDesignPreview(token, projectId, design);
+      }, 120);
+    },
+    [refreshDesignPreview]
+  );
+
+  const flushDesignSave = useCallback(
+    async (token: string, projectId: string) => {
+      if (designSavingRef.current) return;
+      if (!designReadyRef.current) return;
+      designSavingRef.current = true;
+      try {
+        while (designDirtyRef.current && liveProjectIdRef.current === projectId) {
+          const snapshot = designLatestRef.current;
+          designDirtyRef.current = false;
+          setDesignSaveState('saving');
+          setDesignSaveError(null);
+          try {
+            const saved = await saveProjectDesignSystem(
+              token,
+              projectId,
+              snapshot,
+              designServerRevisionRef.current
+            );
+            if (liveProjectIdRef.current !== projectId) return;
+            designServerRevisionRef.current = saved.designSystem.revision;
+            lastSavedDesignRef.current = saved.designSystem;
+            if (designLatestRef.current === snapshot) {
+              designLatestRef.current = saved.designSystem;
+              setDesignSystem(saved.designSystem);
+              setDesignSaveState('saved');
+            } else {
+              // Newer local edits arrived during the save. Keep them and save
+              // again with the revision the server just assigned.
+              const nextLocal: ProjectDesignSystem = {
+                ...designLatestRef.current,
+                revision: saved.designSystem.revision,
+                updatedAt: saved.designSystem.updatedAt,
+              };
+              designLatestRef.current = nextLocal;
+              setDesignSystem(nextLocal);
+              designDirtyRef.current = true;
+            }
+          } catch (err) {
+            if (liveProjectIdRef.current !== projectId) return;
+            if (
+              err instanceof TotalumApiClientError &&
+              err.errorCode === 'DESIGN_SYSTEM_REVISION_CONFLICT'
+            ) {
+              const details = err.errorDetails as
+                | { designSystem?: { revision?: number } }
+                | undefined;
+              if (typeof details?.designSystem?.revision === 'number') {
+                designServerRevisionRef.current = details.designSystem.revision;
+              }
+            }
+            designDirtyRef.current = true;
+            setDesignSaveState('error');
+            setDesignSaveError(
+              err instanceof Error
+                ? err.message
+                : 'Unable to save the design system.'
+            );
+            break;
+          }
+        }
+      } finally {
+        designSavingRef.current = false;
+      }
+    },
+    []
+  );
+
+  const persistDesignState = useCallback(
+    (next: ProjectDesignSystem) => {
+      if (
+        !isLiveProject ||
+        !liveProjectId ||
+        !accessToken ||
+        !designReadyRef.current
+      ) {
+        return;
+      }
+      setDesignSaveState('applying');
+      setDesignSaveError(null);
+      scheduleDesignPreview(accessToken, liveProjectId, next);
+      designDirtyRef.current = true;
+      if (designSaveTimerRef.current !== null) {
+        window.clearTimeout(designSaveTimerRef.current);
+      }
+      designSaveTimerRef.current = window.setTimeout(() => {
+        designSaveTimerRef.current = null;
+        void flushDesignSave(accessToken, liveProjectId);
+      }, 500);
+    },
+    [isLiveProject, liveProjectId, accessToken, scheduleDesignPreview, flushDesignSave]
+  );
+
+  const applyDesignSystem = useCallback(
+    (
+      updater: (current: ProjectDesignSystem) => ProjectDesignSystem,
+      options: { recordHistory?: boolean; historyGroup?: string } = {}
+    ) => {
+      if (isLiveProject && !designReadyRef.current) return;
+      const prev = designLatestRef.current;
+      const nextRaw = updater(prev);
+      const next: ProjectDesignSystem = {
+        ...nextRaw,
+        version: DESIGN_SYSTEM_VERSION,
+        projectId:
+          isLiveProject && liveProjectId
+            ? liveProjectId
+            : nextRaw.projectId,
+        updatedAt: new Date().toISOString(),
+      };
+      if (options.recordHistory !== false) {
+        const now = Date.now();
+        const group = options.historyGroup;
+        const coalesce =
+          Boolean(group) &&
+          lastDesignHistoryRef.current.key === group &&
+          now - lastDesignHistoryRef.current.at < 800;
+        if (coalesce) {
+          lastDesignHistoryRef.current = { key: group ?? '', at: now };
+        } else {
+          lastDesignHistoryRef.current = { key: group ?? '', at: now };
+          setDesignHistory((h) => ({
+            past: [...h.past.slice(-29), prev],
+            future: [],
+            projectId: isLiveProject && liveProjectId ? liveProjectId : h.projectId,
+          }));
+        }
+      }
+      designLatestRef.current = next;
+      setDesignSystem(next);
+      persistDesignState(next);
+    },
+    [isLiveProject, liveProjectId, persistDesignState]
+  );
+
+  // Load the saved design for the current project. Each project has its own
+  // row and revision; changing projects always replaces the local editor state.
+  useEffect(() => {
+    if (!isLiveProject || !liveProjectId || !accessToken || isAuthLoading) {
+      if (!isLiveProject) {
+        const def = createDefaultDesignSystem();
+        designLatestRef.current = def;
+        lastSavedDesignRef.current = def;
+        designServerRevisionRef.current = 0;
+        designDirtyRef.current = false;
+        setDesignSystem(def);
+        setDesignReady(true);
+        setDesignSaveState('idle');
+        setDesignSaveError(null);
+        setDesignPreviewUrl(null);
+        setDesignHistory({ past: [], future: [], projectId: '' });
+      }
+      return;
+    }
+
+    let cancelled = false;
+    if (designSaveTimerRef.current !== null) {
+      window.clearTimeout(designSaveTimerRef.current);
+      designSaveTimerRef.current = null;
+    }
+    if (designPreviewTimerRef.current !== null) {
+      window.clearTimeout(designPreviewTimerRef.current);
+      designPreviewTimerRef.current = null;
+    }
+    designSavingRef.current = false;
+    designDirtyRef.current = false;
+    designServerRevisionRef.current = 0;
+    setDesignReady(false);
+    setDesignSaveState('idle');
+    setDesignSaveError(null);
+    setAiThemeError(null);
+    setAiThemeState('idle');
+    setDesignPreviewUrl(null);
+    setDesignHistory({ past: [], future: [], projectId: liveProjectId });
+    const def = createDefaultDesignSystem(liveProjectId);
+    designLatestRef.current = def;
+    setDesignSystem(def);
+
+    void getProjectDesignSystem(accessToken, liveProjectId)
+      .then((res) => {
+        if (cancelled) return;
+        designLatestRef.current = res.designSystem;
+        designServerRevisionRef.current = res.designSystem.revision;
+        lastSavedDesignRef.current = res.designSystem;
+        setDesignSystem(res.designSystem);
+        setDesignReady(true);
+        setDesignSaveState(res.ready ? 'idle' : 'error');
+        if (!res.ready) {
+          setDesignSaveError(
+            'Apply database migration 035_project_design_systems.sql to save design changes.'
+          );
+        }
+        scheduleDesignPreview(accessToken, liveProjectId, res.designSystem);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        const fallback = createDefaultDesignSystem(liveProjectId);
+        designLatestRef.current = fallback;
+        lastSavedDesignRef.current = fallback;
+        setDesignSystem(fallback);
+        setDesignReady(true);
+        setDesignSaveState('error');
+        setDesignSaveError(
+          err instanceof Error ? err.message : 'Unable to load saved design.'
+        );
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isLiveProject, liveProjectId, accessToken, isAuthLoading, scheduleDesignPreview]);
 
   const applyBridgeSnapshot = useCallback(
     (snapshot: AgentBridgeSnapshot, opts: { probePreview?: boolean } = {}) => {
@@ -392,6 +751,22 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
   // Initialize live project messages and data when liveProjectId changes
   useEffect(() => {
     setAwaitingRunStart(false);
+    const activeProjectKey = liveProjectId ?? null;
+    if (initializedProjectRef.current !== activeProjectKey) {
+      initializedProjectRef.current = activeProjectKey;
+      setProductionDomain(null);
+      setDeployState({
+        status: 'not_deployed',
+        step: null,
+        isDeploying: false,
+        needsDestructiveConfirm: false,
+        errorMessage: null,
+        deploymentUrl: null,
+        productionUrl: null,
+        canRollback: false,
+        lastSuccessfulDeploymentId: null,
+      });
+    }
     if (!isLiveProject || !liveProjectId) {
       setLiveProject(null);
       setMessages(INITIAL_WORKSPACE_MESSAGES);
@@ -441,9 +816,13 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
           needsDestructiveConfirm: false,
           errorMessage: dep.errorDetails?.message ?? dep.errorMessage ?? null,
           deploymentUrl: dep.deploymentUrl ?? null,
+          productionUrl: dep.productionProjectUrl ?? null,
           canRollback: Boolean(dep.canRollback),
           lastSuccessfulDeploymentId: dep.lastSuccessfulDeploymentId ?? null,
         });
+        if (isPublishedDeployStatus(st)) {
+          void refreshProductionDomain(liveProjectId);
+        }
       })
       .catch(() => {
         // Project may not have any deployments yet
@@ -454,6 +833,7 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
     isAuthLoading,
     accessToken,
     syncLiveProjectData,
+    refreshProductionDomain,
   ]);
 
   // Real-time SSE event bridge subscription while an agent run is active
@@ -652,9 +1032,13 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
             needsDestructiveConfirm: false,
             errorMessage: dep.errorDetails?.message ?? dep.errorMessage ?? null,
             deploymentUrl: dep.deploymentUrl ?? null,
+            productionUrl: dep.productionProjectUrl ?? null,
             canRollback: Boolean(dep.canRollback),
             lastSuccessfulDeploymentId: dep.lastSuccessfulDeploymentId ?? null,
           });
+          if (isPublishedDeployStatus(st)) {
+            void refreshProductionDomain(liveProjectId);
+          }
           if (dep.productionProjectUrl) {
             setLiveProject((prev) =>
               prev
@@ -691,7 +1075,33 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
         deployPollTimerRef.current = null;
       }
     };
-  }, [isLiveProject, liveProjectId, accessToken, deployState.isDeploying]);
+  }, [
+    isLiveProject,
+    liveProjectId,
+    accessToken,
+    deployState.isDeploying,
+    refreshProductionDomain,
+  ]);
+
+  // A successful deployment can wait on DNS/certificate verification. Keep
+  // checking the domain so the final production URL appears only when ready.
+  useEffect(() => {
+    if (!isLiveProject || !liveProjectId || !accessToken) return;
+    if (!isPublishedDeployStatus(deployState.status)) return;
+    if (isVerifiedProductionDomain(productionDomain)) return;
+
+    const timer = window.setInterval(() => {
+      void refreshProductionDomain(liveProjectId);
+    }, DEPLOY_POLL_INTERVAL_MS);
+    return () => window.clearInterval(timer);
+  }, [
+    isLiveProject,
+    liveProjectId,
+    accessToken,
+    deployState.status,
+    productionDomain,
+    refreshProductionDomain,
+  ]);
 
   // Cleanup timers on unmount
   useEffect(() => {
@@ -706,16 +1116,296 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
       if (deployPollTimerRef.current !== null) {
         window.clearTimeout(deployPollTimerRef.current);
       }
+      if (designSaveTimerRef.current !== null) {
+        window.clearTimeout(designSaveTimerRef.current);
+      }
+      if (designPreviewTimerRef.current !== null) {
+        window.clearTimeout(designPreviewTimerRef.current);
+      }
     };
   }, []);
+
+  const themeView = useMemo(() => themeViewFromDesign(designSystem), [designSystem]);
+  const paletteView = useMemo(
+    () => paletteViewFromDesign(designSystem),
+    [designSystem]
+  );
+  const fontView = useMemo(() => fontViewFromDesign(designSystem), [designSystem]);
+  const canUndoDesign = designHistory.past.length > 0;
+  const canRedoDesign = designHistory.future.length > 0;
+
+  const handleSelectThemePreset = useCallback(
+    (theme: ThemePreset) => {
+      const themeId: ThemePresetId =
+        theme.id === 'structured-mono' || theme.name === 'Structured Grid'
+          ? 'structured-grid'
+          : (theme.id as ThemePresetId);
+      lastDesignHistoryRef.current = { key: '', at: 0 };
+      applyDesignSystem((current) => applyThemePresetToDesign(current, themeId));
+    },
+    [applyDesignSystem]
+  );
+
+  const handleSelectPalettePreset = useCallback(
+    (palette: ColorPalettePreset) => {
+      if (!palette || palette.id === 'custom') return;
+      lastDesignHistoryRef.current = { key: '', at: 0 };
+      applyDesignSystem((current) =>
+        applyPalettePresetToDesign(current, palette.id)
+      );
+    },
+    [applyDesignSystem]
+  );
+
+  const handleSelectFontPreset = useCallback(
+    (font: FontPreset) => {
+      lastDesignHistoryRef.current = { key: '', at: 0 };
+      applyDesignSystem((current) =>
+        applyFontCombinationToDesign(
+          current,
+          font.headingFont,
+          font.bodyFont
+        )
+      );
+    },
+    [applyDesignSystem]
+  );
+
+  const canRestorePreviousPalette = useMemo(() => {
+    const current = designSystem;
+    return designHistory.past.some(
+      (item) =>
+        item.colorPalette !== current.colorPalette ||
+        JSON.stringify(item.colors) !== JSON.stringify(current.colors)
+    );
+  }, [designHistory, designSystem]);
+
+  const handleRestorePreviousPalette = useCallback(() => {
+    const current = designLatestRef.current;
+    const previous = [...designHistory.past]
+      .reverse()
+      .find(
+        (item) =>
+          item.colorPalette !== current.colorPalette ||
+          JSON.stringify(item.colors) !== JSON.stringify(current.colors)
+      );
+    if (!previous) return;
+    lastDesignHistoryRef.current = { key: '', at: 0 };
+    applyDesignSystem((currentDesign) => ({
+      ...currentDesign,
+      colorPalette: previous.colorPalette,
+      colors: { ...previous.colors },
+    }));
+  }, [designHistory, applyDesignSystem]);
+
+  const handleChangeDesignColor = useCallback(
+    (key: keyof DesignColors, value: string) => {
+      const normalized = normalizeHexColor(value);
+      if (!normalized) return;
+      applyDesignSystem(
+        (current) => ({
+          ...current,
+          colorPalette: 'custom',
+          colors: { ...current.colors, [key]: normalized },
+        }),
+        { historyGroup: `color:${String(key)}` }
+      );
+    },
+    [applyDesignSystem]
+  );
+
+  const handleChangeHeadingFont = useCallback(
+    (family: string) => {
+      lastDesignHistoryRef.current = { key: '', at: 0 };
+      applyDesignSystem((current) =>
+        applyFontCombinationToDesign(
+          current,
+          family,
+          current.typography.bodyFontFamily
+        )
+      );
+    },
+    [applyDesignSystem]
+  );
+
+  const handleChangeBodyFont = useCallback(
+    (family: string) => {
+      lastDesignHistoryRef.current = { key: '', at: 0 };
+      applyDesignSystem((current) =>
+        applyFontCombinationToDesign(
+          current,
+          current.typography.headingFontFamily,
+          family
+        )
+      );
+    },
+    [applyDesignSystem]
+  );
+
+  const handleChangeTypography = useCallback(
+    (patch: Partial<ProjectDesignSystem['typography']>) => {
+      applyDesignSystem(
+        (current) => ({
+          ...current,
+          typography: { ...current.typography, ...patch },
+        }),
+        { historyGroup: `typography:${Object.keys(patch).join(',')}` }
+      );
+    },
+    [applyDesignSystem]
+  );
+
+  const handleChangeLayout = useCallback(
+    (patch: Partial<ProjectDesignSystem['layout']>) => {
+      applyDesignSystem(
+        (current) => ({
+          ...current,
+          layout: { ...current.layout, ...patch },
+        }),
+        { historyGroup: `layout:${Object.keys(patch).join(',')}` }
+      );
+    },
+    [applyDesignSystem]
+  );
+
+  const handleUndoDesign = useCallback(() => {
+    if (designHistory.past.length === 0) return;
+    const prev = designHistory.past[designHistory.past.length - 1]!;
+    const current = designLatestRef.current;
+    const next: ProjectDesignSystem = {
+      ...prev,
+      projectId: current.projectId,
+      updatedAt: new Date().toISOString(),
+    };
+    setDesignHistory({
+      past: designHistory.past.slice(0, -1),
+      future: [current, ...designHistory.future].slice(0, 30),
+      projectId: designHistory.projectId,
+    });
+    lastDesignHistoryRef.current = { key: '', at: 0 };
+    designLatestRef.current = next;
+    setDesignSystem(next);
+    persistDesignState(next);
+  }, [designHistory, persistDesignState]);
+
+  const handleRedoDesign = useCallback(() => {
+    if (designHistory.future.length === 0) return;
+    const nextItem = designHistory.future[0]!;
+    const current = designLatestRef.current;
+    const next: ProjectDesignSystem = {
+      ...nextItem,
+      projectId: current.projectId,
+      updatedAt: new Date().toISOString(),
+    };
+    setDesignHistory({
+      past: [...designHistory.past.slice(-29), current],
+      future: designHistory.future.slice(1),
+      projectId: designHistory.projectId,
+    });
+    lastDesignHistoryRef.current = { key: '', at: 0 };
+    designLatestRef.current = next;
+    setDesignSystem(next);
+    persistDesignState(next);
+  }, [designHistory, persistDesignState]);
+
+  const handleResetToSavedDesign = useCallback(() => {
+    if (isLiveProject && !designReadyRef.current) return;
+    const saved = lastSavedDesignRef.current;
+    if (designSaveTimerRef.current !== null) {
+      window.clearTimeout(designSaveTimerRef.current);
+      designSaveTimerRef.current = null;
+    }
+    designDirtyRef.current = false;
+    const current = designLatestRef.current;
+    const next: ProjectDesignSystem = {
+      ...saved,
+      projectId: current.projectId,
+      updatedAt: new Date().toISOString(),
+    };
+    setDesignHistory((h) => ({
+      past: [...h.past.slice(-29), current],
+      future: [],
+      projectId: h.projectId,
+    }));
+    designLatestRef.current = next;
+    setDesignSystem(next);
+    setDesignSaveError(null);
+    if (isLiveProject && liveProjectId && accessToken) {
+      setDesignSaveState('saved');
+      scheduleDesignPreview(accessToken, liveProjectId, next);
+    }
+  }, [isLiveProject, liveProjectId, accessToken, scheduleDesignPreview]);
+
+  const handleResetToInitialDesign = useCallback(() => {
+    lastDesignHistoryRef.current = { key: '', at: 0 };
+    applyDesignSystem((current) => {
+      const initial = createDefaultDesignSystem(current.projectId);
+      return { ...initial, projectId: current.projectId };
+    });
+  }, [applyDesignSystem]);
+
+  const handleRetryDesignSave = useCallback(() => {
+    if (!isLiveProject || !liveProjectId || !accessToken) return;
+    if (designSaveTimerRef.current !== null) {
+      window.clearTimeout(designSaveTimerRef.current);
+      designSaveTimerRef.current = null;
+    }
+    designDirtyRef.current = true;
+    setDesignSaveError(null);
+    void flushDesignSave(accessToken, liveProjectId);
+  }, [isLiveProject, liveProjectId, accessToken, flushDesignSave]);
+
+  const handleGenerateAiTheme = useCallback(
+    async (prompt: string) => {
+      if (isLiveProject && !designReadyRef.current) return;
+      if (!isLiveProject || !liveProjectId || !accessToken) {
+        setAiThemeError('AI theme generation is available for live projects.');
+        return;
+      }
+      const projectId = liveProjectId;
+      setAiThemeState('generating');
+      setAiThemeError(null);
+      try {
+        const result = await generateAiDesignSystem(accessToken, projectId, prompt);
+        if (liveProjectIdRef.current !== projectId) return;
+        if (designSaveTimerRef.current !== null) {
+          window.clearTimeout(designSaveTimerRef.current);
+          designSaveTimerRef.current = null;
+        }
+        const prev = designLatestRef.current;
+        setDesignHistory((h) => ({
+          past: [...h.past.slice(-29), prev],
+          future: [],
+          projectId: h.projectId || projectId,
+        }));
+        lastDesignHistoryRef.current = { key: '', at: 0 };
+        designDirtyRef.current = false;
+        designServerRevisionRef.current = result.designSystem.revision;
+        lastSavedDesignRef.current = result.designSystem;
+        designLatestRef.current = result.designSystem;
+        setDesignSystem(result.designSystem);
+        setDesignSaveState('saved');
+        setDesignSaveError(null);
+        scheduleDesignPreview(accessToken, projectId, result.designSystem);
+      } catch (err) {
+        setAiThemeError(
+          err instanceof Error ? err.message : 'Unable to generate the theme.'
+        );
+      } finally {
+        if (liveProjectIdRef.current === projectId) setAiThemeState('idle');
+      }
+    },
+    [isLiveProject, liveProjectId, accessToken, scheduleDesignPreview]
+  );
 
   const persistPreviewSnapshot = useCallback(() => {
     if (isLiveProject) return;
     try {
       const payload = {
-        themeId: selectedTheme.id,
-        paletteId: selectedPalette.id,
-        fontId: selectedFont.id,
+        themeId: themeView.id,
+        paletteId: paletteView.id,
+        fontId: fontView.id,
+        designSystem,
         siteSettings,
       };
       window.localStorage.setItem(
@@ -725,9 +1415,10 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
     } catch {
       try {
         const compactPayload = {
-          themeId: selectedTheme.id,
-          paletteId: selectedPalette.id,
-          fontId: selectedFont.id,
+          themeId: themeView.id,
+          paletteId: paletteView.id,
+          fontId: fontView.id,
+          designSystem,
           siteSettings: {
             ...siteSettings,
             faviconDataUrl: '',
@@ -744,9 +1435,10 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
     }
   }, [
     isLiveProject,
-    selectedTheme.id,
-    selectedPalette.id,
-    selectedFont.id,
+    themeView.id,
+    paletteView.id,
+    fontView.id,
+    designSystem,
     siteSettings,
   ]);
 
@@ -1031,9 +1723,12 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
 
     setDeployState((prev) => ({
       ...prev,
+      status: 'queued',
+      step: null,
       isDeploying: true,
       needsDestructiveConfirm: false,
       errorMessage: null,
+      productionUrl: null,
     }));
 
     try {
@@ -1043,15 +1738,19 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
         confirmDestructive
       );
       setDeployState({
-        status: started.status || 'queued',
+        status: started.status || 'building',
         step: started.step ?? null,
         isDeploying: true,
         needsDestructiveConfirm: false,
         errorMessage: null,
         deploymentUrl: started.deploymentUrl ?? null,
+        productionUrl: started.productionProjectUrl ?? null,
         canRollback: false,
         lastSuccessfulDeploymentId: null,
       });
+      if (isPublishedDeployStatus(started.status || '')) {
+        void refreshProductionDomain(liveProjectId);
+      }
     } catch (err) {
       if (
         err instanceof TotalumApiClientError &&
@@ -1088,7 +1787,14 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
         isDeploying: isDeployStatusActive(st),
         needsDestructiveConfirm: false,
         errorMessage: dep.errorDetails?.message ?? dep.errorMessage ?? null,
+        deploymentUrl: dep.deploymentUrl ?? null,
+        productionUrl: dep.productionProjectUrl ?? null,
+        canRollback: Boolean(dep.canRollback),
+        lastSuccessfulDeploymentId: dep.lastSuccessfulDeploymentId ?? null,
       });
+      if (isPublishedDeployStatus(st)) {
+        await refreshProductionDomain(liveProjectId);
+      }
       if (dep.productionProjectUrl) {
         setLiveProject((prev) =>
           prev
@@ -1138,7 +1844,9 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
         isDeploying: false,
         canRollback: false,
         errorMessage: null,
+        productionUrl: restored.productionProjectUrl ?? prev.productionUrl ?? null,
       }));
+      void refreshProductionDomain(liveProjectId);
       if (restored.productionProjectUrl) {
         setLiveProject((prev) =>
           prev
@@ -1171,9 +1879,15 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
     setLeftView('conversation');
     setStyleSubScreen('overview');
     setMessages(INITIAL_WORKSPACE_MESSAGES);
-    setSelectedTheme(THEME_PRESETS[0]);
-    setSelectedPalette(COLOR_PALETTE_PRESETS[0]);
-    setSelectedFont(FONT_PRESETS[0]);
+    const def = createDefaultDesignSystem();
+    designLatestRef.current = def;
+    lastSavedDesignRef.current = def;
+    lastDesignHistoryRef.current = { key: '', at: 0 };
+    setDesignHistory({ past: [], future: [], projectId: '' });
+    setDesignSystem(def);
+    setDesignSaveState('idle');
+    setDesignSaveError(null);
+    setAiThemeError(null);
     setActivePreviewPage('home');
     setPreviewDevice('desktop');
     setRefreshCount((prev) => prev + 1);
@@ -1202,8 +1916,44 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
   const isStyleOpen = leftView === 'style';
   const livePreviewUrl =
     liveProject?.temporalDevelopmentProjectUrl ?? liveProject?.previewUrl ?? null;
-  const liveProductionUrl =
-    liveProject?.productionProjectUrl ?? liveProject?.productionUrl ?? null;
+  // A production URL exists only when the backend confirms a published Vercel
+  // deployment, the assigned domain is verified and SSL/HTTPS is ready, and
+  // the backend returns that same verified host as the production URL.
+  const confirmedProductionUrl = (() => {
+    if (
+      !isLiveProject ||
+      !isPublishedDeployStatus(deployState.status) ||
+      !productionDomain ||
+      !isVerifiedProductionDomain(productionDomain)
+    ) {
+      return null;
+    }
+    const verifiedHost = productionDomain.hostname.trim().toLowerCase();
+    const backendUrl = deployState.productionUrl ?? null;
+    const backendHost = hostnameFromUrl(backendUrl);
+    if (!backendUrl || !backendHost || backendHost !== verifiedHost) {
+      return null;
+    }
+    if (
+      backendHost === 'totalum-project.com' ||
+      backendHost.endsWith('.totalum-project.com')
+    ) {
+      return null;
+    }
+    return backendUrl;
+  })();
+  const liveProductionUrl = confirmedProductionUrl;
+  const dashboardProject = useMemo(
+    () =>
+      liveProject
+        ? {
+            ...liveProject,
+            productionUrl: confirmedProductionUrl,
+            productionProjectUrl: confirmedProductionUrl,
+          }
+        : null,
+    [liveProject, confirmedProductionUrl]
+  );
   const resolvedProjectTitle = isLiveProject
     ? liveProject?.label || liveProjectId || 'Live Workspace'
     : siteSettings.siteTitle;
@@ -1325,8 +2075,8 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
                 />
                 <WorkspaceConversation
                 messages={messages}
-                selectedPalette={selectedPalette}
-                onSelectPalette={setSelectedPalette}
+                selectedPalette={paletteView}
+                onSelectPalette={handleSelectPalettePreset}
                 activePreviewPage={activePreviewPage}
                 onSelectPreviewPage={handleSelectPreviewPageFromConversation}
                 isLiveProject={isLiveProject}
@@ -1356,12 +2106,35 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
                 subScreen={styleSubScreen}
                 onChangeSubScreen={setStyleSubScreen}
                 onCloseStylePanel={handleCloseStylePanel}
-                selectedTheme={selectedTheme}
-                onSelectTheme={setSelectedTheme}
-                selectedPalette={selectedPalette}
-                onSelectPalette={setSelectedPalette}
-                selectedFont={selectedFont}
-                onSelectFont={setSelectedFont}
+                selectedTheme={themeView}
+                onSelectTheme={handleSelectThemePreset}
+                selectedPalette={paletteView}
+                onSelectPalette={handleSelectPalettePreset}
+                selectedFont={fontView}
+                onSelectFont={handleSelectFontPreset}
+                designSystem={designSystem}
+                designReady={designReady}
+                onChangeColor={handleChangeDesignColor}
+                onChangeHeadingFont={handleChangeHeadingFont}
+                onChangeBodyFont={handleChangeBodyFont}
+                onChangeTypography={handleChangeTypography}
+                onChangeLayout={handleChangeLayout}
+                saveState={designSaveState}
+                saveError={designSaveError}
+                onRetrySave={handleRetryDesignSave}
+                canUndo={canUndoDesign}
+                canRedo={canRedoDesign}
+                onUndo={handleUndoDesign}
+                onRedo={handleRedoDesign}
+                onResetSaved={handleResetToSavedDesign}
+                onResetInitial={handleResetToInitialDesign}
+                onRestorePreviousPalette={handleRestorePreviousPalette}
+                canRestorePreviousPalette={canRestorePreviousPalette}
+                isLiveProject={isLiveProject}
+                aiThemeState={aiThemeState}
+                aiThemeError={aiThemeError}
+                onGenerateAiTheme={handleGenerateAiTheme}
+                onDismissAiError={() => setAiThemeError(null)}
               />
             )}
 
@@ -1426,13 +2199,15 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
               activePage={activePreviewPage}
               onSelectPage={setActivePreviewPage}
               device={previewDevice}
-              theme={selectedTheme}
-              palette={selectedPalette}
-              font={selectedFont}
+              theme={themeView}
+              palette={paletteView}
+              font={fontView}
               siteSettings={siteSettings}
               refreshCount={refreshCount}
               isLiveProject={isLiveProject}
-              livePreviewUrl={livePreviewUrl}
+              livePreviewUrl={
+                isLiveProject ? (designPreviewUrl ?? livePreviewUrl) : livePreviewUrl
+              }
               livePreviewState={livePreviewState}
               livePreviewError={livePreviewError}
               projectLabel={resolvedProjectTitle}
@@ -1467,7 +2242,7 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
               onSelectTab={setDashboardTab}
               accessToken={accessToken}
               projectId={isLiveProject ? liveProjectId : null}
-              project={liveProject}
+              project={dashboardProject}
               productionUrl={liveProductionUrl}
               onRefreshProject={handleRefreshLiveProject}
               codeRefreshSignal={codeRefreshSignal}

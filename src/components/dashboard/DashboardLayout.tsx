@@ -480,7 +480,18 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({
               )}
 
               {activeRoute === '/dashboard/settings/domains' && (
-                <SettingsDomainsPage />
+                <SettingsDomainsPage
+                  accessToken={accessToken}
+                  projects={liveProjects}
+                  loading={liveProjectsLoading}
+                  error={liveProjectsError}
+                  onOpenProject={(projectId) =>
+                    onNavigate(
+                      `/projectworkspace?project=${encodeURIComponent(projectId)}`
+                    )
+                  }
+                  onRefreshProjects={() => void refreshLiveProjects()}
+                />
               )}
 
               {activeRoute === '/dashboard/settings/billing' && (

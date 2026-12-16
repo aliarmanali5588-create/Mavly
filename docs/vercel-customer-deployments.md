@@ -133,8 +133,9 @@ Add only the records that Vercel returns for the hostname. For the pilot:
    `mavtube.sites` pointing at the exact target Vercel returns. Do not guess
    the target and do not overwrite existing `mavly.xyz`, `www`, mail or
    verification records.
-4. Verify the domain again from Mavly. The domain stays `pending_dns` until
-   Vercel reports `verified`.
+4. Verify the domain again from Mavly. The domain stays pending until the
+   deployment is `READY`, Vercel reports `verified` and valid DNS config,
+   and an HTTPS request succeeds. Only then does it become `active`.
 
 ### Automatic path (automation enabled)
 
@@ -161,8 +162,10 @@ Domain DNS states are separate from deployment states:
 
 `reserved`, `vercel_domain_attaching`, `vercel_config_pending`,
 `dns_record_creating`, `dns_record_created`, `dns_verifying`,
-`vercel_domain_verifying`, `certificate_pending`, `active`, `conflict`,
-`failed`, `removal_pending`, `removed`.
+`vercel_domain_verifying`, `certificate_pending`, `deployment_pending`,
+`dns_configuration_required`, `ownership_verification_pending`,
+`ssl_provisioning`, `active`, `conflict`, `failed`, `removal_pending`,
+`removed`.
 
 A website can have a successful Vercel deployment and a pending domain at
 the same time. Rollback never removes the DNS record.
@@ -175,7 +178,12 @@ syntax, and hostnames outside the namespace before any Cloudflare call. It
 creates no wildcard record, changes no nameservers or zone settings, and does
 not touch MX or existing TXT records. Customer-owned custom domains keep the
 existing manual Vercel flow and the `domain.custom` entitlement; Mavly never
-writes records for them.
+writes records for them. `GET /api/totalum/projects/:projectId/domains`
+returns the exact DNS/ownership records from Vercel, and the Domains panel
+shows them with copy buttons, Verify DNS, and a two-step Remove action. A
+custom domain becomes active only after Vercel verifies ownership and DNS,
+the production deployment is `READY`, and HTTPS succeeds. Removing an active
+primary custom domain promotes the Mavly subdomain again.
 
 ### Removal and cleanup
 

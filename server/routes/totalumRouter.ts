@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import express, { Router, type NextFunction, type Request, type Response } from 'express';
 import {
   appendProjectEvent,
@@ -24,6 +24,7 @@ import {
 } from '../config.ts';
 import {
   getOwnedProjectFromDb,
+  getSupabaseAdminClient,
   insertOwnedProjectToDb,
   listOwnedProjectsFromDb,
   reconcileOwnedProjectFromRemoteDb,
@@ -72,6 +73,22 @@ import {
   createTotalumSourceAdapter,
   loadTotalumSource,
 } from '../vercel/totalumSource.ts';
+import {
+  createDefaultDesignSystem,
+  parseDesignSystemInput,
+  type ProjectDesignSystem,
+} from '../../shared/designSystem.ts';
+import {
+  DesignSystemRepository,
+  loadProjectDesignSystem,
+} from '../designSystem/repository.ts';
+import {
+  buildPreviewPageUrl,
+  injectDesignSystemIntoPreviewHtml,
+  isAssetRequest,
+  rewritePreviewAssetResponse,
+} from '../designSystem/previewHtml.ts';
+import { generateAiTheme } from '../designSystem/aiTheme.ts';
 import type { SupabaseClient } from '@supabase/supabase-js';
 
 interface AuthedRequest extends Request {
@@ -106,6 +123,35 @@ const ANALYTICS_DIMENSIONS = new Set([
 const MUTATION_WINDOW_MS = 60_000;
 const MUTATION_MAX_PER_WINDOW = 30;
 const mutationBuckets = new Map<string, { count: number; resetAt: number }>();
+
+interface PreviewTokenPayload {
+  pid: string;
+  base: string;
+  exp: number;
+}
+
+function signPreviewToken(payload: PreviewTokenPayload, secret: string): string {
+  const body = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const signature = createHmac('sha256', secret).update(body).digest('base64url');
+  return `${body}.${signature}`;
+}
+
+function verifyPreviewToken(token: string, secret: string): PreviewTokenPayload | null {
+  if (!token || !secret) return null;
+  const [body, signature] = token.split('.');
+  if (!body || !signature) return null;
+  const expected = createHmac('sha256', secret).update(body).digest('base64url');
+  const a = Buffer.from(signature, 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  if (a.length !== b.length || !timingSafeEqual(a, b)) return null;
+  try {
+    const payload = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')) as PreviewTokenPayload;
+    if (!payload || payload.exp <= Date.now()) return null;
+    return payload;
+  } catch {
+    return null;
+  }
+}
 
 function allowMutation(userId: string): boolean {
   const now = Date.now();
@@ -333,7 +379,7 @@ function sanitizeDbProjectRow(row: TotalumProjectRecord) {
     creditLimits: row.credit_limits,
     agentStatus: row.agent_status,
     previewUrl: sanitizeExternalHttpsUrl(row.preview_url),
-    productionUrl: sanitizeExternalHttpsUrl(row.production_url),
+    productionUrl: sanitizeCustomerProductionUrl(row.production_url),
     deploymentStatus: row.deployment_status,
     lastBuildError: row.last_build_error,
     createdAt: row.created_at,
@@ -344,39 +390,30 @@ function sanitizeDbProjectRow(row: TotalumProjectRecord) {
 /** Maps a stored Vercel domain record to the shape the Domains panel reads. */
 function toProjectDomainPayload(domain: DomainView | null) {
   if (!domain) return null;
-  const active = domain.verified;
+  const active = domain.active;
   const status = active ? 'active' : 'pending';
-  const dnsRecords = (() => {
-    const records: Array<{ type: string; name: string; value: string }> = [];
-    const raw = domain.dnsRecords as Record<string, unknown> | null;
-    if (!raw) return records;
-    const push = (type: unknown, name: unknown, value: unknown) => {
-      if (
-        typeof type === 'string' &&
-        typeof name === 'string' &&
-        typeof value === 'string'
-      ) {
-        records.push({ type, name, value });
-      }
-    };
-    const verification = raw.verificationRecord;
-    if (verification && typeof verification === 'object') {
-      const v = verification as Record<string, unknown>;
-      push(v.type, v.name, v.value);
-    }
-    if (Array.isArray(raw.cnames)) {
-      for (const value of raw.cnames) push('CNAME', domain.hostname, value);
-    }
-    if (Array.isArray(raw.aRecords)) {
-      for (const value of raw.aRecords) push('A', domain.hostname, value);
-    }
-    return records;
-  })();
+  const sslStatus =
+    domain.httpsState === 'verified' || domain.httpsState === 'active'
+      ? 'active'
+      : 'pending';
+  const dnsRecords = domain.dnsInstructions.map((record) => ({
+    type: record.type,
+    name: record.name,
+    value: record.value,
+    purpose: record.purpose,
+  }));
 
   return {
     hostname: domain.hostname,
     status,
-    sslStatus: status,
+    active,
+    sslStatus,
+    verificationState: domain.verificationState,
+    certificateStatus: domain.certificateState,
+    httpsStatus: domain.httpsState,
+    verified: domain.verified,
+    dnsInstructions: domain.dnsInstructions,
+    dnsRecordsToAdd: dnsRecords,
     kind: domain.domainType === 'custom' ? 'custom' : 'mavly_subdomain',
     canonicalHost: domain.isPrimary ? domain.hostname : null,
     source: 'manual',
@@ -392,7 +429,6 @@ function toProjectDomainPayload(domain: DomainView | null) {
           : ['DNS verification is still pending.'],
       },
     ],
-    dnsRecordsToAdd: dnsRecords,
   };
 }
 
@@ -430,6 +466,26 @@ function normalizeTotalumUrl(value: unknown): string | null {
     return sanitizeExternalHttpsUrl(trimmed);
   }
   return sanitizeExternalHttpsUrl(`https://${trimmed.replace(/^\/+/, '')}`);
+}
+
+/**
+ * Totalum hosts preview/runtime only. A Totalum deployment URL is never the
+ * customer's production URL; production URLs come from a Vercel deployment
+ * with a verified customer domain.
+ */
+function isTotalumHostedUrl(value: string): boolean {
+  try {
+    const host = new URL(value).hostname.toLowerCase();
+    return host === 'totalum-project.com' || host.endsWith('.totalum-project.com');
+  } catch {
+    return true;
+  }
+}
+
+function sanitizeCustomerProductionUrl(value: unknown): string | null {
+  const url = normalizeTotalumUrl(value);
+  if (!url || isTotalumHostedUrl(url)) return null;
+  return url;
 }
 
 /**
@@ -582,10 +638,9 @@ function normalizeRemoteProjectSnapshot(
     normalizeTotalumUrl(r.temporalDevelopmentProjectUrl) ??
     normalizeTotalumUrl(preview?.url) ??
     normalizeTotalumUrl(dbRow.preview_url);
-  const productionUrl =
-    normalizeTotalumUrl(r.productionProjectUrl) ??
-    normalizeTotalumUrl(r.productionUrl) ??
-    normalizeTotalumUrl(dbRow.production_url);
+  // Only the persisted Vercel-confirmed URL can be a customer production URL.
+  // Totalum's `productionProjectUrl` is preview/runtime hosting and is ignored.
+  const productionUrl = sanitizeCustomerProductionUrl(dbRow.production_url);
 
   const agentStatus =
     asString(r.agentProcessStatus) ??
@@ -657,7 +712,6 @@ function buildProjectDbPatch(
   const previewUrl =
     normalizeTotalumUrl(r.temporalDevelopmentProjectUrl) ??
     normalizeTotalumUrl(preview?.url);
-  const productionUrl = normalizeTotalumUrl(r.productionProjectUrl);
   const agentStatus =
     asString(r.agentProcessStatus) ?? asString(r.agentStatus);
   const deploymentStatus = asString(deployment?.status);
@@ -666,7 +720,7 @@ function buildProjectDbPatch(
 
   const patch: ProjectDbPatch = {};
   if (previewUrl) patch.preview_url = previewUrl;
-  if (productionUrl) patch.production_url = productionUrl;
+  // Never overwrite the Vercel-owned production_url with Totalum's runtime URL.
   if (agentStatus) patch.agent_status = agentStatus;
   if (deploymentStatus) patch.deployment_status = deploymentStatus;
   if (agentStatus === 'done' && errorMessage === null) {
@@ -684,6 +738,27 @@ function buildProjectDbPatch(
 export function createTotalumRouter(config: ServerConfig): Router {
   const router = Router();
   const creditEngine = getCreditEngine(config);
+  const previewSnapshots = new Map<
+    string,
+    {
+      projectId: string;
+      ownerId: string;
+      design: ProjectDesignSystem;
+      expiresAt: number;
+    }
+  >();
+  const PRUNE_INTERVAL_MS = 60_000;
+  let lastPruneAt = 0;
+  const prunePreviewSnapshots = () => {
+    const now = Date.now();
+    if (now - lastPruneAt < PRUNE_INTERVAL_MS && previewSnapshots.size < 200) return;
+    lastPruneAt = now;
+    for (const [key, value] of previewSnapshots) {
+      if (value.expiresAt <= now || previewSnapshots.size > 200) {
+        previewSnapshots.delete(key);
+      }
+    }
+  };
 
   /**
    * Builds the Vercel deployment service for the authenticated request. The
@@ -713,6 +788,8 @@ export function createTotalumRouter(config: ServerConfig): Router {
             maxFileSizeBytes: config.vercel.maxFileSizeBytes,
           }
         ),
+      loadDesignSystem: (mavlyProjectId) =>
+        loadProjectDesignSystem(req.supabaseAdmin!, mavlyProjectId),
     });
   };
 
@@ -1275,6 +1352,168 @@ export function createTotalumRouter(config: ServerConfig): Router {
     }
     next();
   };
+
+  // Signed same-origin preview proxy. It injects the same design tokens that
+  // publishing injects, so the workspace preview reflects the real project
+  // design without letting generated site scripts access Mavly's origin.
+  router.get('/design-preview/:projectId', async (req: Request, res: Response) => {
+    try {
+      const projectId =
+        typeof req.params.projectId === 'string' ? req.params.projectId.trim() : '';
+      const token = typeof req.query.token === 'string' ? req.query.token : '';
+      const payload = verifyPreviewToken(token, config.hmacSecret);
+      if (!payload || payload.pid !== projectId || !isValidTotalumProjectId(projectId)) {
+        res.status(403).type('text/plain').send('Invalid preview token.');
+        return;
+      }
+
+      let baseUrl: URL;
+      try {
+        baseUrl = new URL(payload.base);
+      } catch {
+        res.status(403).type('text/plain').send('Invalid preview origin.');
+        return;
+      }
+      if (baseUrl.protocol !== 'https:') {
+        res.status(403).type('text/plain').send('Invalid preview origin.');
+        return;
+      }
+
+      const rawPath =
+        typeof req.query.path === 'string' && req.query.path ? req.query.path : '/';
+      if (
+        !rawPath.startsWith('/') ||
+        rawPath.startsWith('//') ||
+        rawPath.includes('\0') ||
+        rawPath.split('/').includes('..')
+      ) {
+        res.status(400).type('text/plain').send('Invalid preview path.');
+        return;
+      }
+      const targetUrl = new URL(rawPath, baseUrl.origin);
+      if (targetUrl.origin !== baseUrl.origin) {
+        res.status(400).type('text/plain').send('Invalid preview path.');
+        return;
+      }
+
+      const snapshotId =
+        typeof req.query.snapshot === 'string' && req.query.snapshot
+          ? req.query.snapshot
+          : null;
+      prunePreviewSnapshots();
+      let design: ProjectDesignSystem | null = null;
+      if (snapshotId) {
+        const snapshot = previewSnapshots.get(snapshotId);
+        if (
+          snapshot &&
+          snapshot.projectId === projectId &&
+          snapshot.expiresAt > Date.now()
+        ) {
+          design = snapshot.design;
+        }
+      }
+      if (!design) {
+        const { client: adminClient } = getSupabaseAdminClient(config);
+        if (adminClient) {
+          design = await loadProjectDesignSystem(adminClient, projectId);
+        }
+      }
+
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 25_000);
+      let upstream: globalThis.Response;
+      try {
+        upstream = await fetch(targetUrl, {
+          method: 'GET',
+          headers: {
+            accept: isAssetRequest(rawPath) ? '*/*' : 'text/html,application/xhtml+xml,*/*;q=0.8',
+          },
+          redirect: 'follow',
+          signal: controller.signal,
+        });
+      } catch {
+        if (!isAssetRequest(rawPath)) {
+          res.redirect(302, targetUrl.toString());
+        } else {
+          res.status(404).end();
+        }
+        return;
+      } finally {
+        clearTimeout(timeoutId);
+      }
+
+      if (!upstream.ok) {
+        const previewHeader = upstream.headers.get('x-totalum-preview');
+        if (upstream.status === 503 && previewHeader === 'updating') {
+          res.setHeader('x-totalum-preview', 'updating');
+          res.status(503).type('text/plain').send('Preview is updating.');
+          return;
+        }
+        if (!isAssetRequest(rawPath)) {
+          res.redirect(302, targetUrl.toString());
+        } else {
+          res.status(upstream.status).end();
+        }
+        return;
+      }
+
+      let finalUrl = targetUrl;
+      try {
+        if (upstream.url) finalUrl = new URL(upstream.url);
+      } catch {
+        finalUrl = targetUrl;
+      }
+      if (!design) {
+        res.redirect(302, finalUrl.toString());
+        return;
+      }
+
+      const contentType =
+        upstream.headers.get('content-type') ?? 'application/octet-stream';
+      const proxyBaseUrl = `/api/totalum/design-preview/${encodeURIComponent(projectId)}`;
+
+      if (contentType.includes('text/html')) {
+        const html = await upstream.text();
+        const body = injectDesignSystemIntoPreviewHtml({
+          html,
+          design,
+          targetUrl: finalUrl,
+          proxyBaseUrl,
+          token,
+          snapshotId,
+        });
+        res.setHeader('Content-Type', contentType);
+        res.setHeader('Cache-Control', 'no-store');
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.send(body);
+        return;
+      }
+
+      const buffer = Buffer.from(await upstream.arrayBuffer());
+      res.setHeader('Content-Type', contentType);
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      if (/text\/css|javascript|ecmascript/i.test(contentType)) {
+        const body = rewritePreviewAssetResponse({
+          body: buffer.toString('utf8'),
+          contentType,
+          targetUrl: finalUrl,
+          proxyBaseUrl,
+          token,
+          snapshotId,
+        });
+        res.send(body);
+        return;
+      }
+      res.send(buffer);
+    } catch (err) {
+      console.error('[design-system] preview proxy failed:', {
+        error: err instanceof Error ? err.message : String(err),
+      });
+      res.status(502).type('text/plain').send('Preview unavailable.');
+    }
+  });
 
   router.use(requireSupabaseAuth);
 
@@ -1893,6 +2132,210 @@ export function createTotalumRouter(config: ServerConfig): Router {
           'UPDATE_PROJECT_FAILED',
           'Unable to update the project. Please try again.'
         );
+      }
+    }
+  );
+
+  // Per-project website design system (theme, colors, typography, layout).
+  router.get(
+    '/projects/:projectId/design-system',
+    requireOwnedProject,
+    async (req: AuthedRequest, res) => {
+      try {
+        const projectId = req.ownedProject!.project_id;
+        const repo = new DesignSystemRepository(req.supabaseAdmin!);
+        const result = await repo.load(projectId, req.verifiedUser!.id);
+        if (!result.ok) {
+          sendError(res, result.status, result.code, result.message);
+          return;
+        }
+        res.json({
+          errors: null,
+          data: {
+            designSystem: result.design,
+            persisted: result.exists,
+            ready: result.migrated,
+          },
+        });
+      } catch (err) {
+        console.error('[design-system] read failed:', {
+          error: err instanceof Error ? err.message : String(err),
+        });
+        sendError(res, 500, 'DESIGN_SYSTEM_READ_FAILED', 'Unable to load the design system.');
+      }
+    }
+  );
+
+  router.put(
+    '/projects/:projectId/design-system',
+    requireOwnedProject,
+    requireMutationAllowance,
+    async (req: AuthedRequest, res) => {
+      try {
+        const projectId = req.ownedProject!.project_id;
+        const body = (req.body ?? {}) as Record<string, unknown>;
+        const rawDesign = body.designSystem !== undefined ? body.designSystem : body;
+        const baseRevision =
+          typeof body.baseRevision === 'number' && Number.isFinite(body.baseRevision)
+            ? body.baseRevision
+            : typeof body.revision === 'number' && Number.isFinite(body.revision)
+              ? body.revision
+              : undefined;
+        const repo = new DesignSystemRepository(req.supabaseAdmin!);
+        const saved = await repo.save({
+          projectId,
+          ownerId: req.verifiedUser!.id,
+          rawDesign,
+          baseRevision,
+        });
+        if (!saved.ok) {
+          sendError(
+            res,
+            saved.status,
+            saved.code,
+            saved.message,
+            saved.current ? { designSystem: saved.current } : undefined
+          );
+          return;
+        }
+        res.json({ errors: null, data: { designSystem: saved.design } });
+      } catch (err) {
+        console.error('[design-system] save failed:', {
+          error: err instanceof Error ? err.message : String(err),
+        });
+        sendError(res, 500, 'DESIGN_SYSTEM_SAVE_FAILED', 'Unable to save the design system.');
+      }
+    }
+  );
+
+  // Creates a short-lived signed preview session with the optimistic design
+  // state, so the live preview updates before the debounced save completes.
+  router.post(
+    '/projects/:projectId/design-system/preview-session',
+    requireOwnedProject,
+    async (req: AuthedRequest, res) => {
+      try {
+        const projectId = req.ownedProject!.project_id;
+        const user = req.verifiedUser!;
+        const previewUrl = sanitizeExternalHttpsUrl(req.ownedProject!.preview_url);
+        if (!previewUrl) {
+          sendError(res, 409, 'PREVIEW_UNAVAILABLE', 'This project has no preview URL yet.');
+          return;
+        }
+        let baseUrl: URL;
+        try {
+          baseUrl = new URL(previewUrl);
+        } catch {
+          sendError(res, 409, 'PREVIEW_UNAVAILABLE', 'The project preview URL is invalid.');
+          return;
+        }
+        if (baseUrl.protocol !== 'https:') {
+          sendError(res, 409, 'PREVIEW_UNAVAILABLE', 'The project preview URL is not secure.');
+          return;
+        }
+        const body = (req.body ?? {}) as Record<string, unknown>;
+        const rawDesign = body.designSystem !== undefined ? body.designSystem : body;
+        const parsed = parseDesignSystemInput(rawDesign, {
+          projectId,
+          revision: 0,
+          fallback: createDefaultDesignSystem(projectId),
+        });
+        if (!parsed.ok) {
+          sendError(
+            res,
+            400,
+            'INVALID_DESIGN_SYSTEM',
+            parsed.errors.slice(0, 3).join(' ')
+          );
+          return;
+        }
+        prunePreviewSnapshots();
+        const snapshotId = randomUUID();
+        previewSnapshots.set(snapshotId, {
+          projectId,
+          ownerId: user.id,
+          design: parsed.value,
+          expiresAt: Date.now() + 30 * 60 * 1000,
+        });
+        const token = signPreviewToken(
+          {
+            pid: projectId,
+            base: baseUrl.origin,
+            exp: Date.now() + 30 * 60 * 1000,
+          },
+          config.hmacSecret
+        );
+        const url = buildPreviewPageUrl({
+          projectId,
+          token,
+          proxyPath: '/api/totalum/design-preview',
+          path: '/',
+          snapshotId,
+        });
+        res.json({ errors: null, data: { url, snapshotId } });
+      } catch (err) {
+        console.error('[design-system] preview session failed:', {
+          error: err instanceof Error ? err.message : String(err),
+        });
+        sendError(res, 500, 'PREVIEW_SESSION_FAILED', 'Unable to prepare the live preview.');
+      }
+    }
+  );
+
+  router.post(
+    '/projects/:projectId/design-system/generate',
+    requireOwnedProject,
+    requireMutationAllowance,
+    async (req: AuthedRequest, res) => {
+      try {
+        const projectId = req.ownedProject!.project_id;
+        const user = req.verifiedUser!;
+        const body = (req.body ?? {}) as Record<string, unknown>;
+        const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
+        if (!prompt) {
+          sendError(res, 400, 'PROMPT_REQUIRED', 'Describe the theme you want to generate.');
+          return;
+        }
+        if (prompt.length > 2000) {
+          sendError(res, 400, 'PROMPT_TOO_LONG', 'Theme description must be 2,000 characters or fewer.');
+          return;
+        }
+        const repo = new DesignSystemRepository(req.supabaseAdmin!);
+        const loaded = await repo.load(projectId, user.id);
+        if (!loaded.ok) {
+          sendError(res, loaded.status, loaded.code, loaded.message);
+          return;
+        }
+        const generated = await generateAiTheme({
+          description: prompt,
+          current: loaded.design,
+        });
+        if (!generated.ok) {
+          sendError(res, generated.status, generated.code, generated.message);
+          return;
+        }
+        const saved = await repo.save({
+          projectId,
+          ownerId: user.id,
+          rawDesign: generated.design,
+          baseRevision: loaded.exists ? loaded.design.revision : undefined,
+        });
+        if (!saved.ok) {
+          sendError(
+            res,
+            saved.status,
+            saved.code,
+            saved.message,
+            saved.current ? { designSystem: saved.current } : undefined
+          );
+          return;
+        }
+        res.json({ errors: null, data: { designSystem: saved.design } });
+      } catch (err) {
+        console.error('[design-system] AI generation failed:', {
+          error: err instanceof Error ? err.message : String(err),
+        });
+        sendError(res, 500, 'AI_THEME_GENERATION_FAILED', 'Unable to generate the theme.');
       }
     }
   );
@@ -3398,6 +3841,8 @@ export function createTotalumRouter(config: ServerConfig): Router {
           return;
         }
         const primary =
+          listed.domains.find((domain) => domain.isPrimary && domain.verified) ??
+          listed.domains.find((domain) => domain.verified) ??
           listed.domains.find((domain) => domain.isPrimary) ??
           listed.domains[0] ??
           null;
@@ -3411,53 +3856,71 @@ export function createTotalumRouter(config: ServerConfig): Router {
     }
   );
 
+  const attachCustomDomainHandler = async (req: AuthedRequest, res: Response) => {
+    try {
+      const raw = (req.body ?? {}) as Record<string, unknown>;
+      const hostname =
+        typeof raw.hostname === 'string' ? raw.hostname.trim() : '';
+      if (!hostname) {
+        sendError(res, 400, 'INVALID_DOMAIN', 'A domain name is required.');
+        return;
+      }
+
+      const result = await buildVercelService(req).attachCustomDomain({
+        userId: req.verifiedUser!.id,
+        mavlyProjectId: req.ownedProject!.project_id,
+        hostname,
+      });
+      if (!result.ok) {
+        const status =
+          result.code === 'HOSTNAME_TAKEN'
+            ? 409
+            : result.code === 'PROJECT_NOT_PUBLISHED'
+              ? 409
+              : result.code === 'CUSTOMER_DEPLOYMENTS_DISABLED' ||
+                  result.code === 'VERCEL_UNCONFIGURED'
+                ? 503
+                : 400;
+        sendError(res, status, result.code, result.message);
+        return;
+      }
+      res.json({
+        errors: null,
+        data: { ...toProjectDomainPayload(result.domain), domain: result.domain },
+      });
+    } catch (err) {
+      console.error('[vercel] domain attach failed:', {
+        error: err instanceof Error ? err.message : String(err),
+      });
+      sendError(res, 500, 'DOMAIN_ATTACH_FAILED', 'Unable to connect the domain.');
+    }
+  };
+
   router.put(
     '/projects/:projectId/domain',
     requireOwnedProject,
     requireEntitlement('domain.custom'),
     requireMutationAllowance,
-    async (req: AuthedRequest, res) => {
-      try {
-        const raw = (req.body ?? {}) as Record<string, unknown>;
-        const hostname =
-          typeof raw.hostname === 'string' ? raw.hostname.trim() : '';
-        if (!hostname) {
-          sendError(res, 400, 'INVALID_DOMAIN', 'A domain name is required.');
-          return;
-        }
-
-        const result = await buildVercelService(req).attachCustomDomain({
-          userId: req.verifiedUser!.id,
-          mavlyProjectId: req.ownedProject!.project_id,
-          hostname,
-        });
-        if (!result.ok) {
-          sendError(
-            res,
-            result.code === 'HOSTNAME_TAKEN' ? 409 : 400,
-            result.code,
-            result.message
-          );
-          return;
-        }
-        res.json({ errors: null, data: toProjectDomainPayload(result.domain) });
-      } catch (err) {
-        console.error('[vercel] domain attach failed:', {
-          error: err instanceof Error ? err.message : String(err),
-        });
-        sendError(res, 500, 'DOMAIN_ATTACH_FAILED', 'Unable to connect the domain.');
-      }
-    }
+    attachCustomDomainHandler
   );
 
-  // All domains for the project, including their real vercel verification data.
+  router.post(
+    '/projects/:projectId/domains/custom',
+    requireOwnedProject,
+    requireEntitlement('domain.custom'),
+    requireMutationAllowance,
+    attachCustomDomainHandler
+  );
+
+  // Hosting overview and all domains for the project, including real Vercel
+  // verification, DNS and SSL state. Token values are never included.
   router.get(
     '/projects/:projectId/domains',
     requireOwnedProject,
     requireEntitlement('website.publish'),
     async (req: AuthedRequest, res) => {
       try {
-        const result = await buildVercelService(req).listProjectDomains({
+        const result = await buildVercelService(req).getDomainsOverview({
           userId: req.verifiedUser!.id,
           mavlyProjectId: req.ownedProject!.project_id,
         });
@@ -3467,7 +3930,10 @@ export function createTotalumRouter(config: ServerConfig): Router {
         }
         res.json({
           errors: null,
-          data: { domains: result.domains },
+          data: {
+            ...result.overview,
+            domains: result.overview.domains,
+          },
         });
       } catch (err) {
         console.error('[vercel] domain list failed:', {
@@ -3505,15 +3971,20 @@ export function createTotalumRouter(config: ServerConfig): Router {
           mapping,
         });
         if (!result.ok) {
-          sendError(
-            res,
-            result.code === 'HOSTNAME_TAKEN' ? 409 : 400,
-            result.code,
-            result.message
-          );
+          const status =
+            result.code === 'HOSTNAME_TAKEN'
+              ? 409
+              : result.code === 'CUSTOMER_DEPLOYMENTS_DISABLED' ||
+                  result.code === 'VERCEL_UNCONFIGURED'
+                ? 503
+                : 400;
+          sendError(res, status, result.code, result.message);
           return;
         }
-        res.json({ errors: null, data: toProjectDomainPayload(result.domain) });
+        res.json({
+          errors: null,
+          data: { ...toProjectDomainPayload(result.domain), domain: result.domain },
+        });
       } catch (err) {
         console.error('[vercel] subdomain attach failed:', {
           error: err instanceof Error ? err.message : String(err),

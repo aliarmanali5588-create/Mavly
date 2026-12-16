@@ -92,7 +92,16 @@ export const WorkspacePreviewPane: React.FC<WorkspacePreviewPaneProps> = ({
               key={`${livePreviewUrl}-${refreshCount}`}
               src={livePreviewUrl}
               title={`${projectLabel} live preview`}
-              sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-modals"
+              // The same-origin design preview proxy must not get
+              // allow-same-origin, or generated site scripts could access the
+              // Mavly workspace origin. Direct Totalum origins stay isolated
+              // by their cross-origin URL.
+              sandbox={
+                livePreviewUrl.startsWith('/api/totalum/design-preview')
+                  ? 'allow-scripts allow-forms allow-popups allow-modals'
+                  : 'allow-scripts allow-same-origin allow-forms allow-popups allow-modals'
+              }
+              referrerPolicy="no-referrer"
               className="h-full min-h-[600px] w-full flex-1 border-0 bg-[#FFFFFF]"
             />
           ) : (
