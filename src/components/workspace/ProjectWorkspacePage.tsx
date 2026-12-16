@@ -868,6 +868,32 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
   };
 
   const billingPause = liveSnapshot?.billingPause;
+
+  // Mavly Runner dismissal state: closing the mini-game hides it for the
+  // remainder of the current generation run (never auto-reopens within a run).
+  const [runnerDismissed, setRunnerDismissed] = useState(false);
+  const runnerRunKeyRef = useRef<string | null>(null);
+  const runnerVisible =
+    isLiveProject &&
+    leftView === 'conversation' &&
+    (isSendingPrompt ||
+      awaitingRunStart ||
+      (isTotalumRunActive(liveSnapshot?.state) &&
+        !liveSnapshot?.failure &&
+        !liveSnapshot?.errorMessage &&
+        billingPause?.state !== 'paused_insufficient_credits'));
+  const runnerRunKey = runnerVisible
+    ? `${liveProjectId ?? 'none'}:${isSendingPrompt ? 'sending' : awaitingRunStart ? 'awaiting' : 'active'}`
+    : null;
+  if (runnerRunKey === null) {
+    runnerRunKeyRef.current = null;
+  } else if (runnerRunKeyRef.current !== runnerRunKey) {
+    runnerRunKeyRef.current = runnerRunKey;
+    setRunnerDismissed(false);
+  }
+  const handleDismissRunner = useCallback(() => {
+    setRunnerDismissed(true);
+  }, []);
   const showCreditExhaustionModal =
     Boolean(isLiveProject && liveProjectId) &&
     billingPause?.state === 'paused_insufficient_credits';
@@ -1355,16 +1381,9 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
             )}
 
             {/* Optional Mavly Runner mini-game shown only while generation is actively running */}
-            {isLiveProject &&
-              leftView === 'conversation' &&
-              (isSendingPrompt ||
-                awaitingRunStart ||
-                (isTotalumRunActive(liveSnapshot?.state) &&
-                  !liveSnapshot?.failure &&
-                  !liveSnapshot?.errorMessage &&
-                  billingPause?.state !== 'paused_insufficient_credits')) && (
-                <MavlyRunnerPanel />
-              )}
+            {runnerVisible && !runnerDismissed && (
+              <MavlyRunnerPanel onClose={handleDismissRunner} />
+            )}
 
             {/* Persistent Bottom AI Composer */}
             <WorkspaceComposer

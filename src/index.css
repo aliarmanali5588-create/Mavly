@@ -33,6 +33,37 @@
   --color-warning-bg: #FEF7EC;
   --color-warning-border: rgba(217, 119, 6, 0.30);
 
+  /* Mavly Runner canvas palette (light theme) */
+  --runner-sky-top: #FBFBF7;
+  --runner-sky-mid: #F3F5EF;
+  --runner-sky-bottom: #EDEFE8;
+  --runner-star: rgba(87, 106, 90, 0.9);
+  --runner-skyline: #E4E9E1;
+  --runner-skyline-cap: rgba(87, 106, 90, 0.10);
+  --runner-ground: #F7F8F3;
+  --runner-ground-line: rgba(87, 106, 90, 0.42);
+  --runner-tick: rgba(87, 106, 90, 0.26);
+  --runner-obstacle: #D98A68;
+  --runner-obstacle-spire: #DF906E;
+  --runner-obstacle-highlight: #F5C7B3;
+  --runner-obstacle-detail: #FFF6F1;
+  --runner-obstacle-edge: rgba(120, 60, 35, 0.28);
+  --runner-bot-leg: #7F9480;
+  --runner-bot-outline: #576A5A;
+  --runner-bot-chassis: #9AAF9B;
+  --runner-bot-chassis-hi: rgba(250, 250, 248, 0.45);
+  --runner-bot-arm: #576A5A;
+  --runner-bot-visor: #2B352D;
+  --runner-bot-eye: #EAF0E9;
+  --runner-bot-eye-glint: #FFFFFF;
+  --runner-bot-blink: #576A5A;
+  --runner-bot-antenna: #576A5A;
+  --runner-bot-antenna-tip: #576A5A;
+  --runner-bot-over: #C2410C;
+  --runner-shadow: rgba(24, 28, 25, 0.20);
+  --runner-dust-land: #778078;
+  --runner-dust-jump: #576A5A;
+
   /* Canonical aliases */
   --bg-porcelain: var(--color-background);
   --surface-white: var(--color-surface);
@@ -76,6 +107,37 @@
   --color-warning: #FCD34D;
   --color-warning-bg: rgba(245, 158, 11, 0.14);
   --color-warning-border: rgba(251, 191, 36, 0.35);
+
+  /* Mavly Runner canvas palette (dark theme) */
+  --runner-sky-top: #131714;
+  --runner-sky-mid: #19201B;
+  --runner-sky-bottom: #121613;
+  --runner-star: rgba(222, 229, 221, 0.9);
+  --runner-skyline: #1E2620;
+  --runner-skyline-cap: rgba(154, 175, 155, 0.08);
+  --runner-ground: #111512;
+  --runner-ground-line: rgba(154, 175, 155, 0.36);
+  --runner-tick: rgba(154, 175, 155, 0.22);
+  --runner-obstacle: #D98A68;
+  --runner-obstacle-spire: #DF906E;
+  --runner-obstacle-highlight: #F5C7B3;
+  --runner-obstacle-detail: #181C19;
+  --runner-obstacle-edge: rgba(250, 250, 248, 0.25);
+  --runner-bot-leg: #7F9480;
+  --runner-bot-outline: #9AAF9B;
+  --runner-bot-chassis: #2B352D;
+  --runner-bot-chassis-hi: rgba(250, 250, 248, 0.14);
+  --runner-bot-arm: #576A5A;
+  --runner-bot-visor: #111512;
+  --runner-bot-eye: #A8BEA9;
+  --runner-bot-eye-glint: #FAFAF8;
+  --runner-bot-blink: #9AAF9B;
+  --runner-bot-antenna: #9AAF9B;
+  --runner-bot-antenna-tip: #DEE5DD;
+  --runner-bot-over: #E59876;
+  --runner-shadow: rgba(0, 0, 0, 0.42);
+  --runner-dust-land: #9AAF9B;
+  --runner-dust-jump: #DEE5DD;
 
   /* Canonical aliases */
   --bg-porcelain: var(--color-background);
