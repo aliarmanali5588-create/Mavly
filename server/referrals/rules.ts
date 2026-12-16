@@ -151,3 +151,18 @@ export function sanitizeUtm(input: unknown): Record<string, string> {
   }
   return result;
 }
+
+/** Reads broad ISO country code from CDN headers when present (never raw IP). */
+export function extractCountryCode(
+  headers: Record<string, string | string[] | undefined> | undefined
+): string | null {
+  if (!headers) return null;
+  const raw = headers['x-vercel-ip-country'] ?? headers['cf-ipcountry'];
+  const candidate = Array.isArray(raw) ? raw[0] : raw;
+  if (typeof candidate !== 'string') return null;
+  const code = candidate.trim().toUpperCase();
+  if (!/^[A-Z]{2}$/.test(code) || code === 'XX' || code === 'T1') {
+    return null;
+  }
+  return code;
+}

@@ -15,11 +15,14 @@ import { getSupabaseAdminClient } from '../supabaseAdmin.ts';
  * the signed-cookie claim path.
  */
 
+import { ReferralService } from '../referrals/service.ts';
+
 const VALID_STATUSES = new Set([
   'pending',
   'qualified',
   'reversed',
   'blocked',
+  'ineligible',
 ]);
 
 function readPositiveInteger(value: unknown, fallback: number, max: number): number {
@@ -125,6 +128,34 @@ export function createAdminReferralsRouter(config: ServerConfig): Router {
 
     res.setHeader('Cache-Control', 'no-store');
     res.json({ errors: null, data: { events: data ?? [] } });
+  });
+
+  router.post('/reconcile', async (req: AdminRequest, res: Response) => {
+    const { client: admin } = getSupabaseAdminClient(config);
+    if (!admin) {
+      sendAdminError(
+        res,
+        503,
+        'DATABASE_NOT_CONFIGURED',
+        'Referral administration is unavailable.'
+      );
+      return;
+    }
+
+    const body =
+      req.body && typeof req.body === 'object'
+        ? (req.body as Record<string, unknown>)
+        : {};
+    const limit = readPositiveInteger(
+      body.limit ?? req.query.limit,
+      100,
+      500
+    );
+    const service = new ReferralService(config.referrals, config.hmacSecret);
+    const result = await service.reconcilePending(admin, limit);
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ errors: null, data: result });
   });
 
   return router;

@@ -67,6 +67,7 @@ export interface DodoPayment {
   settlement_currency: string | null;
   payment_method_type: string | null;
   subscription_id: string | null;
+  product_id: string | null;
   /** The checkout session that produced this payment (our purchase key). */
   checkout_session_id: string | null;
   customer_id: string | null;
@@ -230,6 +231,9 @@ function normalizePayment(raw: unknown): DodoPayment {
     throw new DodoApiError('Dodo returned a payment without a payment_id.', 502);
   }
   const customer = readCustomer(row.customer);
+  const firstCartItem = Array.isArray(row.product_cart)
+    ? asRecord(row.product_cart[0])
+    : {};
   return {
     payment_id: paymentId,
     status: asString(row.status),
@@ -246,6 +250,7 @@ function normalizePayment(raw: unknown): DodoPayment {
       asString(Array.isArray(row.subscription_ids)
         ? row.subscription_ids[0]
         : null),
+    product_id: asString(row.product_id) ?? asString(firstCartItem.product_id),
     checkout_session_id: asString(row.checkout_session_id),
     customer_id: customer.id,
     customer_email: customer.email,

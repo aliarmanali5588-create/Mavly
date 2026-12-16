@@ -396,6 +396,35 @@ export class BillingService {
     await this.referrals.handleProviderEvent(admin, eventType, data);
   }
 
+  /**
+   * Safely reconciles any pending referral attribution for a user after a
+   * verified paid subscription activation, plan change, checkout verify, or sync.
+   */
+  async reconcileUserReferrals(
+    admin: SupabaseClient,
+    userId: string | null | undefined
+  ): Promise<void> {
+    if (!this.referrals.enabled || !isUuid(userId ?? null)) return;
+    await this.referrals.reconcileUser(admin, userId!).catch((err) => {
+      this.logger.warn('referral reconciliation failed', {
+        userId,
+        message: err instanceof Error ? err.message : String(err),
+      });
+    });
+  }
+
+  async reconcilePendingReferrals(
+    admin: SupabaseClient,
+    limit = 100
+  ): Promise<void> {
+    if (!this.referrals.enabled) return;
+    await this.referrals.reconcilePending(admin, limit).catch((err) => {
+      this.logger.warn('pending referral reconciliation failed', {
+        message: err instanceof Error ? err.message : String(err),
+      });
+    });
+  }
+
   /** The customer-facing plan state, read from the entitlement row. */
   async readEntitlement(
     client: SupabaseClient,
@@ -553,8 +582,14 @@ export class BillingService {
         return 'ignored';
       }
 
+      let appliedSub: { userId: string; entitled: boolean } | null = null;
       if (subscriptionEvent) {
-        await this.applySubscriptionEvent(admin, eventType, data, eventTimestamp);
+        appliedSub = await this.applySubscriptionEvent(
+          admin,
+          eventType,
+          data,
+          eventTimestamp
+        );
       } else if (refundEvent) {
         await this.applyRefundEvent(admin, eventType, data);
       } else if (isCreditPackPayment(data)) {
@@ -565,8 +600,13 @@ export class BillingService {
       }
 
       // The one-time referral reward commits only after billing succeeded.
-      // A failure keeps the event open for an idempotent retry.
-      await this.applyReferralEvent(admin, eventType, data);
+      // If payment.succeeded arrived before subscription.active, reconciling
+      // when the subscription becomes active/trialing recovers it too.
+      if (subscriptionEvent && appliedSub?.entitled) {
+        await this.reconcileUserReferrals(admin, appliedSub.userId);
+      } else {
+        await this.applyReferralEvent(admin, eventType, data);
+      }
 
       await this.finish(admin, webhookId, null);
       return 'applied';
@@ -623,8 +663,14 @@ export class BillingService {
     }
 
     try {
+      let appliedSub: { userId: string; entitled: boolean } | null = null;
       if (subscriptionEvent) {
-        await this.applySubscriptionEvent(admin, eventType, data, eventAt);
+        appliedSub = await this.applySubscriptionEvent(
+          admin,
+          eventType,
+          data,
+          eventAt
+        );
       } else if (refundEvent) {
         await this.applyRefundEvent(admin, eventType, data);
       } else if (isCreditPackPayment(data)) {
@@ -632,7 +678,11 @@ export class BillingService {
       } else {
         await this.applyPaymentEvent(admin, eventType, data);
       }
-      await this.applyReferralEvent(admin, eventType, data);
+      if (subscriptionEvent && appliedSub?.entitled) {
+        await this.reconcileUserReferrals(admin, appliedSub.userId);
+      } else {
+        await this.applyReferralEvent(admin, eventType, data);
+      }
       await this.finish(admin, webhookId, null);
       this.logger.info('pending event recovered', { webhookId, eventType });
       return true;
@@ -754,11 +804,14 @@ export class BillingService {
     plan: MavlyPlanId | null;
     cycle: MavlyBillingCycle | null;
     checkoutSessionId: string | null;
+    subscriptionId: string | null;
     storedPlan: MavlyPlanId | null;
     storedStatus: string | null;
     lastEventAt: string | null;
   }> {
     const subscriptionId = asString(data.subscription_id);
+    const paymentId = asString(data.payment_id);
+    const providerCheckoutSessionId = asString(data.checkout_session_id);
     const metadata = data.metadata;
     const customerId =
       asString(data.customer_id) ?? asString(asRecord(data.customer).customer_id);
@@ -770,7 +823,7 @@ export class BillingService {
       const { data: rows } = await admin
         .from('mavly_checkout_sessions')
         .select(
-          'mavly_user_id, mavly_user_email, plan, billing_cycle, provider_subscription_id, id'
+          'mavly_user_id, mavly_user_email, plan, billing_cycle, provider_subscription_id, target_subscription_id, id'
         )
         .eq('provider_subscription_id', subscriptionId)
         .order('created_at', { ascending: false })
@@ -779,6 +832,37 @@ export class BillingService {
         checkout = asRecord(rows[0]);
       }
     }
+    if (!checkout && providerCheckoutSessionId) {
+      const { data: rows } = await admin
+        .from('mavly_checkout_sessions')
+        .select(
+          'mavly_user_id, mavly_user_email, plan, billing_cycle, provider_subscription_id, target_subscription_id, id'
+        )
+        .eq('provider_session_id', providerCheckoutSessionId)
+        .order('created_at', { ascending: false })
+        .limit(1);
+      if (Array.isArray(rows) && rows.length > 0) {
+        checkout = asRecord(rows[0]);
+      }
+    }
+    if (!checkout && paymentId) {
+      const { data: rows } = await admin
+        .from('mavly_checkout_sessions')
+        .select(
+          'mavly_user_id, mavly_user_email, plan, billing_cycle, provider_subscription_id, target_subscription_id, id'
+        )
+        .eq('provider_session_id', paymentId)
+        .order('created_at', { ascending: false })
+        .limit(1);
+      if (Array.isArray(rows) && rows.length > 0) {
+        checkout = asRecord(rows[0]);
+      }
+    }
+
+    const effectiveSubId =
+      subscriptionId ??
+      asString(checkout?.provider_subscription_id) ??
+      asString(checkout?.target_subscription_id);
 
     // 2. An existing subscription row for this provider subscription.
     let storedPlan: MavlyPlanId | null = null;
@@ -786,15 +870,15 @@ export class BillingService {
     let storedCycle: MavlyBillingCycle | null = null;
     let storedStatus: string | null = null;
     let lastEventAt: string | null = null;
-    if (subscriptionId) {
+    if (effectiveSubId) {
       const { data: existing, error: existingError } = await admin
         .from('mavly_subscriptions')
         .select('user_id, plan, billing_cycle, status, last_provider_event_at')
-        .eq('provider_subscription_id', subscriptionId)
+        .eq('provider_subscription_id', effectiveSubId)
         .maybeSingle();
       if (existingError) {
         this.logger.warn('subscription lookup failed', {
-          subscriptionId,
+          subscriptionId: effectiveSubId,
           message: existingError.message,
         });
       }
@@ -812,9 +896,12 @@ export class BillingService {
     const metadataPlanHint = readMetadataPlan(metadata);
     const metadataCycle = readMetadataCycle(metadata);
 
+    const cartProductId = Array.isArray(data.product_cart)
+      ? asString(asRecord(data.product_cart[0]).product_id)
+      : null;
     const product = planFromProductId(
       this.config,
-      asString(data.product_id)
+      asString(data.product_id) ?? cartProductId
     );
 
     // A hint is only supplied by an authenticated server route or by a
@@ -862,6 +949,7 @@ export class BillingService {
         checkoutCycle ??
         metadataCycle,
       checkoutSessionId: asString(checkout?.id),
+      subscriptionId: effectiveSubId,
       storedPlan,
       storedStatus,
       lastEventAt,
@@ -874,7 +962,7 @@ export class BillingService {
     data: Record<string, unknown>,
     eventAt: string | null = null,
     userHint: string | null = null
-  ): Promise<void> {
+  ): Promise<{ userId: string; entitled: boolean } | null> {
     const subscriptionId = asString(data.subscription_id);
     if (!subscriptionId) {
       throw new Error('subscription event without subscription_id');
@@ -935,7 +1023,12 @@ export class BillingService {
           eventAt,
           lastEventAt: resolved.lastEventAt,
         });
-        return;
+        return {
+          userId: resolved.userId ?? '',
+          entitled:
+            resolved.storedStatus === 'active' ||
+            resolved.storedStatus === 'trialing',
+        };
       }
     }
 
@@ -1250,6 +1343,10 @@ export class BillingService {
       cycle: resolved.cycle,
       status: grantStatus ?? null,
     });
+    return {
+      userId: resolved.userId,
+      entitled,
+    };
   }
 
   /** Current credit balance and lifetime granted for a user. */
@@ -1755,7 +1852,8 @@ export class BillingService {
         ? asDate(data.created_at) ?? new Date().toISOString()
         : null;
 
-    const subscriptionId = asString(data.subscription_id);
+    const subscriptionId =
+      asString(data.subscription_id) ?? resolved.subscriptionId;
     const customerId =
       asString(data.customer_id) ??
       asString(asRecord(data.customer).customer_id);
@@ -1934,7 +2032,7 @@ export class BillingService {
         );
       }
       const remote = await this.dodo.getSubscription(effectiveSubscriptionId);
-      await this.applySubscriptionEvent(
+      const subApplyResult = await this.applySubscriptionEvent(
         admin,
         remoteEventType(remote.status),
         {
@@ -1957,6 +2055,28 @@ export class BillingService {
         asDate(data.created_at),
         effectiveUserId
       );
+
+      // Ensure the payment row has complete subscription/plan attribution when
+      // the initial payment payload arrived without subscription_id or product_id.
+      const remotePlan = planFromProductId(this.config, remote.product_id);
+      if (!planId || !subscriptionId || !resolved.userId) {
+        const repairedPlan = planId ?? remotePlan?.planId ?? null;
+        await admin.rpc('record_provider_payment', {
+          p_provider: 'dodo',
+          p_provider_payment_id: paymentId,
+          p_user_id: resolved.userId ?? subApplyResult?.userId ?? effectiveUserId,
+          p_user_email: resolved.userEmail ?? remote.customer_email,
+          p_plan: repairedPlan ? planRecordName(repairedPlan) : null,
+          p_amount_minor: amountMinor,
+          p_currency: currency,
+          p_status: mappedStatus,
+          p_description: asString(data.description) ?? eventType,
+          p_paid_at: paidAt,
+          p_subscription_id: remote.subscription_id ?? effectiveSubscriptionId,
+          p_checkout_session_id: checkoutSessionId,
+          p_charge_type: asString(data.charge_type),
+        });
+      }
     }
 
     this.logger.info('payment recorded', {
@@ -2151,15 +2271,22 @@ export class BillingService {
         });
         for (const payment of payments) {
           const eventData = paymentEventData(payment);
-          if (!isCreditPackPayment(eventData)) continue;
           paymentsChecked += 1;
           try {
-            const granted = await this.applyCreditPackPayment(
-              admin,
-              'payment.succeeded',
-              eventData
-            );
-            if (granted) packsRecovered += 1;
+            if (isCreditPackPayment(eventData)) {
+              const granted = await this.applyCreditPackPayment(
+                admin,
+                'payment.succeeded',
+                eventData
+              );
+              if (granted) packsRecovered += 1;
+            } else if (payment.subscription_id) {
+              await this.applyPaymentEvent(
+                admin,
+                'payment.succeeded',
+                eventData
+              );
+            }
           } catch (err) {
             errors.push(
               `payment ${payment.payment_id}: ${
@@ -2208,6 +2335,12 @@ export class BillingService {
     if (checkouts.subscriptions > 0) subscriptionRepaired = true;
     packsRecovered += checkouts.packs;
     errors.push(...checkouts.errors);
+
+    // Reconcile pending referrals if this user is either a referred buyer or a referrer.
+    await this.reconcileUserReferrals(admin, userId);
+    if (this.referrals.enabled) {
+      await this.referrals.reconcileForReferrer(admin, userId).catch(() => {});
+    }
 
     this.logger.info('user billing reconciled', {
       userId,
@@ -2306,10 +2439,12 @@ export class BillingService {
                 await this.reconcileSubscription(admin, subToReconcile, userId);
                 result.subscriptions += 1;
               }
+              await this.reconcileUserReferrals(admin, userId);
             }
           } else if (targetSubId) {
             await this.reconcileSubscription(admin, targetSubId, userId);
             result.subscriptions += 1;
+            await this.reconcileUserReferrals(admin, userId);
           }
           continue;
         }
@@ -2337,11 +2472,17 @@ export class BillingService {
         const payment = await this.dodo.getPayment(session.payment_id);
 
         if (payment.subscription_id) {
+          await this.applyPaymentEvent(
+            admin,
+            'payment.succeeded',
+            paymentEventData(payment)
+          );
           await this.reconcileSubscription(
             admin,
             payment.subscription_id,
             userId
           );
+          await this.reconcileUserReferrals(admin, userId);
           result.subscriptions += 1;
           continue;
         }
@@ -2430,6 +2571,8 @@ export class BillingService {
       limit: Math.min(Math.max(1, limit), 100),
     });
     errors.push(...checkouts.errors);
+
+    await this.reconcilePendingReferrals(admin, Math.min(Math.max(1, limit), 200));
 
     this.logger.info('checkout recovery complete', {
       checkoutsChecked: checkouts.checked,
@@ -2915,6 +3058,7 @@ export class BillingService {
           })
           .eq('id', sessionRowId);
       }
+      await this.reconcileUserReferrals(admin, userId);
       return {
         found: true,
         status: 'succeeded',
@@ -3008,6 +3152,7 @@ function paymentEventData(payment: DodoPayment): Record<string, unknown> {
     created_at: payment.created_at,
     checkout_session_id: payment.checkout_session_id,
     subscription_id: payment.subscription_id,
+    product_id: payment.product_id,
     customer_id: payment.customer_id,
     customer: { customer_id: payment.customer_id, email: payment.customer_email },
     metadata: payment.metadata ?? undefined,

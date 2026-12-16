@@ -944,6 +944,7 @@ export function createBillingRouter(config: ServerConfig): Router {
               );
               return;
             }
+            await billing.reconcileUserReferrals(db, auth.user.id);
             const entitlement = await billing.readEntitlement(db, auth.user.id);
             res.setHeader('Cache-Control', 'no-store');
             res.json({
@@ -2243,6 +2244,8 @@ export function createBillingRouter(config: ServerConfig): Router {
           }
         );
       }
+
+      await billing.reconcileUserReferrals(db, auth.user.id);
 
       const entitlement = await billing.readEntitlement(db, auth.user.id);
       res.setHeader('Cache-Control', 'no-store');

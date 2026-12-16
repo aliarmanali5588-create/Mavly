@@ -13,6 +13,7 @@ import {
   type VerifiedSupabaseUser,
 } from '../supabaseAdmin.ts';
 import { ReferralService } from '../referrals/service.ts';
+import { extractCountryCode } from '../referrals/rules.ts';
 
 interface ReferralRequest extends Request {
   verifiedUser?: VerifiedSupabaseUser;
@@ -36,15 +37,15 @@ function sendError(
  * Referral API.
  *
  * Route map (mounted at /api/referrals):
- *   GET   /me        permanent id, current slug, aliases, stats, activity
- *   PATCH /link      save a new public slug
- *   GET   /activity  referral activity only
- *   POST  /click     public click tracking (sets the HttpOnly cookie)
- *   POST  /claim     claim the signed cookie for the signed-in user
+ *   GET   /me          permanent id, current slug, aliases, stats, activity
+ *   GET   /check-slug  live availability check for custom referral slugs
+ *   PATCH /link        save a new public slug
+ *   GET   /activity    referral activity only
+ *   POST  /click       public click tracking (sets the HttpOnly cookie)
+ *   POST  /claim       claim the signed cookie for the signed-in user
+ *   POST  /reconcile   reconcile pending referrals against verified subscriptions
  *
- * No route accepts a referrer user id from the browser. The click route maps a
- * public slug to a permanent referral id on the server, and the claim route
- * only trusts an HMAC-signed cookie.
+ * No route accepts a referrer user id or reward amount from the browser.
  */
 export function createReferralsRouter(config: ServerConfig): Router {
   const router = Router();
@@ -67,7 +68,28 @@ export function createReferralsRouter(config: ServerConfig): Router {
 
   router.get('/me', requireUser, async (req: ReferralRequest, res) => {
     const user = req.verifiedUser!;
+    const { client: adminClient } = getSupabaseAdminClient(config);
+    if (adminClient) {
+      await service.reconcileForReferrer(adminClient, user.id);
+    }
+
     const result = await service.getMe(req.supabaseClient!, user.id);
+    if (!result.ok) {
+      sendError(res, result.status, result.code, result.message);
+      return;
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ errors: null, data: result.data });
+  });
+
+  router.get('/check-slug', requireUser, async (req: ReferralRequest, res) => {
+    const user = req.verifiedUser!;
+    const rawSlug = typeof req.query.slug === 'string' ? req.query.slug : '';
+    const result = await service.checkSlugAvailability(
+      req.supabaseClient!,
+      user.id,
+      rawSlug
+    );
     if (!result.ok) {
       sendError(res, result.status, result.code, result.message);
       return;
@@ -78,6 +100,11 @@ export function createReferralsRouter(config: ServerConfig): Router {
 
   router.get('/activity', requireUser, async (req: ReferralRequest, res) => {
     const user = req.verifiedUser!;
+    const { client: adminClient } = getSupabaseAdminClient(config);
+    if (adminClient) {
+      await service.reconcileForReferrer(adminClient, user.id);
+    }
+
     const result = await service.getActivity(req.supabaseClient!, user.id);
     if (!result.ok) {
       sendError(res, result.status, result.code, result.message);
@@ -107,8 +134,6 @@ export function createReferralsRouter(config: ServerConfig): Router {
   });
 
   router.post('/click', async (req, res) => {
-    // Public client only: the database function is explicitly granted to
-    // `anon`, and no user identity is involved.
     const { client: adminClient } = getSupabaseAdminClient(config);
     const client = adminClient ?? getSupabasePublicClient(config);
     if (!client) {
@@ -132,6 +157,7 @@ export function createReferralsRouter(config: ServerConfig): Router {
           ? (body.utm as Record<string, unknown>)
           : {},
       landingPath: typeof body.path === 'string' ? body.path : '/',
+      countryCode: extractCountryCode(req.headers),
     });
 
     if (!result.ok) {
@@ -156,6 +182,28 @@ export function createReferralsRouter(config: ServerConfig): Router {
     }
     res.setHeader('Cache-Control', 'no-store');
     res.json({ errors: null, data: result.data });
+  });
+
+  router.post('/reconcile', requireUser, async (req: ReferralRequest, res) => {
+    const user = req.verifiedUser!;
+    const { client: adminClient } = getSupabaseAdminClient(config);
+    const reconciled = adminClient
+      ? await service.reconcileForReferrer(adminClient, user.id)
+      : { checked: 0, awarded: 0 };
+
+    const profile = await service.getMe(req.supabaseClient!, user.id);
+    if (!profile.ok) {
+      sendError(res, profile.status, profile.code, profile.message);
+      return;
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      errors: null,
+      data: {
+        ...reconciled,
+        profile: profile.data,
+      },
+    });
   });
 
   return router;
