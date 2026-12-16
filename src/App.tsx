@@ -122,29 +122,35 @@ function isHomepageSectionId(value: string): value is HomepageSectionId {
 }
 
 const RouteLoadingFallback: FC = () => (
-  <AuthGateScreen message="Loading\u2026" />
+  <AuthGateScreen message="Loading" />
 );
 
-const AuthGateScreen: FC<{ message: string }> = ({ message }) => (
-  <main className="flex min-h-[100dvh] w-full items-center justify-center bg-[var(--color-background)] px-4 py-10">
-    <section
-      aria-live="polite"
-      className="w-full max-w-[400px] rounded-2xl border border-[var(--color-border)] bg-[var(--color-surface)] p-6 text-center shadow-[var(--color-shadow-card)] sm:p-9"
-    >
-      <div className="mb-7 flex justify-center">
-        <MavlyLogo size="auth" />
-      </div>
-      <div className="flex items-center justify-center gap-2 text-[14px] font-medium text-[var(--color-text-primary)]">
-        <Loader2
-          aria-hidden="true"
-          className="h-4 w-4 animate-spin text-[var(--color-accent)]"
-          strokeWidth={2}
-        />
-        <span>{message}</span>
-      </div>
-    </section>
-  </main>
-);
+const AuthGateScreen: FC<{ message?: string }> = ({ message = 'Loading' }) => {
+  const displayMessage = (message || 'Loading')
+    .replace(/\\u2026/g, '')
+    .trim() || 'Loading';
+
+  return (
+    <main className="flex min-h-[100dvh] w-full items-center justify-center bg-[var(--color-background)] px-4 py-10">
+      <section
+        aria-live="polite"
+        className="w-full max-w-[400px] rounded-2xl border border-[var(--color-border)] bg-[var(--color-surface)] p-6 text-center shadow-[var(--color-shadow-card)] sm:p-9"
+      >
+        <div className="mb-7 flex justify-center">
+          <MavlyLogo size="auth" />
+        </div>
+        <div className="flex items-center justify-center gap-2 text-[14px] font-medium text-[var(--color-text-primary)]">
+          <Loader2
+            aria-hidden="true"
+            className="h-4 w-4 animate-spin text-[var(--color-accent)]"
+            strokeWidth={2}
+          />
+          <span>{displayMessage}</span>
+        </div>
+      </section>
+    </main>
+  );
+};
 
 const AuthUnavailableScreen: FC<{
   nextPath: string;

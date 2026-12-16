@@ -141,7 +141,7 @@ export const MavlyCreditCard: React.FC<MavlyCreditCardProps> = ({
             {isLive
               ? `${creditsPercent}% available`
               : isLoading || note === 'Loading balance'
-                ? 'Loading...'
+                ? 'Loading'
                 : 'Balance unavailable'}
           </span>
         </div>

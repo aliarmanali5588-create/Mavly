@@ -613,7 +613,7 @@ export const CodePanel: React.FC<CodePanelProps> = ({
                   className="mt-2 flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-[var(--color-border)] px-2 py-1.5 text-[11.5px] font-medium text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)] disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   {loadingMore && <Loader2 className="h-3 w-3 animate-spin" />}
-                  {loadingMore ? 'Loading…' : 'Load more files'}
+                  {loadingMore ? 'Loading' : 'Load more files'}
                 </button>
               )}
             </div>

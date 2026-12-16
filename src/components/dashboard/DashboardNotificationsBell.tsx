@@ -101,7 +101,7 @@ export const DashboardNotificationsBell: React.FC<
             </p>
             {loading && (
               <span className="text-[11px] text-[var(--color-text-muted)]">
-                Loading…
+                Loading
               </span>
             )}
           </div>
