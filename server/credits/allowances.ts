@@ -1,5 +1,6 @@
 import { Decimal } from 'decimal.js';
 import { toLedgerString } from './creditMath.ts';
+import { MAVLY_PLANS } from '../payments/plans.ts';
 
 /**
  * Approved Mavly plan credit allocations. Yearly subscribers receive their
@@ -7,9 +8,9 @@ import { toLedgerString } from './creditMath.ts';
  * is the only grant amount used by this engine.
  */
 export const PLAN_MONTHLY_CREDITS = {
-  starter: '100',
-  pro: '150',
-  agency: '260',
+  starter: String(MAVLY_PLANS.starter.monthlyCredits),
+  pro: String(MAVLY_PLANS.pro.monthlyCredits),
+  agency: String(MAVLY_PLANS.agency.monthlyCredits),
 } as const;
 
 export type MonthlyCreditPlanId = keyof typeof PLAN_MONTHLY_CREDITS;

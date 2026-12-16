@@ -1,12 +1,17 @@
-import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { ArrowRight, Check, Loader2, ShieldCheck, X } from 'lucide-react';
 import { MavlyButton } from './MavlyButton';
 import { useAuth } from '../context/AuthContext';
+import { useEntitlements } from '../hooks/useEntitlements';
+import { useMavlyCheckout } from './billing/MavlyCheckoutProvider';
 import {
+  MAVLY_OFFICIAL_PLAN_CATALOG,
+  fetchBillingPlans,
   previewBillingPlanChange,
   type ChangePlanPreview,
   type MavlyPlanId,
+  type PublicPlanOption,
 } from '../services/billingApi';
 
 type BillingCycle = 'monthly' | 'yearly';
@@ -49,90 +54,73 @@ function formatCurrencyMinor(minor: number, currency: string): string {
   }
 }
 
-const PLANS: PlanSpec[] = [
-  {
-    id: 'starter',
-    name: 'Starter',
-    tagline: 'For individuals and small businesses.',
-    monthlyPrice: '$19',
-    yearlyMonthlyEquivalent: '$15.20',
-    yearlyAnnualTotal: '$182.40',
-    ctaLabel: 'Try The Magic',
-    monthlyCredits: '100 credits / month',
-    creditCount: 100,
-    features: [
-      'AI Website Generation',
-      'Website Preview',
-      'Production Publishing',
-      'Mavly Subdomain',
-      'Basic Website Templates',
-      'Real Database & Backend',
-      'Authentication & Forms',
-      'AI Follow-up Editing',
-    ],
-  },
-  {
-    id: 'pro',
-    name: 'Pro',
-    tagline: 'For freelancers and professional website builders.',
-    monthlyPrice: '$29',
-    yearlyMonthlyEquivalent: '$23.20',
-    yearlyAnnualTotal: '$278.40',
-    highlighted: true,
-    ctaLabel: 'Choose Pro',
-    monthlyCredits: '150 credits / month',
-    creditCount: 150,
-    features: [
-      'Everything in Starter',
-      'Custom Domain',
-      'Complete Source Code Download',
-      'GitHub Integration',
-      'All Available Templates',
-      'Database Explorer',
-      'Code Explorer',
-      'Development & Production Environments',
-      'Advanced Project Management',
-    ],
-  },
-  {
-    id: 'agency',
-    name: 'Agency',
-    tagline:
-      'For freelancers and agencies managing multiple client projects.',
-    monthlyPrice: '$59',
-    yearlyMonthlyEquivalent: '$47.20',
-    yearlyAnnualTotal: '$566.40',
-    ctaLabel: 'Choose Agency',
-    monthlyCredits: '260 credits / month',
-    creditCount: 260,
-    features: [
-      'Everything in Pro',
-      'Multiple Client Project Groups',
-      'Higher Project Limits',
-      'Client Project Organization',
-      'Custom Domains for Client Projects',
-      'GitHub Integration for Client Projects',
-      'Priority Support',
-      'Higher Usage Limits',
-    ],
-  },
-  {
-    id: 'custom',
-    name: 'Custom',
-    tagline: 'For larger teams and businesses with specialized requirements.',
-    customMonthlyLabel: 'Custom pricing',
-    customYearlyLabel: 'Contact sales',
-    ctaLabel: 'Contact Sales',
-    monthlyCredits: 'Custom credit allocation',
-    features: [
-      'Custom Credit Allocation',
-      'Volume Pricing',
-      'Custom Project Limits',
-      'Dedicated Onboarding',
-      'Tailored Support',
-    ],
-  },
-];
+function buildPlanSpecs(
+  catalog: Record<MavlyPlanId, PublicPlanOption>
+): PlanSpec[] {
+  const formatMinor = (minor: number) => {
+    const dollars = minor / 100;
+    return Number.isInteger(dollars) ? `$${dollars}` : `$${dollars.toFixed(2)}`;
+  };
+  const starter = catalog.starter;
+  const pro = catalog.pro;
+  const agency = catalog.agency;
+
+  return [
+    {
+      id: 'starter',
+      name: starter.name,
+      tagline: starter.tagline,
+      monthlyPrice: formatMinor(starter.monthlyMinor),
+      yearlyMonthlyEquivalent: formatMinor(Math.round(starter.yearlyMinor / 12)),
+      yearlyAnnualTotal: formatMinor(starter.yearlyMinor),
+      ctaLabel: 'Try The Magic',
+      monthlyCredits: `${starter.monthlyCredits} credits / month`,
+      creditCount: starter.monthlyCredits,
+      features: [...starter.features],
+    },
+    {
+      id: 'pro',
+      name: pro.name,
+      tagline: pro.tagline,
+      monthlyPrice: formatMinor(pro.monthlyMinor),
+      yearlyMonthlyEquivalent: formatMinor(Math.round(pro.yearlyMinor / 12)),
+      yearlyAnnualTotal: formatMinor(pro.yearlyMinor),
+      highlighted: true,
+      ctaLabel: 'Choose Pro',
+      monthlyCredits: `${pro.monthlyCredits} credits / month`,
+      creditCount: pro.monthlyCredits,
+      features: [...pro.features],
+    },
+    {
+      id: 'agency',
+      name: agency.name,
+      tagline: agency.tagline,
+      monthlyPrice: formatMinor(agency.monthlyMinor),
+      yearlyMonthlyEquivalent: formatMinor(Math.round(agency.yearlyMinor / 12)),
+      yearlyAnnualTotal: formatMinor(agency.yearlyMinor),
+      ctaLabel: 'Choose Agency',
+      monthlyCredits: `${agency.monthlyCredits} credits / month`,
+      creditCount: agency.monthlyCredits,
+      features: [...agency.features],
+    },
+    {
+      id: 'custom',
+      name: 'Custom',
+      tagline: 'For larger teams and businesses with specialized requirements.',
+      customMonthlyLabel: 'Custom pricing',
+      customYearlyLabel: 'Contact sales',
+      ctaLabel: 'Contact Sales',
+      monthlyCredits: 'Custom credit allocation',
+      features: [
+        'Custom Credit Allocation',
+        'Volume Pricing',
+        'Custom Project Limits',
+        'Dedicated Onboarding',
+        'Tailored Support',
+      ],
+    },
+  ];
+}
 
 const easeMinimal = [0.16, 1, 0.3, 1] as const;
 
@@ -394,9 +382,29 @@ export const PricingSection: React.FC<PricingSectionProps> = ({
   onChangePlan,
   onManageBilling,
 }) => {
-  const { accessToken } = useAuth();
+  const { accessToken, status: authStatus } = useAuth();
+  const { entitlements } = useEntitlements();
+  const checkout = useMavlyCheckout();
+  const [planCatalog, setPlanCatalog] = useState<Record<MavlyPlanId, PublicPlanOption>>(
+    MAVLY_OFFICIAL_PLAN_CATALOG
+  );
+  const plans = useMemo(() => buildPlanSpecs(planCatalog), [planCatalog]);
+
+  const effectivePlanKey = currentPlanKey ?? entitlements?.planKey ?? null;
+  const effectiveSubscriptionStatus =
+    currentSubscriptionStatus ?? entitlements?.subscriptionStatus ?? null;
+  const effectiveBillingCycle =
+    currentBillingCycle ?? entitlements?.billingInterval ?? null;
+  const effectiveSelectPlan = onSelectPlan ?? checkout?.startCheckout;
+  const effectiveChangePlan = onChangePlan ?? checkout?.startPlanChange;
+  const isCheckoutBusy =
+    checkout?.phase === 'processing' ||
+    checkout?.phase === 'redirecting' ||
+    checkout?.phase === 'confirming';
+
+  const userToggledBilling = useRef(false);
   const [billing, setBilling] = useState<BillingCycle>(
-    currentBillingCycle === 'yearly' ? 'yearly' : 'monthly'
+    effectiveBillingCycle === 'yearly' ? 'yearly' : 'monthly'
   );
   const shouldReduceMotion = useReducedMotion();
   const [pendingAction, setPendingAction] = useState<PendingPlanAction | null>(
@@ -406,19 +414,55 @@ export const PricingSection: React.FC<PricingSectionProps> = ({
   const [previewLoading, setPreviewLoading] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 
+  // Sync authoritative plan catalog from backend.
+  useEffect(() => {
+    let cancelled = false;
+    void fetchBillingPlans()
+      .then((res) => {
+        if (cancelled || !Array.isArray(res.plans)) return;
+        const next = { ...MAVLY_OFFICIAL_PLAN_CATALOG };
+        for (const item of res.plans) {
+          if (item.id === 'starter' || item.id === 'pro' || item.id === 'agency') {
+            next[item.id] = item;
+          }
+        }
+        setPlanCatalog(next);
+      })
+      .catch(() => {
+        // Keep official default catalog on transient network error.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Sync billing toggle when entitlements load asynchronously.
+  useEffect(() => {
+    if (!userToggledBilling.current && effectiveBillingCycle) {
+      setBilling(effectiveBillingCycle === 'yearly' ? 'yearly' : 'monthly');
+    }
+  }, [effectiveBillingCycle]);
+
   const isYearly = billing === 'yearly';
   const isDashboard = variant === 'dashboard';
+  const isAuthenticated = Boolean(accessToken) && authStatus === 'authenticated';
+  const canChangeActiveSub =
+    (effectiveSubscriptionStatus === 'active' ||
+      effectiveSubscriptionStatus === 'trialing') &&
+    (effectivePlanKey === 'starter' ||
+      effectivePlanKey === 'pro' ||
+      effectivePlanKey === 'agency');
   const hasActivePaidSub =
-    (currentSubscriptionStatus === 'active' ||
-      currentSubscriptionStatus === 'trialing') &&
-    (currentPlanKey === 'starter' ||
-      currentPlanKey === 'pro' ||
-      currentPlanKey === 'agency');
+    (canChangeActiveSub ||
+      (effectiveSubscriptionStatus === 'cancelled' && Boolean(entitlements?.entitled))) &&
+    (effectivePlanKey === 'starter' ||
+      effectivePlanKey === 'pro' ||
+      effectivePlanKey === 'agency');
   const activePaidPlanId: MavlyPlanId | null = hasActivePaidSub
-    ? (currentPlanKey as MavlyPlanId)
+    ? (effectivePlanKey as MavlyPlanId)
     : null;
   const activeCycle: BillingCycle =
-    currentBillingCycle === 'yearly' ? 'yearly' : 'monthly';
+    effectiveBillingCycle === 'yearly' ? 'yearly' : 'monthly';
 
   // Fetch server-computed proration preview whenever confirming a plan change.
   useEffect(() => {
@@ -462,10 +506,10 @@ export const PricingSection: React.FC<PricingSectionProps> = ({
     if (!pendingAction || submitting) return;
     setSubmitting(true);
     try {
-      if (pendingAction.mode === 'plan_change' && onChangePlan) {
-        await onChangePlan({ plan: pendingAction.plan.id });
-      } else if (onSelectPlan) {
-        onSelectPlan({
+      if (pendingAction.mode === 'plan_change' && effectiveChangePlan) {
+        await effectiveChangePlan({ plan: pendingAction.plan.id });
+      } else if (effectiveSelectPlan) {
+        effectiveSelectPlan({
           plan: pendingAction.plan.id,
           cycle: pendingAction.cycle,
         });
@@ -526,7 +570,10 @@ export const PricingSection: React.FC<PricingSectionProps> = ({
             <button
               type="button"
               aria-pressed={!isYearly}
-              onClick={() => setBilling('monthly')}
+              onClick={() => {
+                userToggledBilling.current = true;
+                setBilling('monthly');
+              }}
               className={`relative cursor-pointer rounded-lg px-3.5 py-2 text-[13.5px] font-medium transition-colors duration-150 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)]/30 sm:px-5 ${
                 !isYearly
                   ? 'text-[var(--color-accent)]'
@@ -550,7 +597,10 @@ export const PricingSection: React.FC<PricingSectionProps> = ({
             <button
               type="button"
               aria-pressed={isYearly}
-              onClick={() => setBilling('yearly')}
+              onClick={() => {
+                userToggledBilling.current = true;
+                setBilling('yearly');
+              }}
               className={`relative inline-flex cursor-pointer items-center gap-1.5 rounded-lg px-3.5 py-2 text-[13.5px] font-medium transition-colors duration-150 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)]/30 sm:gap-2 sm:px-5 ${
                 isYearly
                   ? 'text-[var(--color-accent)]'
@@ -578,11 +628,10 @@ export const PricingSection: React.FC<PricingSectionProps> = ({
 
         {/* Four Balanced Pricing Cards */}
         <div className="mt-12 grid grid-cols-1 items-stretch gap-5 md:grid-cols-2 lg:gap-6 xl:grid-cols-4">
-          {PLANS.map((plan, index) => {
+          {plans.map((plan, index) => {
             const isCustom = plan.id === 'custom';
             const paidPlanId = !isCustom ? (plan.id as MavlyPlanId) : null;
             const isCurrentTier =
-              isDashboard &&
               hasActivePaidSub &&
               paidPlanId !== null &&
               activePaidPlanId === paidPlanId;
@@ -590,14 +639,12 @@ export const PricingSection: React.FC<PricingSectionProps> = ({
             const isSameTierDifferentCycle =
               isCurrentTier && activeCycle !== billing;
             const isUpgradeTarget =
-              isDashboard &&
-              hasActivePaidSub &&
+              canChangeActiveSub &&
               paidPlanId !== null &&
               activePaidPlanId !== null &&
               PLAN_RANK[paidPlanId] > PLAN_RANK[activePaidPlanId];
             const isDowngradeTarget =
-              isDashboard &&
-              hasActivePaidSub &&
+              canChangeActiveSub &&
               paidPlanId !== null &&
               activePaidPlanId !== null &&
               PLAN_RANK[paidPlanId] < PLAN_RANK[activePaidPlanId];
@@ -782,20 +829,20 @@ export const PricingSection: React.FC<PricingSectionProps> = ({
                     }
                     size="md"
                     fullWidth
-                    disabled={isCurrentPlanAndCycle}
+                    disabled={isCurrentPlanAndCycle || isCheckoutBusy}
                     onClick={() => {
-                      if (isCurrentPlanAndCycle) return;
+                      if (isCurrentPlanAndCycle || isCheckoutBusy) return;
                       if (isSameTierDifferentCycle) {
                         if (onManageBilling) {
                           onManageBilling();
                           return;
                         }
                       }
-                      if (isCustom || !onSelectPlan) {
+                      if (isCustom || (!isAuthenticated && !isDashboard) || !effectiveSelectPlan) {
                         onNavigateToLogin();
                         return;
                       }
-                      if (isDashboard && hasActivePaidSub && onChangePlan) {
+                      if (canChangeActiveSub && effectiveChangePlan) {
                         setPendingAction({
                           mode: 'plan_change',
                           plan: plan as PlanSpec & { id: MavlyPlanId },
@@ -803,7 +850,7 @@ export const PricingSection: React.FC<PricingSectionProps> = ({
                         });
                         return;
                       }
-                      if (isDashboard) {
+                      if (isDashboard || isAuthenticated) {
                         setPendingAction({
                           mode: 'checkout',
                           plan: plan as PlanSpec & { id: MavlyPlanId },
@@ -811,7 +858,7 @@ export const PricingSection: React.FC<PricingSectionProps> = ({
                         });
                         return;
                       }
-                      onSelectPlan({ plan: plan.id as MavlyPlanId, cycle: billing });
+                      effectiveSelectPlan({ plan: plan.id as MavlyPlanId, cycle: billing });
                     }}
                   >
                     <span>{buttonLabel}</span>

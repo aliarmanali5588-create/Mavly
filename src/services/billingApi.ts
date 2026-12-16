@@ -8,6 +8,86 @@
 
 export type MavlyPlanId = 'starter' | 'pro' | 'agency';
 export type MavlyBillingCycle = 'monthly' | 'yearly';
+
+export interface PublicPlanOption {
+  id: MavlyPlanId;
+  name: string;
+  tagline: string;
+  currency: 'USD';
+  monthlyMinor: number;
+  yearlyMinor: number;
+  monthlyCredits: number;
+  features: readonly string[];
+  monthlyAvailable?: boolean;
+  yearlyAvailable?: boolean;
+}
+
+export interface PublicPlanCatalog {
+  plans: PublicPlanOption[];
+  billingConfigured: boolean;
+}
+
+export const MAVLY_OFFICIAL_PLAN_CATALOG: Record<MavlyPlanId, PublicPlanOption> = {
+  starter: {
+    id: 'starter',
+    name: 'Starter',
+    tagline: 'For individuals and small businesses.',
+    currency: 'USD',
+    monthlyMinor: 1900,
+    yearlyMinor: 18240,
+    monthlyCredits: 100,
+    features: [
+      'AI Website Generation',
+      'Website Preview',
+      'Production Publishing',
+      'Mavly Subdomain',
+      'Basic Website Templates',
+      'Real Database & Backend',
+      'Authentication & Forms',
+      'AI Follow-up Editing',
+    ],
+  },
+  pro: {
+    id: 'pro',
+    name: 'Pro',
+    tagline: 'For freelancers and professional website builders.',
+    currency: 'USD',
+    monthlyMinor: 2900,
+    yearlyMinor: 27840,
+    monthlyCredits: 150,
+    features: [
+      'Everything in Starter',
+      'Custom Domain',
+      'Complete Source Code Download',
+      'GitHub Integration',
+      'All Available Templates',
+      'Database Explorer',
+      'Code Explorer',
+      'Development & Production Environments',
+      'Advanced Project Management',
+    ],
+  },
+  agency: {
+    id: 'agency',
+    name: 'Agency',
+    tagline: 'For freelancers and agencies managing multiple client projects.',
+    currency: 'USD',
+    monthlyMinor: 5900,
+    yearlyMinor: 56640,
+    monthlyCredits: 260,
+    features: [
+      'Everything in Pro',
+      'Multiple Client Project Groups',
+      'Higher Project Limits',
+      'Client Project Organization',
+      'Custom Domains for Client Projects',
+      'GitHub Integration for Client Projects',
+      'Priority Support',
+      'Higher Usage Limits',
+    ],
+  },
+};
+
 export type MavlyCreditPackId =
   | 'mini'
   | 'basic'
@@ -206,6 +286,15 @@ export interface CheckoutReturnContext {
   resumeJob?: string;
   project?: string;
   checkoutRef?: string;
+}
+
+/** Reads the authoritative public subscription plan catalog from the server. */
+export async function fetchBillingPlans(): Promise<PublicPlanCatalog> {
+  const response = await fetch('/api/billing/plans', {
+    headers: { Accept: 'application/json' },
+    cache: 'no-store',
+  });
+  return unwrap<PublicPlanCatalog>(await readPayload(response), response);
 }
 
 /** Creates a hosted checkout and returns its URL. */

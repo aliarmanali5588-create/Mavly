@@ -42,6 +42,8 @@ interface MavlyCreditCardProps {
   variant?: 'sidebar' | 'popover';
   /** True when the values come from the verified server ledger. */
   isLive?: boolean;
+  /** True while the initial balance request is in flight. */
+  isLoading?: boolean;
   /** True when a settlement is still pending confirmation. */
   pending?: boolean;
   subscriptionCredits?: number;
@@ -65,6 +67,7 @@ export const MavlyCreditCard: React.FC<MavlyCreditCardProps> = ({
   isActive = false,
   variant = 'sidebar',
   isLive = false,
+  isLoading = false,
   pending = false,
   subscriptionCredits = 0,
   adminPlanCredits = 0,
@@ -122,7 +125,7 @@ export const MavlyCreditCard: React.FC<MavlyCreditCardProps> = ({
           </div>
 
           <span className="shrink-0 rounded-md bg-[var(--color-accent-tint)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--color-accent)]">
-            {!isLive ? 'Loading' : pending ? 'Pending' : 'Live'}
+            {!isLive ? (isLoading || note === 'Loading balance' ? 'Loading' : 'Offline') : pending ? 'Pending' : 'Live'}
           </span>
         </div>
 
@@ -135,7 +138,11 @@ export const MavlyCreditCard: React.FC<MavlyCreditCardProps> = ({
             </span>
           </span>
           <span className="text-[11px] font-medium text-[var(--color-text-muted)]">
-            {isLive ? `${creditsPercent}% available` : 'Balance unavailable'}
+            {isLive
+              ? `${creditsPercent}% available`
+              : isLoading || note === 'Loading balance'
+                ? 'Loading...'
+                : 'Balance unavailable'}
           </span>
         </div>
 

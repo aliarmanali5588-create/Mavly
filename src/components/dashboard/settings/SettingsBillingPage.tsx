@@ -12,6 +12,7 @@ import { useAuth } from '../../../context/AuthContext';
 import { MavlyButton } from '../../MavlyButton';
 import {
   BillingApiError,
+  MAVLY_OFFICIAL_PLAN_CATALOG,
   cancelBillingSubscription,
   createBillingPortalSession,
   fetchBillingPayments,
@@ -25,30 +26,24 @@ import {
 const easeMinimal = [0.16, 1, 0.3, 1] as const;
 
 const PLAN_FEATURES: Record<string, readonly string[]> = {
-  Starter: [
-    'Prompt-to-website composer',
-    'Responsive layout synthesis',
-    'Clean React & TypeScript structure',
-    'Starter layout templates',
-  ],
-  Pro: [
-    'Everything in Starter',
-    'Editable component codebase',
-    'Custom design token palettes',
-    'Full template library access',
-  ],
-  Agency: [
-    'Everything in Pro',
-    'Reusable brand system presets',
-    'Multi-layout architecture workflows',
-    'Extended project organization',
-  ],
+  Starter: MAVLY_OFFICIAL_PLAN_CATALOG.starter.features,
+  Pro: MAVLY_OFFICIAL_PLAN_CATALOG.pro.features,
+  Agency: MAVLY_OFFICIAL_PLAN_CATALOG.agency.features,
 };
 
 const PLAN_PRICE_MINOR: Record<string, { monthly: number; yearly: number }> = {
-  Starter: { monthly: 1900, yearly: 18240 },
-  Pro: { monthly: 2900, yearly: 27840 },
-  Agency: { monthly: 5900, yearly: 56640 },
+  Starter: {
+    monthly: MAVLY_OFFICIAL_PLAN_CATALOG.starter.monthlyMinor,
+    yearly: MAVLY_OFFICIAL_PLAN_CATALOG.starter.yearlyMinor,
+  },
+  Pro: {
+    monthly: MAVLY_OFFICIAL_PLAN_CATALOG.pro.monthlyMinor,
+    yearly: MAVLY_OFFICIAL_PLAN_CATALOG.pro.yearlyMinor,
+  },
+  Agency: {
+    monthly: MAVLY_OFFICIAL_PLAN_CATALOG.agency.monthlyMinor,
+    yearly: MAVLY_OFFICIAL_PLAN_CATALOG.agency.yearlyMinor,
+  },
 };
 
 function formatCurrencyMinor(minor: number, currency = 'USD'): string {

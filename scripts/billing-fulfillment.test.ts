@@ -839,7 +839,7 @@ await check('a renewal in a new period grants the next allowance once', async ()
   );
 });
 
-await check('a plan change renames the plan without a second period grant', async () => {
+await check('a plan upgrade grants the new plan allowance once and a downgrade does not re-grant', async () => {
   const db = makeDb();
   const engine = makeEngine();
   const service = makeService(db, engine);
@@ -849,7 +849,7 @@ await check('a plan change renames the plan without a second period grant', asyn
     subscriptionEvent({ productId: PLAN_PRODUCTS.pro }),
     'evt_plan_before'
   );
-  const outcome = await service.handleVerifiedEvent(
+  const upgradeOutcome = await service.handleVerifiedEvent(
     db.client,
     subscriptionEvent({
       type: 'subscription.plan_changed',
@@ -859,13 +859,31 @@ await check('a plan change renames the plan without a second period grant', asyn
     'evt_plan_after'
   );
 
-  assert.equal(outcome, 'applied');
+  assert.equal(upgradeOutcome, 'applied');
   assert.equal(db.tables.mavly_subscriptions[0].plan, 'Agency');
   assert.equal(db.tables.mavly_billing_entitlements[0].plan, 'Agency');
   assert.equal(
     engine.grants.length,
-    1,
-    'the same paid period must not be re-granted on a plan change'
+    2,
+    'upgrading Pro -> Agency grants the Agency allowance (260) once'
+  );
+  assert.equal(engine.grants[1].amount, '260');
+
+  const downgradeOutcome = await service.handleVerifiedEvent(
+    db.client,
+    subscriptionEvent({
+      type: 'subscription.plan_changed',
+      productId: PLAN_PRODUCTS.pro,
+      timestamp: '2026-01-12T00:00:00.000Z',
+    }),
+    'evt_plan_downgrade'
+  );
+  assert.equal(downgradeOutcome, 'applied');
+  assert.equal(db.tables.mavly_subscriptions[0].plan, 'Pro');
+  assert.equal(
+    engine.grants.length,
+    2,
+    'downgrading within the same period must not grant a duplicate allowance'
   );
 });
 

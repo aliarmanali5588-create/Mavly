@@ -22,10 +22,16 @@ export interface MavlyPlanDefinition {
   /** Stored form, matching the database check constraint. */
   recordName: MavlyPlanRecordName;
   name: string;
+  tagline: string;
+  currency: 'USD';
   /** Monthly price in USD minor units (cents). Authoritative. */
   monthlyMinor: number;
   /** Yearly total in USD minor units (cents), billed once a year. */
   yearlyMinor: number;
+  /** Authoritative monthly credit allowance. */
+  monthlyCredits: number;
+  /** Official feature list advertised for this plan. */
+  features: readonly string[];
   /** Environment variable holding the Dodo subscription product id. */
   productIdEnvVar: 'DODO_STARTER_PRODUCT_ID' | 'DODO_PRO_PRODUCT_ID' | 'DODO_AGENCY_PRODUCT_ID';
   /**
@@ -44,8 +50,21 @@ export const MAVLY_PLANS: Record<MavlyPlanId, MavlyPlanDefinition> = {
     id: 'starter',
     recordName: 'Starter',
     name: 'Starter',
+    tagline: 'For individuals and small businesses.',
+    currency: 'USD',
     monthlyMinor: 1900,
     yearlyMinor: 18240,
+    monthlyCredits: 100,
+    features: [
+      'AI Website Generation',
+      'Website Preview',
+      'Production Publishing',
+      'Mavly Subdomain',
+      'Basic Website Templates',
+      'Real Database & Backend',
+      'Authentication & Forms',
+      'AI Follow-up Editing',
+    ],
     productIdEnvVar: 'DODO_STARTER_PRODUCT_ID',
     yearlyProductIdEnvVar: 'DODO_STARTER_YEARLY_PRODUCT_ID',
   },
@@ -53,8 +72,22 @@ export const MAVLY_PLANS: Record<MavlyPlanId, MavlyPlanDefinition> = {
     id: 'pro',
     recordName: 'Pro',
     name: 'Pro',
+    tagline: 'For freelancers and professional website builders.',
+    currency: 'USD',
     monthlyMinor: 2900,
     yearlyMinor: 27840,
+    monthlyCredits: 150,
+    features: [
+      'Everything in Starter',
+      'Custom Domain',
+      'Complete Source Code Download',
+      'GitHub Integration',
+      'All Available Templates',
+      'Database Explorer',
+      'Code Explorer',
+      'Development & Production Environments',
+      'Advanced Project Management',
+    ],
     productIdEnvVar: 'DODO_PRO_PRODUCT_ID',
     yearlyProductIdEnvVar: 'DODO_PRO_YEARLY_PRODUCT_ID',
   },
@@ -62,12 +95,53 @@ export const MAVLY_PLANS: Record<MavlyPlanId, MavlyPlanDefinition> = {
     id: 'agency',
     recordName: 'Agency',
     name: 'Agency',
+    tagline: 'For freelancers and agencies managing multiple client projects.',
+    currency: 'USD',
     monthlyMinor: 5900,
     yearlyMinor: 56640,
+    monthlyCredits: 260,
+    features: [
+      'Everything in Pro',
+      'Multiple Client Project Groups',
+      'Higher Project Limits',
+      'Client Project Organization',
+      'Custom Domains for Client Projects',
+      'GitHub Integration for Client Projects',
+      'Priority Support',
+      'Higher Usage Limits',
+    ],
     productIdEnvVar: 'DODO_AGENCY_PRODUCT_ID',
     yearlyProductIdEnvVar: 'DODO_AGENCY_YEARLY_PRODUCT_ID',
   },
 };
+
+export const MAVLY_PLAN_LIST: readonly MavlyPlanDefinition[] = MAVLY_PLAN_IDS.map(
+  (id) => MAVLY_PLANS[id]
+);
+
+export interface PublicMavlyPlan {
+  id: MavlyPlanId;
+  name: string;
+  tagline: string;
+  currency: 'USD';
+  monthlyMinor: number;
+  yearlyMinor: number;
+  monthlyCredits: number;
+  features: readonly string[];
+}
+
+export function getPublicPlanCatalog(): PublicMavlyPlan[] {
+  return MAVLY_PLAN_LIST.map((plan) => ({
+    id: plan.id,
+    name: plan.name,
+    tagline: plan.tagline,
+    currency: plan.currency,
+    monthlyMinor: plan.monthlyMinor,
+    yearlyMinor: plan.yearlyMinor,
+    monthlyCredits: plan.monthlyCredits,
+    features: plan.features,
+  }));
+}
 
 export type MavlyBillingCycle = 'monthly' | 'yearly';
 

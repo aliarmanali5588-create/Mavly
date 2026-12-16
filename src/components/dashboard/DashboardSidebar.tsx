@@ -99,7 +99,7 @@ export const DashboardSidebar: React.FC<DashboardSidebarProps> = ({
 }) => {
   const { theme } = useTheme();
   const shouldReduceMotion = useReducedMotion();
-  const { summary: creditSummary, error: creditError } = useCreditBalance();
+  const { summary: creditSummary, loading: creditLoading, error: creditError } = useCreditBalance();
   const { entitlements } = useEntitlements();
   const [profileOpen, setProfileOpen] = useState(false);
 
@@ -421,6 +421,7 @@ export const DashboardSidebar: React.FC<DashboardSidebarProps> = ({
               }
               note={creditNote}
               isLive={creditIsLive}
+              isLoading={creditLoading && !creditIsLive}
               pending={creditSummary?.pendingSettlement ?? false}
               subscriptionCredits={Number(formatCredits(subscriptionCredits))}
               adminPlanCredits={Number(formatCredits(adminPlanCredits))}

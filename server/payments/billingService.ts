@@ -746,6 +746,7 @@ export class BillingService {
           'mavly_user_id, mavly_user_email, plan, billing_cycle, provider_subscription_id, id'
         )
         .eq('provider_subscription_id', subscriptionId)
+        .order('created_at', { ascending: false })
         .limit(1);
       if (Array.isArray(rows) && rows.length > 0) {
         checkout = asRecord(rows[0]);
@@ -825,13 +826,13 @@ export class BillingService {
       userEmail,
       plan:
         product?.planId ??
-        metadataPlanHint ??
+        storedPlan ??
         checkoutPlan ??
-        storedPlan,
+        metadataPlanHint,
       cycle:
         product?.cycle ??
-        checkoutCycle ??
         storedCycle ??
+        checkoutCycle ??
         metadataCycle,
       checkoutSessionId: asString(checkout?.id),
       storedPlan,
@@ -1031,15 +1032,14 @@ export class BillingService {
       );
     }
 
-    // Grant the plan allowance for this billing period into the authoritative
-    // credit ledger. The period start makes the grant idempotent: a retried
-    // webhook or an extra event in the same period cannot grant twice, and a
-    // mid-cycle upgrade grants only the allowance differential (e.g. Starter 100
-    // -> Pro 150 grants +50, never +150 on top of +100).
-    //
-    // This grant is REQUIRED. A failure must keep the event open, because the
-    // UI balance is read from this ledger: closing the event while the grant
-    // failed would show a paid plan with no credits and no way to recover.
+    // Grant the plan allowance into the authoritative credit ledger.
+    // - On initial activation or renewal: grant the plan's full monthly
+    //   allowance once per (subscriptionId, periodStart).
+    // - On a mid-cycle upgrade (e.g. Starter 100 -> Pro 150 or Agency 260):
+    //   grant the FULL target plan allowance (150 or 260) once per upgrade
+    //   while preserving every existing credit in the wallet.
+    // - On a mid-cycle downgrade (e.g. Agency -> Pro): preserve all existing
+    //   credits and do not grant a duplicate allowance until the next renewal.
     const entitled = grantStatus === 'active' || grantStatus === 'trialing';
     if (entitled && periodStart) {
       const allowance = monthlyCreditsForPlan(planId);
@@ -1050,78 +1050,7 @@ export class BillingService {
       }
 
       const targetDecimal = toDecimal(allowance);
-      const periodStartMs = Date.parse(periodStart);
       const cycleKey = subscriptionGrantKey({ subscriptionId, periodStart });
-
-      // Inspect recent subscription ledger entries using `.eq().order().limit()`
-      // so both Supabase and in-memory test stubs execute cleanly.
-      const { data: recentTxRows } = await admin
-        .from('credit_transactions')
-        .select(
-          'idempotency_key, mavly_credits, transaction_type, credit_source, metadata, created_at'
-        )
-        .eq('user_id', resolved.userId)
-        .order('created_at', { ascending: false })
-        .limit(50);
-
-      let ledgerAllocatedInPeriod = toDecimal(0);
-      let exactPeriodKeyExists = false;
-      const rows = Array.isArray(recentTxRows) ? recentTxRows : [];
-      for (const rawTx of rows) {
-        const tx = asRecord(rawTx);
-        const txType = asString(tx.transaction_type);
-        const txSource = asString(tx.credit_source);
-        const txMeta = asRecord(tx.metadata);
-        const txKey = asString(tx.idempotency_key) ?? '';
-        const isSubGrant = txType === 'subscription_grant';
-        const isUpgradeDiff =
-          txType === 'adjustment' &&
-          txSource === 'subscription' &&
-          asString(txMeta.source) === 'subscription_upgrade_diff';
-        if (!isSubGrant && !isUpgradeDiff) continue;
-
-        if (txKey === cycleKey) {
-          exactPeriodKeyExists = true;
-        }
-
-        const metaPeriodStart =
-          asDate(txMeta.periodStart) ?? asDate(txMeta.cycleStart);
-        const txSubId = asString(txMeta.subscriptionId);
-        const samePeriodByDate =
-          metaPeriodStart !== null &&
-          metaPeriodStart.slice(0, 10) === periodStart.slice(0, 10);
-
-        // If a mid-cycle plan change shifted `previous_billing_date` slightly
-        // (< 25 days since the prior grant), treat that active cycle as already
-        // partially funded rather than stacking a full second monthly grant.
-        let recentMidCycleGrant = false;
-        if (
-          eventType !== 'subscription.renewed' &&
-          Number.isFinite(periodStartMs) &&
-          (txSubId === subscriptionId ||
-            (resolved.storedPlan !== null && resolved.storedPlan !== planId))
-        ) {
-          const refDate = metaPeriodStart ?? asDate(tx.created_at);
-          const refMs = refDate ? Date.parse(refDate) : NaN;
-          if (Number.isFinite(refMs)) {
-            const ageDays = (periodStartMs - refMs) / (1000 * 60 * 60 * 24);
-            if (ageDays >= -1 && ageDays < 25) {
-              recentMidCycleGrant = true;
-            }
-          }
-        }
-
-        if (samePeriodByDate || recentMidCycleGrant || txKey === cycleKey) {
-          const rawCredits =
-            typeof tx.mavly_credits === 'number'
-              ? String(tx.mavly_credits)
-              : (asString(tx.mavly_credits) ?? '0');
-          const amt = toDecimal(rawCredits);
-          if (amt.gt(0)) {
-            ledgerAllocatedInPeriod = ledgerAllocatedInPeriod.plus(amt);
-          }
-        }
-      }
 
       const isPlanChangeWithinPeriod =
         resolved.storedPlan !== null &&
@@ -1136,49 +1065,47 @@ export class BillingService {
           ? toDecimal(monthlyCreditsForPlan(resolved.storedPlan) ?? '0')
           : toDecimal(0);
 
-      const effectiveAlreadyAllocated = Decimal.max(
-        ledgerAllocatedInPeriod,
-        priorPlanAllowance
-      );
-
-      if (
-        (isPlanChangeWithinPeriod ||
-          exactPeriodKeyExists ||
-          ledgerAllocatedInPeriod.gt(0)) &&
-        this.credits.adjust
-      ) {
-        const diff = targetDecimal.minus(effectiveAlreadyAllocated);
-        if (diff.gt(0)) {
+      if (isPlanChangeWithinPeriod) {
+        const isUpgrade = targetDecimal.gt(priorPlanAllowance);
+        if (isUpgrade) {
           const fromPlanName = resolved.storedPlan
             ? planRecordName(resolved.storedPlan)
             : 'Previous';
           const upgradeKey = `sub_upgrade:${subscriptionId}:${periodStart.slice(0, 10)}:${planId}`;
-          const adj = await this.credits.adjust({
+          const grant = await this.credits.grantSubscriptionCredits({
             userId: resolved.userId,
-            source: 'subscription',
-            delta: toLedgerString(diff),
+            amount: allowance,
             idempotencyKey: upgradeKey,
-            description: `${planRecordName(planId)} plan upgrade credit differential (${fromPlanName} → ${planRecordName(planId)})`,
+            description: `${planRecordName(planId)} Plan Upgrade — Subscription Allocation`,
             metadata: {
               provider: 'dodo',
               subscriptionId,
               fromPlan: resolved.storedPlan,
               toPlan: planId,
+              plan: planRecordName(planId),
               billingCycle: resolved.cycle,
               periodStart,
-              source: 'subscription_upgrade_diff',
+              source: 'subscription_upgrade',
             },
           });
-          if (!adj.ok) {
+          if (!grant.ok) {
             throw new Error(
-              `subscription upgrade credit adjustment failed: ${adj.code} ${adj.message}`
+              `subscription upgrade credit grant failed: ${grant.code} ${grant.message}`
             );
           }
-          this.logger.info('subscription upgrade credit differential applied', {
+          this.logger.info('subscription upgrade credit allocation applied', {
+            subscriptionId,
+            fromPlan: resolved.storedPlan,
+            fromPlanName,
+            toPlan: planId,
+            allowance,
+            granted: grant.granted,
+          });
+        } else {
+          this.logger.info('subscription downgrade within active period: preserving existing credits', {
             subscriptionId,
             fromPlan: resolved.storedPlan,
             toPlan: planId,
-            delta: toLedgerString(diff),
           });
         }
       } else {

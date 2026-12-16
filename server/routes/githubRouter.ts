@@ -21,6 +21,7 @@ import {
   type GitHubServiceDeps,
 } from '../github/githubService.ts';
 import { materializeCommit, type SyncClient } from '../github/githubSourceSync.ts';
+import { requireEntitlement } from '../entitlements/guards.ts';
 import { createHmac, timingSafeEqual } from 'node:crypto';
 
 interface GitHubRequest extends Request {
@@ -284,6 +285,7 @@ export function createGitHubRouter(config: ServerConfig): Router {
   });
 
   router.use(requireSupabaseAuth);
+  router.use(requireEntitlement('github.integration'));
 
   // The install URL carries a signed state that binds the callback to this user.
   router.get('/install-url', (req: GitHubRequest, res) => {

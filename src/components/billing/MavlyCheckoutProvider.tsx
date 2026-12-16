@@ -1,9 +1,10 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
-import { AlertCircle, CheckCircle2, Loader2, XCircle } from 'lucide-react';
+import { AlertCircle, Check, CheckCircle2, Loader2, Sparkles, X, XCircle } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import {
   BillingApiError,
+  MAVLY_OFFICIAL_PLAN_CATALOG,
   changeBillingPlan,
   createBillingCheckout,
   fetchCheckoutStatus,
@@ -47,6 +48,72 @@ export interface PendingCheckoutAttempt {
 }
 
 const PENDING_ATTEMPT_KEY = 'mavly:pending-checkout-attempt';
+const SEEN_SUCCESS_EVENTS_KEY = 'mavly:seen-upgrade-events';
+
+interface PlanSuccessDetails {
+  eventRef: string;
+  kind: 'subscription' | 'plan_change';
+  planId: MavlyPlanId;
+  planName: string;
+  monthlyPriceLabel: string;
+  creditAllocation: number;
+  walletBalance: number | null;
+  features: readonly string[];
+}
+
+function hasSeenSuccessEvent(eventRef: string): boolean {
+  try {
+    const raw = localStorage.getItem(SEEN_SUCCESS_EVENTS_KEY);
+    if (!raw) return false;
+    const list = JSON.parse(raw) as unknown;
+    return Array.isArray(list) && list.includes(eventRef);
+  } catch {
+    return false;
+  }
+}
+
+function markSuccessEventSeen(eventRef: string): void {
+  try {
+    const raw = localStorage.getItem(SEEN_SUCCESS_EVENTS_KEY);
+    const parsed = raw ? (JSON.parse(raw) as unknown) : [];
+    const list = Array.isArray(parsed)
+      ? parsed.filter((item): item is string => typeof item === 'string')
+      : [];
+    if (!list.includes(eventRef)) {
+      const next = [eventRef, ...list].slice(0, 40);
+      localStorage.setItem(SEEN_SUCCESS_EVENTS_KEY, JSON.stringify(next));
+    }
+  } catch {
+    // Ignore storage unavailability
+  }
+}
+
+function resolvePlanSuccessDetails(input: {
+  eventRef: string;
+  kind: 'subscription' | 'plan_change';
+  planName: string | null | undefined;
+  walletBalance: number | null;
+}): PlanSuccessDetails | null {
+  const normalized = (input.planName ?? '').trim().toLowerCase();
+  if (normalized !== 'starter' && normalized !== 'pro' && normalized !== 'agency') {
+    return null;
+  }
+  const spec = MAVLY_OFFICIAL_PLAN_CATALOG[normalized];
+  const dollars = spec.monthlyMinor / 100;
+  const monthlyPriceLabel = Number.isInteger(dollars)
+    ? `$${dollars}/month`
+    : `$${dollars.toFixed(2)}/month`;
+  return {
+    eventRef: input.eventRef,
+    kind: input.kind,
+    planId: spec.id,
+    planName: spec.name,
+    monthlyPriceLabel,
+    creditAllocation: spec.monthlyCredits,
+    walletBalance: input.walletBalance,
+    features: spec.features,
+  };
+}
 
 function makeAttemptId(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -182,8 +249,25 @@ export const MavlyCheckoutProvider: React.FC<MavlyCheckoutProviderProps> = ({
   const shouldReduceMotion = useReducedMotion();
   const [phase, setPhase] = useState<CheckoutPhase>('idle');
   const [message, setMessage] = useState<string | null>(null);
+  const [planSuccess, setPlanSuccess] = useState<PlanSuccessDetails | null>(null);
   const [returnParams, setReturnParams] = useState<ReturnQueryParams | null>(null);
   const verifyStarted = useRef(false);
+
+  const showPlanSuccessIfUnseen = useCallback((details: PlanSuccessDetails | null) => {
+    if (!details) return;
+    if (hasSeenSuccessEvent(details.eventRef)) return;
+    markSuccessEventSeen(details.eventRef);
+    setPlanSuccess(details);
+  }, []);
+
+  useEffect(() => {
+    if (!planSuccess) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setPlanSuccess(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [planSuccess]);
 
   // Clean URL return flags and route strictly through backend attempt verification.
   useEffect(() => {
@@ -273,16 +357,32 @@ export const MavlyCheckoutProvider: React.FC<MavlyCheckoutProviderProps> = ({
             clearPendingAttempt();
             if (result.kind === 'credit_pack') {
               setMessage('Your credit pack payment is verified and credits have been added.');
-            } else if (result.kind === 'plan_change') {
-              setMessage(
-                `Your subscription is now ${result.entitlement.plan} and your updated credits are available.`
-              );
+              setPhase('success');
             } else {
-              setMessage(
-                `Your ${result.entitlement.plan} subscription is active and your credits are available.`
-              );
+              const kind = result.kind === 'plan_change' ? 'plan_change' : 'subscription';
+              const eventRef =
+                result.paymentId ??
+                result.attemptId ??
+                `${result.subscriptionId ?? 'sub'}:${result.entitlement.plan}`;
+              const details = resolvePlanSuccessDetails({
+                eventRef,
+                kind,
+                planName: result.entitlement.plan,
+                walletBalance: result.credits,
+              });
+              if (details && !hasSeenSuccessEvent(eventRef)) {
+                showPlanSuccessIfUnseen(details);
+                setPhase('idle');
+                setMessage(null);
+              } else {
+                setMessage(
+                  kind === 'plan_change'
+                    ? `Your subscription is now ${result.entitlement.plan} and your updated credits are available.`
+                    : `Your ${result.entitlement.plan} subscription is active and your credits are available.`
+                );
+                setPhase('success');
+              }
             }
-            setPhase('success');
             window.dispatchEvent(new CustomEvent('mavly:credits-updated'));
             return;
           }
@@ -469,10 +569,32 @@ export const MavlyCheckoutProvider: React.FC<MavlyCheckoutProviderProps> = ({
         }
 
         clearPendingAttempt();
-        setMessage(
-          `Your subscription is now ${result.plan} and your credits have been updated.`
-        );
-        setPhase('success');
+        let updatedBalance: number | null = null;
+        try {
+          const state = await fetchCreditState(accessToken);
+          updatedBalance = Number.isFinite(Number(state.balance))
+            ? Number(state.balance)
+            : null;
+        } catch {
+          updatedBalance = null;
+        }
+        const eventRef = result.attemptId ?? attemptId;
+        const details = resolvePlanSuccessDetails({
+          eventRef,
+          kind: 'plan_change',
+          planName: result.plan,
+          walletBalance: updatedBalance,
+        });
+        if (details && !hasSeenSuccessEvent(eventRef)) {
+          showPlanSuccessIfUnseen(details);
+          setPhase('idle');
+          setMessage(null);
+        } else {
+          setMessage(
+            `Your subscription is now ${result.plan} and your credits have been updated.`
+          );
+          setPhase('success');
+        }
         window.dispatchEvent(new CustomEvent('mavly:credits-updated'));
         return true;
       } catch (err) {
@@ -507,6 +629,126 @@ export const MavlyCheckoutProvider: React.FC<MavlyCheckoutProviderProps> = ({
   return (
     <MavlyCheckoutContext.Provider value={value}>
       {children}
+
+      <AnimatePresence>
+        {planSuccess && (
+          <motion.div
+            key={planSuccess.eventRef}
+            initial={shouldReduceMotion ? false : { opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={shouldReduceMotion ? undefined : { opacity: 0 }}
+            transition={{ duration: shouldReduceMotion ? 0 : 0.2, ease: 'easeOut' }}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="plan-upgrade-success-title"
+            className="fixed inset-0 z-[75] flex items-center justify-center bg-black/50 p-4 backdrop-blur-[2px]"
+            onClick={() => setPlanSuccess(null)}
+          >
+            <motion.div
+              initial={shouldReduceMotion ? false : { opacity: 0, scale: 0.97, y: 8 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={shouldReduceMotion ? undefined : { opacity: 0, scale: 0.98, y: 4 }}
+              transition={{ duration: shouldReduceMotion ? 0 : 0.24, ease: [0.16, 1, 0.3, 1] }}
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-[460px] rounded-2xl border border-[var(--color-border)] bg-[var(--color-surface-elevated)] p-6 shadow-[var(--color-shadow-popover)]"
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-start gap-3">
+                  <span className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[var(--color-accent-tint)] text-[var(--color-accent)]">
+                    <Sparkles className="h-5 w-5" strokeWidth={2} />
+                  </span>
+                  <div>
+                    <p className="text-[11px] font-semibold tracking-[0.08em] uppercase text-[var(--color-accent)]">
+                      {planSuccess.kind === 'plan_change'
+                        ? 'Plan Upgraded'
+                        : 'Subscription Active'}
+                    </p>
+                    <h3
+                      id="plan-upgrade-success-title"
+                      className="mt-1 text-[19px] font-semibold leading-snug tracking-[-0.02em] text-[var(--color-text-primary)]"
+                    >
+                      {planSuccess.kind === 'plan_change'
+                        ? 'Your plan has been upgraded successfully!'
+                        : `Welcome to Mavly ${planSuccess.planName}!`}
+                    </h3>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  aria-label="Dismiss upgrade confirmation"
+                  onClick={() => setPlanSuccess(null)}
+                  className="cursor-pointer rounded-lg p-1.5 text-[var(--color-text-muted)] transition-colors hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-text-primary)]"
+                >
+                  <X className="h-4 w-4" strokeWidth={2} />
+                </button>
+              </div>
+
+              <p className="mt-3 text-[13.5px] leading-relaxed text-[var(--color-text-secondary)]">
+                Your {planSuccess.planName} plan is now active. Your new plan
+                benefits and credits are ready to use, and your existing credits
+                have been preserved.
+              </p>
+
+              <div className="mt-4 space-y-2.5 rounded-xl border border-[var(--color-divider)] bg-[var(--color-surface)] p-4 text-[13px]">
+                <div className="flex items-center justify-between gap-3">
+                  <span className="text-[var(--color-text-muted)]">Active plan</span>
+                  <span className="font-semibold text-[var(--color-text-primary)]">
+                    {planSuccess.planName} · {planSuccess.monthlyPriceLabel}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-3">
+                  <span className="text-[var(--color-text-muted)]">
+                    Subscription credit allocation
+                  </span>
+                  <span className="font-semibold text-[var(--color-accent)] tabular-nums">
+                    +{planSuccess.creditAllocation} credits
+                  </span>
+                </div>
+                {planSuccess.walletBalance !== null && (
+                  <div className="flex items-center justify-between gap-3 border-t border-[var(--color-divider)] pt-2.5">
+                    <span className="text-[var(--color-text-muted)]">
+                      Updated wallet balance
+                    </span>
+                    <span className="font-semibold text-[var(--color-text-primary)] tabular-nums">
+                      {planSuccess.walletBalance} credits
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              <div className="mt-4">
+                <p className="text-[11.5px] font-medium uppercase tracking-[0.06em] text-[var(--color-text-muted)]">
+                  Activated features
+                </p>
+                <ul className="mt-2 grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                  {planSuccess.features.slice(0, 6).map((feature) => (
+                    <li
+                      key={feature}
+                      className="flex items-center gap-1.5 text-[12px] text-[var(--color-text-secondary)]"
+                    >
+                      <Check
+                        className="h-3.5 w-3.5 shrink-0 text-[var(--color-accent)]"
+                        strokeWidth={2.2}
+                      />
+                      <span className="truncate">{feature}</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+
+              <div className="mt-5 flex justify-end">
+                <button
+                  type="button"
+                  onClick={() => setPlanSuccess(null)}
+                  className="cursor-pointer rounded-xl bg-[var(--color-accent)] px-4 py-2 text-[13.5px] font-medium text-white transition-opacity hover:opacity-95 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)]"
+                >
+                  Continue to Dashboard
+                </button>
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       <AnimatePresence>
         {copy && (

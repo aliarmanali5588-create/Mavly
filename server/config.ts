@@ -420,6 +420,27 @@ export function resolveDodoConfig(isProd: boolean): DodoPaymentsConfig {
     );
   }
 
+  // Guard against misconfigured duplicate product IDs across plans/cycles:
+  // if two plans share a Dodo product ID, webhooks would misattribute Pro/Agency to Starter.
+  const seenProductIds = new Map<string, string>();
+  for (const id of MAVLY_PLAN_IDS) {
+    for (const [cycleLabel, pid] of [
+      ['monthly', productIds[id]],
+      ['yearly', yearlyProductIds[id]],
+    ] as const) {
+      if (!pid) continue;
+      const existing = seenProductIds.get(pid);
+      if (existing) {
+        console.error(
+          `[mavly-server] ERROR: Duplicate Dodo product id configured for ${id} (${cycleLabel}) and ${existing}. ` +
+            'Each plan and billing cycle must have its own unique Dodo product id.'
+        );
+      } else {
+        seenProductIds.set(pid, `${id} (${cycleLabel})`);
+      }
+    }
+  }
+
   const appOrigin = (
     process.env.VITE_AUTH_ORIGIN?.trim() ||
     (isProd ? 'https://www.mavly.xyz' : 'http://localhost:3000')
@@ -459,6 +480,27 @@ export function productIdForCycle(
     return config.yearlyProductIds[planId];
   }
   return config.productIds[planId];
+}
+
+/**
+ * True if the resolved product ID for (planId, cycle) is also assigned to a
+ * different plan or cycle in config. Prevents a misconfigured env from
+ * activating Starter when Pro or Agency was selected.
+ */
+export function isDuplicatePlanProductId(
+  config: DodoPaymentsConfig,
+  planId: MavlyPlanId,
+  cycle: MavlyBillingCycle
+): boolean {
+  const target = productIdForCycle(config, planId, cycle);
+  if (!target) return false;
+  for (const otherId of MAVLY_PLAN_IDS) {
+    if (otherId !== planId && config.productIds[otherId] === target) return true;
+    if (otherId !== planId && config.yearlyProductIds[otherId] === target) return true;
+  }
+  if (cycle === 'monthly' && config.yearlyProductIds[planId] === target) return true;
+  if (cycle === 'yearly' && config.productIds[planId] === target) return true;
+  return false;
 }
 
 export function normalizeAgentTier(input: unknown): AgentTier {
