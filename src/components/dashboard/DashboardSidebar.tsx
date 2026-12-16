@@ -25,6 +25,7 @@ import {
   MavlyCreditCompactTile,
 } from '../credits/MavlyCreditWidget';
 import { ProfileDropdown } from './ProfileDropdown';
+import { UserAvatar } from '../UserAvatar';
 import { useTheme } from '../../context/ThemeContext';
 import { useCreditBalance } from '../../hooks/useCreditBalance';
 import { useEntitlements } from '../../hooks/useEntitlements';
@@ -551,17 +552,13 @@ export const DashboardSidebar: React.FC<DashboardSidebarProps> = ({
             }`}
           >
             <div className="flex min-w-0 items-center gap-2.5">
-              {userProfile.avatarDataUrl ? (
-                <img
-                  src={userProfile.avatarDataUrl}
-                  alt={userProfile.name}
-                  className="h-8 w-8 shrink-0 rounded-full border border-[var(--color-border)] object-cover"
-                />
-              ) : (
-                <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--color-accent-tint)] text-[12px] font-semibold text-[var(--color-text-primary)]">
-                  {userProfile.initials}
-                </span>
-              )}
+              <UserAvatar
+                src={userProfile.avatarDataUrl}
+                name={userProfile.name}
+                initials={userProfile.initials}
+                className="h-8 w-8 rounded-full border border-[var(--color-border)] object-cover"
+                fallbackClassName="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--color-accent-tint)] text-[12px] font-semibold text-[var(--color-text-primary)]"
+              />
 
               {!collapsed && (
                 <div className="min-w-0 text-left">

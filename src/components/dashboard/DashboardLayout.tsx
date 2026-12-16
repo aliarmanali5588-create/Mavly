@@ -13,6 +13,10 @@ import {
   renameTotalumProject,
   type TotalumProjectSummary,
 } from '../../services/totalumApi';
+import {
+  fetchAccountProfile,
+  type AccountProfileData,
+} from '../../services/accountApi';
 import { DashboardSidebar } from './DashboardSidebar';
 import { DashboardTopBar } from './DashboardTopBar';
 import {
@@ -181,6 +185,38 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({
     } finally {
       setLiveProjectsLoading(false);
     }
+  }, [accessToken]);
+
+  useEffect(() => {
+    if (!accessToken) return;
+    let cancelled = false;
+    void fetchAccountProfile(accessToken)
+      .then((profile) => {
+        if (cancelled) return;
+        setProfileOverride({
+          name: profile.fullName,
+          initials: computeInitials(profile.fullName),
+          avatarDataUrl: profile.avatarUrl,
+        });
+      })
+      .catch(() => {
+        // Keep auth metadata fallback if profile endpoint is unavailable.
+      });
+
+    const onProfileUpdated = (event: Event) => {
+      const detail = (event as CustomEvent<AccountProfileData>).detail;
+      if (!detail) return;
+      setProfileOverride({
+        name: detail.fullName,
+        initials: computeInitials(detail.fullName),
+        avatarDataUrl: detail.avatarUrl,
+      });
+    };
+    window.addEventListener('mavly:profile-updated', onProfileUpdated);
+    return () => {
+      cancelled = true;
+      window.removeEventListener('mavly:profile-updated', onProfileUpdated);
+    };
   }, [accessToken]);
 
   useEffect(() => {

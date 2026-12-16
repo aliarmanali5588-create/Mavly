@@ -3,6 +3,7 @@ import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { BookOpen, Bug, LogOut, Settings, UserPlus } from 'lucide-react';
 import { type AccountProfileState, type DashboardRoute } from './dashboardData';
 import { useAuth } from '../../context/AuthContext';
+import { UserAvatar } from '../UserAvatar';
 
 const easeMinimal = [0.16, 1, 0.3, 1] as const;
 
@@ -133,17 +134,13 @@ export const ProfileDropdown: React.FC<ProfileDropdownProps> = ({
         >
           {/* User Identity */}
           <div className="flex items-center gap-2.5 border-b border-[var(--color-divider)] px-2.5 py-2.5">
-            {userProfile.avatarDataUrl ? (
-              <img
-                src={userProfile.avatarDataUrl}
-                alt={userProfile.name}
-                className="h-8 w-8 shrink-0 rounded-full border border-[var(--color-border)] object-cover"
-              />
-            ) : (
-              <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--color-accent-tint)] text-[12px] font-semibold text-[var(--color-text-primary)]">
-                {userProfile.initials}
-              </span>
-            )}
+            <UserAvatar
+              src={userProfile.avatarDataUrl}
+              name={userProfile.name}
+              initials={userProfile.initials}
+              className="h-8 w-8 rounded-full border border-[var(--color-border)] object-cover"
+              fallbackClassName="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--color-accent-tint)] text-[12px] font-semibold text-[var(--color-text-primary)]"
+            />
             <div className="min-w-0 flex-1">
               <div className="flex items-center gap-1.5">
                 <p className="truncate text-[13px] font-semibold text-[var(--color-text-primary)]">

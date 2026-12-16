@@ -420,6 +420,18 @@ export function createBillingRouter(config: ServerConfig): Router {
             return;
           }
         }
+
+        // An active subscription that cannot be switched (missing provider
+        // subscription id, or an unrecognised plan) must never fall through to
+        // a fresh checkout: that would open a second, overlapping subscription
+        // and charge the customer twice. Return a clear, actionable error.
+        sendError(
+          res,
+          409,
+          'SUBSCRIPTION_CHANGE_UNAVAILABLE',
+          'Your current subscription cannot be switched automatically right now. Please contact support and we will move you to the new plan without charging you twice.'
+        );
+        return;
       }
     }
 

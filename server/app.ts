@@ -36,6 +36,13 @@ export function createApiApp(config: ServerConfig): Express {
   const app = express();
   app.set('trust proxy', 1);
   app.use(
+    '/api/account/avatar/upload',
+    express.raw({
+      type: ['image/jpeg', 'image/png', 'image/webp'],
+      limit: '5mb',
+    })
+  );
+  app.use(
     express.json({
       limit: '512kb',
       verify: (req, _res, body) => {

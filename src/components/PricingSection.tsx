@@ -8,7 +8,9 @@ import { useMavlyCheckout } from './billing/MavlyCheckoutProvider';
 import {
   MAVLY_OFFICIAL_PLAN_CATALOG,
   fetchBillingPlans,
+  fetchBillingSubscription,
   previewBillingPlanChange,
+  type BillingSubscription,
   type ChangePlanPreview,
   type MavlyPlanId,
   type PublicPlanOption,
@@ -390,11 +392,54 @@ export const PricingSection: React.FC<PricingSectionProps> = ({
   );
   const plans = useMemo(() => buildPlanSpecs(planCatalog), [planCatalog]);
 
-  const effectivePlanKey = currentPlanKey ?? entitlements?.planKey ?? null;
+  // `/api/entitlements/me` is the primary source for the active plan, but it
+  // hard-fails when its allowance RPC errors or the endpoint is rate limited.
+  // Without a fallback the active plan looks unowned, the Starter card stays
+  // purchasable, and clicking it posts /api/billing/checkout for the plan the
+  // customer already has — which the server correctly rejects with
+  // SUBSCRIPTION_ALREADY_ACTIVE. `/api/billing/subscription` reads the same
+  // entitlement row without that dependency, so it backstops the active plan.
+  const [subscriptionFallback, setSubscriptionFallback] =
+    useState<BillingSubscription | null>(null);
+
+  useEffect(() => {
+    if (!accessToken || authStatus !== 'authenticated') {
+      setSubscriptionFallback(null);
+      return;
+    }
+    let cancelled = false;
+    void fetchBillingSubscription(accessToken)
+      .then((next) => {
+        if (!cancelled) setSubscriptionFallback(next);
+      })
+      .catch(() => {
+        // Keep the entitlements-derived state when this read also fails.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [accessToken, authStatus]);
+
+  const fallbackPlanKey = (() => {
+    const raw = (subscriptionFallback?.plan ?? '').trim().toLowerCase();
+    return raw === 'starter' || raw === 'pro' || raw === 'agency' ? raw : null;
+  })();
+
+  const effectivePlanKey =
+    currentPlanKey ?? entitlements?.planKey ?? fallbackPlanKey ?? null;
   const effectiveSubscriptionStatus =
-    currentSubscriptionStatus ?? entitlements?.subscriptionStatus ?? null;
+    currentSubscriptionStatus ??
+    entitlements?.subscriptionStatus ??
+    subscriptionFallback?.status ??
+    null;
   const effectiveBillingCycle =
-    currentBillingCycle ?? entitlements?.billingInterval ?? null;
+    currentBillingCycle ??
+    entitlements?.billingInterval ??
+    (subscriptionFallback?.billingCycle === 'yearly'
+      ? 'yearly'
+      : subscriptionFallback?.billingCycle === 'monthly'
+        ? 'monthly'
+        : null);
   const effectiveSelectPlan = onSelectPlan ?? checkout?.startCheckout;
   const effectiveChangePlan = onChangePlan ?? checkout?.startPlanChange;
   const isCheckoutBusy =
@@ -452,9 +497,15 @@ export const PricingSection: React.FC<PricingSectionProps> = ({
     (effectivePlanKey === 'starter' ||
       effectivePlanKey === 'pro' ||
       effectivePlanKey === 'agency');
+  // A cancelled subscription that still has time left on its paid period is
+  // still the customer's current plan. It must be shown as Current Plan and
+  // must never be sold to them a second time.
   const hasActivePaidSub =
     (canChangeActiveSub ||
-      (effectiveSubscriptionStatus === 'cancelled' && Boolean(entitlements?.entitled))) &&
+      ((effectiveSubscriptionStatus === 'cancelled' ||
+        effectiveSubscriptionStatus === 'canceled') &&
+        (Boolean(entitlements?.entitled) ||
+          Boolean(subscriptionFallback?.currentPeriodEnd)))) &&
     (effectivePlanKey === 'starter' ||
       effectivePlanKey === 'pro' ||
       effectivePlanKey === 'agency');
@@ -840,6 +891,18 @@ export const PricingSection: React.FC<PricingSectionProps> = ({
                       }
                       if (isCustom || (!isAuthenticated && !isDashboard) || !effectiveSelectPlan) {
                         onNavigateToLogin();
+                        return;
+                      }
+                      // Never start a fresh checkout for the tier the customer
+                      // already holds. That request is what the server answers
+                      // with SUBSCRIPTION_ALREADY_ACTIVE, and it can never be
+                      // the right outcome: an existing subscriber changes plan
+                      // through the provider, or manages billing in the portal.
+                      if (isCurrentTier) {
+                        if (onManageBilling) {
+                          onManageBilling();
+                          return;
+                        }
                         return;
                       }
                       if (canChangeActiveSub && effectiveChangePlan) {

@@ -2,6 +2,7 @@ import React from 'react';
 import { Menu, Plus, X } from 'lucide-react';
 import { MavlyButton } from '../MavlyButton';
 import { DashboardNotificationsBell } from './DashboardNotificationsBell';
+import { UserAvatar } from '../UserAvatar';
 import {
   type AccountProfileState,
   type DashboardRoute,
@@ -135,22 +136,14 @@ export const DashboardTopBar: React.FC<DashboardTopBarProps> = ({
             </MavlyButton>
           )}
 
-          {userProfile.avatarDataUrl ? (
-            <img
-              src={userProfile.avatarDataUrl}
-              alt={userProfile.name}
-              title={`${userProfile.name} (${userProfile.roleLabel})`}
-              className="h-8 w-8 rounded-full border border-[var(--color-border)] object-cover md:hidden"
-            />
-          ) : (
-            <span
-              aria-label={userProfile.name}
-              title={`${userProfile.name} (${userProfile.roleLabel})`}
-              className="flex h-8 w-8 items-center justify-center rounded-full border border-[var(--color-border)] bg-[var(--color-accent-tint)] text-[11.5px] font-semibold text-[var(--color-text-primary)] md:hidden"
-            >
-              {userProfile.initials}
-            </span>
-          )}
+          <UserAvatar
+            src={userProfile.avatarDataUrl}
+            name={userProfile.name}
+            initials={userProfile.initials}
+            title={`${userProfile.name} (${userProfile.roleLabel})`}
+            className="h-8 w-8 rounded-full border border-[var(--color-border)] object-cover md:hidden"
+            fallbackClassName="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-[var(--color-border)] bg-[var(--color-accent-tint)] text-[11.5px] font-semibold text-[var(--color-text-primary)] md:hidden"
+          />
         </div>
       </div>
 
