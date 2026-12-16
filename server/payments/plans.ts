@@ -156,6 +156,69 @@ export function isMavlyBillingCycle(value: unknown): value is MavlyBillingCycle 
   return value === 'monthly' || value === 'yearly';
 }
 
+export const MAVLY_PLAN_RANK: Record<MavlyPlanId, number> = {
+  starter: 1,
+  pro: 2,
+  agency: 3,
+};
+
+export type DodoProrationBillingMode =
+  | 'prorated_immediately'
+  | 'prorated_immediately_keep_cycle'
+  | 'full_immediately'
+  | 'difference_immediately'
+  | 'do_not_bill';
+
+export interface PlanChangePolicy {
+  isUpgrade: boolean;
+  prorationBillingMode: DodoProrationBillingMode;
+  collectViaPaymentLink: boolean;
+  effectiveAt: 'immediately';
+  onPaymentFailure: 'prevent_change';
+}
+
+/**
+ * Resolves Mavly's proration policy deterministically for both preview and execution.
+ *
+ * Policy:
+ *   - Plan tier upgrades (`Starter -> Pro`, `Starter -> Agency`, `Pro -> Agency`)
+ *     and same-tier `monthly -> yearly` commitments use `prorated_immediately`,
+ *     crediting unused time from the previous cycle toward a full new cycle and
+ *     collecting via Dodo payment link (`on_payment_failure: 'prevent_change'`).
+ *   - Tier downgrades (`Agency -> Pro`, `Agency -> Starter`, `Pro -> Starter`)
+ *     and same-tier `yearly -> monthly` transitions use
+ *     `prorated_immediately_keep_cycle`, preserving the existing renewal date.
+ */
+export function resolvePlanChangePolicy(input: {
+  currentPlan: MavlyPlanId | null;
+  currentCycle: MavlyBillingCycle;
+  targetPlan: MavlyPlanId;
+  targetCycle: MavlyBillingCycle;
+}): PlanChangePolicy {
+  let isUpgrade: boolean;
+  if (!input.currentPlan) {
+    isUpgrade = true;
+  } else if (MAVLY_PLAN_RANK[input.targetPlan] !== MAVLY_PLAN_RANK[input.currentPlan]) {
+    isUpgrade = MAVLY_PLAN_RANK[input.targetPlan] > MAVLY_PLAN_RANK[input.currentPlan];
+  } else if (input.targetCycle !== input.currentCycle) {
+    isUpgrade = input.targetCycle === 'yearly';
+  } else {
+    isUpgrade =
+      authoritativeAmountMinor(input.targetPlan, input.targetCycle) >=
+      authoritativeAmountMinor(input.currentPlan, input.currentCycle);
+  }
+
+  return {
+    isUpgrade,
+    prorationBillingMode: isUpgrade
+      ? 'prorated_immediately'
+      : 'prorated_immediately_keep_cycle',
+    collectViaPaymentLink: isUpgrade,
+    effectiveAt: 'immediately',
+    onPaymentFailure: 'prevent_change',
+  };
+}
+
 /**
  * The amount the customer is charged, in minor units, for one cycle.
  * Yearly is billed as a single annual payment.

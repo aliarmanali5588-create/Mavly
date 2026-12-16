@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../../../context/AuthContext';
 import { MavlyButton } from '../../MavlyButton';
+import { formatMinorCurrency } from '../../../lib/currency';
 import {
   BillingApiError,
   MAVLY_OFFICIAL_PLAN_CATALOG,
@@ -48,18 +49,7 @@ const PLAN_PRICE_MINOR: Record<string, { monthly: number; yearly: number }> = {
 };
 
 function formatCurrencyMinor(minor: number, currency = 'USD'): string {
-  const code = (currency || 'USD').toUpperCase();
-  const value = minor / 100;
-  try {
-    return new Intl.NumberFormat(undefined, {
-      style: 'currency',
-      currency: code,
-      minimumFractionDigits: Number.isInteger(value) ? 0 : 2,
-      maximumFractionDigits: 2,
-    }).format(value);
-  } catch {
-    return `${code} ${(minor / 100).toFixed(2)}`;
-  }
+  return formatMinorCurrency(minor, currency, { trimWholeDecimals: true });
 }
 
 interface SettingsBillingPageProps {

@@ -1,17 +1,21 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
-import { ArrowRight, Check, Loader2, ShieldCheck, X } from 'lucide-react';
+import { AlertCircle, ArrowRight, Check, Loader2, RefreshCw, ShieldCheck, X } from 'lucide-react';
 import { MavlyButton } from './MavlyButton';
 import { useAuth } from '../context/AuthContext';
 import { useEntitlements } from '../hooks/useEntitlements';
-import { useMavlyCheckout } from './billing/MavlyCheckoutProvider';
+import { useMavlyCheckout, type PlanChangeOutcome } from './billing/MavlyCheckoutProvider';
+import { formatMinorCurrency } from '../lib/currency';
 import {
+  BillingApiError,
   MAVLY_OFFICIAL_PLAN_CATALOG,
   fetchBillingPlans,
   fetchBillingSubscription,
+  formatRenewalDate,
   previewBillingPlanChange,
   type BillingSubscription,
   type ChangePlanPreview,
+  type ChangePlanPreviewSnapshot,
   type MavlyPlanId,
   type PublicPlanOption,
 } from '../services/billingApi';
@@ -40,21 +44,6 @@ const PLAN_RANK: Record<MavlyPlanId, number> = {
   pro: 2,
   agency: 3,
 };
-
-function formatCurrencyMinor(minor: number, currency: string): string {
-  const code = (currency || 'USD').toUpperCase();
-  const value = minor / 100;
-  try {
-    return new Intl.NumberFormat(undefined, {
-      style: 'currency',
-      currency: code,
-      minimumFractionDigits: Number.isInteger(value) ? 0 : 2,
-      maximumFractionDigits: 2,
-    }).format(value);
-  } catch {
-    return `${code} ${(minor / 100).toFixed(2)}`;
-  }
-}
 
 function buildPlanSpecs(
   catalog: Record<MavlyPlanId, PublicPlanOption>
@@ -364,7 +353,11 @@ interface PricingSectionProps {
     plan: MavlyPlanId;
     cycle: BillingCycle;
   }) => void;
-  onChangePlan?: (input: { plan: MavlyPlanId }) => Promise<boolean> | void;
+  onChangePlan?: (input: {
+    plan: MavlyPlanId;
+    cycle?: BillingCycle;
+    preview?: ChangePlanPreviewSnapshot;
+  }) => Promise<PlanChangeOutcome> | void;
   onManageBilling?: () => void;
 }
 
@@ -462,6 +455,12 @@ export const PricingSection: React.FC<PricingSectionProps> = ({
   );
   const [preview, setPreview] = useState<ChangePlanPreview | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewError, setPreviewError] = useState<{
+    code: string;
+    message: string;
+  } | null>(null);
+  const [previewUpdateNotice, setPreviewUpdateNotice] = useState<string | null>(null);
+  const [previewRetryTick, setPreviewRetryTick] = useState(0);
   const [submitting, setSubmitting] = useState(false);
 
   // Sync authoritative plan catalog from backend.
@@ -525,18 +524,37 @@ export const PricingSection: React.FC<PricingSectionProps> = ({
     if (!pendingAction || pendingAction.mode !== 'plan_change' || !accessToken) {
       setPreview(null);
       setPreviewLoading(false);
+      setPreviewError(null);
+      setPreviewUpdateNotice(null);
       return;
     }
     let cancelled = false;
     setPreviewLoading(true);
     setPreview(null);
+    setPreviewError(null);
+    setPreviewUpdateNotice(null);
 
-    void previewBillingPlanChange(accessToken, pendingAction.plan.id)
+    void previewBillingPlanChange(
+      accessToken,
+      pendingAction.plan.id,
+      pendingAction.cycle
+    )
       .then((next) => {
         if (!cancelled) setPreview(next);
       })
-      .catch(() => {
-        if (!cancelled) setPreview(null);
+      .catch((err) => {
+        if (!cancelled) {
+          setPreview(null);
+          if (err instanceof BillingApiError) {
+            setPreviewError({ code: err.code, message: err.message });
+          } else {
+            setPreviewError({
+              code: 'PREVIEW_FAILED',
+              message:
+                'Could not calculate your exact prorated price with Dodo Payments. Please retry.',
+            });
+          }
+        }
       })
       .finally(() => {
         if (!cancelled) setPreviewLoading(false);
@@ -545,7 +563,7 @@ export const PricingSection: React.FC<PricingSectionProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [pendingAction, accessToken]);
+  }, [pendingAction, accessToken, previewRetryTick]);
 
   useEffect(() => {
     if (!pendingAction) return;
@@ -560,10 +578,45 @@ export const PricingSection: React.FC<PricingSectionProps> = ({
 
   const handleConfirmAction = async () => {
     if (!pendingAction || submitting) return;
+    if (
+      pendingAction.mode === 'plan_change' &&
+      (previewLoading || previewError || !preview?.previewAvailable || !preview.immediateCharge)
+    ) {
+      return;
+    }
     setSubmitting(true);
     try {
       if (pendingAction.mode === 'plan_change' && effectiveChangePlan) {
-        await effectiveChangePlan({ plan: pendingAction.plan.id });
+        const snapshot: ChangePlanPreviewSnapshot | undefined =
+          preview && preview.immediateCharge
+            ? {
+                previewedAt: preview.previewedAt,
+                totalAmountMinor: preview.immediateCharge.totalAmountMinor,
+                currency: preview.immediateCharge.currency,
+                prorationBillingMode: preview.prorationBillingMode,
+              }
+            : undefined;
+        const outcome = await effectiveChangePlan({
+          plan: pendingAction.plan.id,
+          cycle: pendingAction.cycle,
+          preview: snapshot,
+        });
+        if (
+          outcome &&
+          typeof outcome === 'object' &&
+          outcome.code === 'PREVIEW_PRICE_CHANGED'
+        ) {
+          if (outcome.updatedPreview) {
+            setPreview(outcome.updatedPreview);
+          } else {
+            setPreviewRetryTick((t) => t + 1);
+          }
+          setPreviewUpdateNotice(
+            outcome.message ||
+              'The prorated charge updated since your preview. Please review the updated amount below before confirming.'
+          );
+          return;
+        }
       } else if (effectiveSelectPlan) {
         effectiveSelectPlan({
           plan: pendingAction.plan.id,
@@ -708,7 +761,9 @@ export const PricingSection: React.FC<PricingSectionProps> = ({
             const buttonLabel = isCurrentPlanAndCycle
               ? 'Current Plan'
               : isSameTierDifferentCycle
-                ? 'Manage Billing Cycle'
+                ? canChangeActiveSub && effectiveChangePlan
+                  ? `Switch to ${billing === 'yearly' ? 'Yearly' : 'Monthly'}`
+                  : 'Manage Billing Cycle'
                 : isUpgradeTarget
                   ? `Upgrade to ${plan.name}`
                   : isDowngradeTarget
@@ -888,34 +943,25 @@ export const PricingSection: React.FC<PricingSectionProps> = ({
                     disabled={isCurrentPlanAndCycle || isCheckoutBusy}
                     onClick={() => {
                       if (isCurrentPlanAndCycle || isCheckoutBusy) return;
-                      if (isSameTierDifferentCycle) {
-                        if (onManageBilling) {
-                          onManageBilling();
-                          return;
-                        }
-                      }
                       if (isCustom || (!isAuthenticated && !isDashboard) || !effectiveSelectPlan) {
                         onNavigateToLogin();
                         return;
                       }
-                      // Never start a fresh checkout for the tier the customer
-                      // already holds. That request is what the server answers
-                      // with SUBSCRIPTION_ALREADY_ACTIVE, and it can never be
-                      // the right outcome: an existing subscriber changes plan
-                      // through the provider, or manages billing in the portal.
+                      if (canChangeActiveSub && effectiveChangePlan && (!isCurrentTier || isSameTierDifferentCycle)) {
+                        setPendingAction({
+                          mode: 'plan_change',
+                          plan: plan as PlanSpec & { id: MavlyPlanId },
+                          cycle: billing,
+                        });
+                        return;
+                      }
+                      // Never start a fresh checkout for a plan the customer
+                      // already holds. Manage billing in the portal instead.
                       if (isCurrentTier) {
                         if (onManageBilling) {
                           onManageBilling();
                           return;
                         }
-                        return;
-                      }
-                      if (canChangeActiveSub && effectiveChangePlan) {
-                        setPendingAction({
-                          mode: 'plan_change',
-                          plan: plan as PlanSpec & { id: MavlyPlanId },
-                          cycle: activeCycle,
-                        });
                         return;
                       }
                       if (isDashboard || isAuthenticated) {
@@ -1014,7 +1060,7 @@ export const PricingSection: React.FC<PricingSectionProps> = ({
           }}
         >
           <div
-            className="w-full max-w-[460px] rounded-2xl border border-[var(--color-border)] bg-[var(--color-surface-elevated)] p-6 shadow-[var(--color-shadow-popover)]"
+            className="w-full max-w-[500px] rounded-2xl border border-[var(--color-border)] bg-[var(--color-surface-elevated)] p-6 shadow-[var(--color-shadow-popover)]"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-start justify-between gap-3">
@@ -1029,7 +1075,12 @@ export const PricingSection: React.FC<PricingSectionProps> = ({
                   className="mt-1 text-[19px] font-semibold tracking-[-0.02em] text-[var(--color-text-primary)]"
                 >
                   {pendingAction.mode === 'plan_change'
-                    ? `Switch to ${pendingAction.plan.name}`
+                    ? activePaidPlanId === pendingAction.plan.id
+                      ? `Switch ${pendingAction.plan.name} to ${pendingAction.cycle === 'yearly' ? 'Yearly' : 'Monthly'}`
+                      : activePaidPlanId &&
+                          PLAN_RANK[pendingAction.plan.id] > PLAN_RANK[activePaidPlanId]
+                        ? `Upgrade to ${pendingAction.plan.name}`
+                        : `Switch to ${pendingAction.plan.name}`
                     : `Start ${pendingAction.plan.name} (${pendingAction.cycle === 'yearly' ? 'Yearly' : 'Monthly'})`}
                 </h3>
               </div>
@@ -1044,56 +1095,245 @@ export const PricingSection: React.FC<PricingSectionProps> = ({
               </button>
             </div>
 
-            <div className="mt-4 space-y-3 rounded-xl border border-[var(--color-divider)] bg-[var(--color-surface)] p-4 text-[13.5px]">
-              <div className="flex items-center justify-between gap-3">
-                <span className="text-[var(--color-text-muted)]">Plan price</span>
+            {/* Selected plan, recurring price, and AI credits */}
+            <div className="mt-4 divide-y divide-[var(--color-divider)] rounded-xl border border-[var(--color-divider)] bg-[var(--color-surface)] px-4 text-[13.5px]">
+              <div className="flex items-center justify-between gap-3 py-3">
+                <span className="text-[var(--color-text-muted)]">New plan</span>
+                <span className="font-semibold text-[var(--color-text-primary)]">
+                  {pendingAction.plan.name} · {pendingAction.cycle === 'yearly' ? 'Yearly' : 'Monthly'}
+                </span>
+              </div>
+
+              <div className="flex items-center justify-between gap-3 py-3">
+                <span className="text-[var(--color-text-muted)]">Full recurring price</span>
                 <span className="font-semibold text-[var(--color-text-primary)] tabular-nums">
                   {pendingAction.cycle === 'yearly'
-                    ? `${pendingAction.plan.yearlyAnnualTotal} / year`
+                    ? `${pendingAction.plan.yearlyAnnualTotal} / year (${pendingAction.plan.yearlyMonthlyEquivalent}/mo)`
                     : `${pendingAction.plan.monthlyPrice} / month`}
                 </span>
               </div>
 
-              <div className="flex items-center justify-between gap-3">
-                <span className="text-[var(--color-text-muted)]">Monthly credits</span>
+              <div className="flex items-center justify-between gap-3 py-3">
+                <span className="text-[var(--color-text-muted)]">Monthly AI credits</span>
                 <span className="font-medium text-[var(--color-accent)] tabular-nums">
                   {pendingAction.mode === 'plan_change' &&
                   preview &&
-                  preview.currentCredits > 0
+                  preview.currentCredits > 0 &&
+                  preview.currentCredits !== preview.targetCredits
                     ? `${preview.currentCredits} -> ${preview.targetCredits} credits / month`
-                    : pendingAction.plan.monthlyCredits}
+                    : `${pendingAction.plan.creditCount ?? ''} credits / month`}
                 </span>
               </div>
 
               {pendingAction.mode === 'plan_change' && (
-                <div className="border-t border-[var(--color-divider)] pt-2.5">
+                <div className="py-3.5">
                   {previewLoading ? (
                     <div className="flex items-center gap-2 text-[12.5px] text-[var(--color-text-muted)]">
                       <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      <span>Calculating proration with Dodo Payments...</span>
+                      <span>Calculating exact charge with Dodo Payments...</span>
+                    </div>
+                  ) : previewError ? (
+                    <div role="alert" className="space-y-2.5">
+                      <div className="flex items-start gap-2 text-[12.5px] leading-relaxed text-[var(--color-danger)]">
+                        <AlertCircle
+                          aria-hidden="true"
+                          className="mt-0.5 h-4 w-4 shrink-0"
+                          strokeWidth={2}
+                        />
+                        <span>{previewError.message}</span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setPreviewRetryTick((t) => t + 1)}
+                          className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--color-border)] bg-[var(--color-surface-elevated)] px-2.5 py-1 text-[12px] font-medium text-[var(--color-text-primary)] hover:border-[var(--color-accent)]"
+                        >
+                          <RefreshCw className="h-3 w-3" />
+                          <span>Retry preview</span>
+                        </button>
+                        {(previewError.code === 'SUBSCRIPTION_CANCEL_SCHEDULED' ||
+                          previewError.code === 'SUBSCRIPTION_REQUIRES_BILLING_ACTION') &&
+                          onManageBilling && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setPendingAction(null);
+                                onManageBilling();
+                              }}
+                              className="cursor-pointer rounded-lg border border-[var(--color-border)] bg-[var(--color-surface-elevated)] px-2.5 py-1 text-[12px] font-medium text-[var(--color-accent)] hover:border-[var(--color-accent)]"
+                            >
+                              Open billing portal
+                            </button>
+                          )}
+                      </div>
                     </div>
                   ) : preview?.previewAvailable && preview.immediateCharge ? (
-                    <div className="flex items-center justify-between gap-3">
-                      <span className="text-[var(--color-text-muted)]">
-                        {preview.isUpgrade
-                          ? 'Prorated amount due today'
-                          : 'Immediate proration'}
-                      </span>
-                      <span className="font-semibold text-[var(--color-text-primary)] tabular-nums">
-                        {formatCurrencyMinor(
-                          preview.immediateCharge.totalAmountMinor,
-                          preview.immediateCharge.currency
+                    <div className="space-y-2.5">
+                      {previewUpdateNotice && (
+                        <div
+                          role="alert"
+                          className="flex items-start gap-2 rounded-lg border border-[var(--color-danger-border)] bg-[var(--color-danger-bg)] p-2.5 text-[12px] leading-relaxed text-[var(--color-danger)]"
+                        >
+                          <AlertCircle
+                            aria-hidden="true"
+                            className="mt-0.5 h-3.5 w-3.5 shrink-0"
+                            strokeWidth={2}
+                          />
+                          <span>{previewUpdateNotice}</span>
+                        </div>
+                      )}
+
+                      {/* Provider line items: unused plan credit & new plan charge */}
+                      {preview.immediateCharge.lineItems.length > 0 ? (
+                        preview.immediateCharge.lineItems.map((item, idx) => {
+                          const label =
+                            item.name ||
+                            item.description ||
+                            (item.category === 'unused_credit'
+                              ? 'Previous plan unused-time credit'
+                              : item.category === 'new_plan_charge'
+                                ? `${preview.targetPlan} (${preview.billingCycle === 'yearly' ? 'Yearly' : 'Monthly'})`
+                                : 'Proration adjustment');
+                          const lineMinor = item.subtotalMinor ?? item.totalAmountMinor;
+                          return (
+                            <div
+                              key={item.id ?? `${item.type}-${idx}`}
+                              className="flex items-center justify-between gap-3 text-[12.5px]"
+                            >
+                              <span className="text-[var(--color-text-muted)]">
+                                {label}
+                              </span>
+                              <span
+                                className={`tabular-nums font-medium ${
+                                  lineMinor < 0
+                                    ? 'text-[var(--color-accent)]'
+                                    : 'text-[var(--color-text-secondary)]'
+                                }`}
+                              >
+                                {formatMinorCurrency(lineMinor, item.currency)}
+                              </span>
+                            </div>
+                          );
+                        })
+                      ) : (
+                        <>
+                          {preview.immediateCharge.unusedPlanCreditMinor !== null && (
+                            <div className="flex items-center justify-between gap-3 text-[12.5px]">
+                              <span className="text-[var(--color-text-muted)]">
+                                Previous plan unused-time credit
+                              </span>
+                              <span className="font-medium text-[var(--color-accent)] tabular-nums">
+                                {formatMinorCurrency(
+                                  preview.immediateCharge.unusedPlanCreditMinor,
+                                  preview.immediateCharge.currency
+                                )}
+                              </span>
+                            </div>
+                          )}
+                          {preview.immediateCharge.newPlanChargeMinor !== null && (
+                            <div className="flex items-center justify-between gap-3 text-[12.5px]">
+                              <span className="text-[var(--color-text-muted)]">
+                                New plan cycle charge
+                              </span>
+                              <span className="font-medium text-[var(--color-text-secondary)] tabular-nums">
+                                {formatMinorCurrency(
+                                  preview.immediateCharge.newPlanChargeMinor,
+                                  preview.immediateCharge.currency
+                                )}
+                              </span>
+                            </div>
+                          )}
+                        </>
+                      )}
+
+                      {preview.immediateCharge.taxMinor !== null && (
+                        <div className="flex items-center justify-between gap-3 text-[12.5px]">
+                          <span className="text-[var(--color-text-muted)]">
+                            Applicable taxes
+                          </span>
+                          <span className="font-medium text-[var(--color-text-secondary)] tabular-nums">
+                            {formatMinorCurrency(
+                              preview.immediateCharge.taxMinor,
+                              preview.immediateCharge.currency
+                            )}
+                          </span>
+                        </div>
+                      )}
+
+                      {preview.immediateCharge.customerCreditsMinor !== null &&
+                        preview.immediateCharge.customerCreditsMinor !== 0 && (
+                          <div className="flex items-center justify-between gap-3 text-[12.5px]">
+                            <span className="text-[var(--color-text-muted)]">
+                              Provider billing credit
+                            </span>
+                            <span className="font-medium text-[var(--color-accent)] tabular-nums">
+                              {formatMinorCurrency(
+                                preview.immediateCharge.customerCreditsMinor,
+                                preview.immediateCharge.customerCreditsCurrency ??
+                                  preview.immediateCharge.currency
+                              )}
+                            </span>
+                          </div>
                         )}
-                      </span>
+
+                      <div className="flex items-baseline justify-between gap-3 border-t border-[var(--color-divider)] pt-2.5">
+                        <span className="font-semibold text-[var(--color-text-primary)]">
+                          {preview.immediateCharge.totalAmountMinor > 0
+                            ? 'Amount due today'
+                            : preview.immediateCharge.totalAmountMinor < 0
+                              ? 'Immediate billing credit'
+                              : 'Amount due today'}
+                        </span>
+                        <span className="text-[16px] font-semibold text-[var(--color-text-primary)] tabular-nums">
+                          {formatMinorCurrency(
+                            preview.immediateCharge.totalAmountMinor,
+                            preview.immediateCharge.currency
+                          )}
+                        </span>
+                      </div>
+
+                      {preview.immediateCharge.settlementAmountMinor !== null &&
+                        preview.immediateCharge.settlementCurrency &&
+                        preview.immediateCharge.settlementCurrency.toUpperCase() !==
+                          preview.immediateCharge.currency.toUpperCase() && (
+                          <div className="flex items-center justify-between gap-3 text-[11.5px] text-[var(--color-text-muted)]">
+                            <span>Provider settlement equivalent</span>
+                            <span className="tabular-nums">
+                              {formatMinorCurrency(
+                                preview.immediateCharge.settlementAmountMinor,
+                                preview.immediateCharge.settlementCurrency
+                              )}
+                            </span>
+                          </div>
+                        )}
+
+                      {/* Next renewal amount and date */}
+                      <div className="space-y-1.5 border-t border-[var(--color-divider)] pt-2.5 text-[12.5px]">
+                        <div className="flex items-center justify-between gap-3">
+                          <span className="text-[var(--color-text-muted)]">
+                            Next renewal
+                          </span>
+                          <span className="font-medium text-[var(--color-text-secondary)] tabular-nums">
+                            {preview.futurePayments.nextRenewalAmountMinor !== null
+                              ? formatMinorCurrency(
+                                  preview.futurePayments.nextRenewalAmountMinor,
+                                  preview.futurePayments.currency ??
+                                    preview.immediateCharge.currency
+                                )
+                              : pendingAction.cycle === 'yearly'
+                                ? `${pendingAction.plan.yearlyAnnualTotal} / year`
+                                : `${pendingAction.plan.monthlyPrice} / month`}
+                            {preview.futurePayments.nextBillingDate
+                              ? ` · ${formatRenewalDate(preview.futurePayments.nextBillingDate) ?? ''}`
+                              : ''}
+                          </span>
+                        </div>
+                        <p className="text-[11.5px] leading-relaxed text-[var(--color-text-muted)]">
+                          {preview.policyNote}
+                        </p>
+                      </div>
                     </div>
-                  ) : (
-                    <p className="text-[12.5px] text-[var(--color-text-muted)]">
-                      {activePaidPlanId &&
-                      PLAN_RANK[pendingAction.plan.id] > PLAN_RANK[activePaidPlanId]
-                        ? 'Your subscription updates only after the prorated payment succeeds on Dodo Payments.'
-                        : 'Your plan switches immediately and keeps your current billing cycle.'}
-                    </p>
-                  )}
+                  ) : null}
                 </div>
               )}
             </div>
@@ -1105,9 +1345,9 @@ export const PricingSection: React.FC<PricingSectionProps> = ({
                 strokeWidth={2}
               />
               <p>
-                Base prices are in USD. Dodo Payments may show your local
-                currency and applicable taxes (such as GST or VAT) on the
-                secure checkout page before you confirm payment.
+                {pendingAction.mode === 'plan_change'
+                  ? 'Final amount will be collected on the Dodo hosted checkout page.'
+                  : 'Plans are priced in USD. Dodo Payments may convert to your local currency and apply required taxes (such as GST or VAT) on the hosted checkout page.'}
               </p>
             </div>
 
@@ -1123,15 +1363,23 @@ export const PricingSection: React.FC<PricingSectionProps> = ({
               <MavlyButton
                 variant="primary"
                 size="md"
-                disabled={submitting}
+                disabled={
+                  submitting ||
+                  (pendingAction.mode === 'plan_change' &&
+                    (previewLoading ||
+                      Boolean(previewError) ||
+                      !preview?.previewAvailable))
+                }
                 onClick={() => void handleConfirmAction()}
               >
                 <span>
                   {submitting
                     ? 'Continuing...'
-                    : pendingAction.mode === 'plan_change'
-                      ? 'Confirm & Continue'
-                      : 'Confirm & Continue to Dodo'}
+                    : previewUpdateNotice
+                      ? 'Confirm Updated Total'
+                      : pendingAction.mode === 'plan_change'
+                        ? 'Confirm & Continue'
+                        : 'Confirm & Continue to Dodo'}
                 </span>
                 {submitting ? (
                   <Loader2 className="h-4 w-4 animate-spin" strokeWidth={2} />

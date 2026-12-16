@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { Decimal } from 'decimal.js';
 import { Router, type Request, type Response } from 'express';
 import type { ServerConfig } from '../config.ts';
 import {
@@ -8,7 +9,13 @@ import {
 } from '../config.ts';
 import { verifySupabaseRequestUser } from '../supabaseAdmin.ts';
 import { getSupabaseAdminClient } from '../supabaseAdmin.ts';
-import { DodoClient, DodoApiError, DodoNotConfiguredError } from '../payments/dodoClient.ts';
+import {
+  DodoClient,
+  DodoApiError,
+  DodoNotConfiguredError,
+  type DodoChangePlanPreview,
+  type DodoSubscription,
+} from '../payments/dodoClient.ts';
 import { BillingService } from '../payments/billingService.ts';
 import { getCreditEngine } from '../credits/creditEngine.ts';
 import { verifyDodoWebhookRequest } from '../payments/dodoWebhooks.ts';
@@ -25,6 +32,9 @@ import {
   getPublicPlanCatalog,
   isMavlyBillingCycle,
   isMavlyPlanId,
+  mapDodoSubscriptionStatus,
+  resolvePlanChangePolicy,
+  type DodoProrationBillingMode,
   type MavlyBillingCycle,
   type MavlyPlanId,
 } from '../payments/plans.ts';
@@ -134,6 +144,383 @@ function billingReturnUrl(
   if (project) url.searchParams.set('project', project);
   if (checkoutRef) url.searchParams.set('checkoutRef', checkoutRef);
   return url.toString();
+}
+
+const PREVIEW_MAX_AGE_MS = 5 * 60 * 1000;
+
+function resolvePlanAndCycleFromProductId(
+  config: ServerConfig,
+  productId: string | null | undefined
+): { planId: MavlyPlanId; cycle: MavlyBillingCycle } | null {
+  if (!productId) return null;
+  for (const planId of Object.keys(MAVLY_PLANS) as MavlyPlanId[]) {
+    if (config.dodo.productIds[planId] === productId) {
+      return { planId, cycle: 'monthly' };
+    }
+    if (config.dodo.yearlyProductIds[planId] === productId) {
+      return { planId, cycle: 'yearly' };
+    }
+  }
+  return null;
+}
+
+function mapDodoPlanChangeError(err: unknown): {
+  status: number;
+  code: string;
+  message: string;
+} {
+  if (err instanceof DodoNotConfiguredError) {
+    return {
+      status: 503,
+      code: 'BILLING_NOT_CONFIGURED',
+      message: err.message,
+    };
+  }
+  if (err instanceof DodoApiError) {
+    const lower = err.message.toLowerCase();
+    if (err.status === 402) {
+      return {
+        status: 402,
+        code: 'PLAN_CHANGE_PAYMENT_FAILED',
+        message:
+          err.message ||
+          'Payment could not be completed. Your current plan was kept.',
+      };
+    }
+    if (err.status === 404) {
+      return {
+        status: 404,
+        code: 'SUBSCRIPTION_NOT_FOUND',
+        message: 'Your active subscription could not be found with the payment provider.',
+      };
+    }
+    if (err.status === 409) {
+      return {
+        status: 409,
+        code: 'SUBSCRIPTION_STATE_CONFLICT',
+        message:
+          err.message ||
+          'Your subscription state does not allow a plan change right now.',
+      };
+    }
+    if (err.status === 429) {
+      return {
+        status: 503,
+        code: 'PROVIDER_RATE_LIMITED',
+        message: 'Dodo Payments is temporarily busy. Please try again in a moment.',
+      };
+    }
+    if (err.status === 400 || err.status === 422) {
+      if (
+        lower.includes('payment_link') ||
+        lower.includes('payment link') ||
+        lower.includes('capability')
+      ) {
+        return {
+          status: 422,
+          code: 'PAYMENT_LINK_CAPABILITY_DISABLED',
+          message:
+            'Plan change payment links are not enabled on the Dodo Payments account.',
+        };
+      }
+      if (lower.includes('currency')) {
+        return {
+          status: 422,
+          code: 'UNSUPPORTED_BILLING_CURRENCY',
+          message:
+            err.message ||
+            'The selected billing currency is not supported for this subscription.',
+        };
+      }
+      return {
+        status: 422,
+        code: 'DODO_PLAN_CHANGE_INVALID',
+        message:
+          err.message ||
+          'Dodo Payments rejected the plan change parameters for this subscription.',
+      };
+    }
+    return {
+      status: 502,
+      code: 'DODO_PROVIDER_UNAVAILABLE',
+      message:
+        'Dodo Payments could not calculate or apply the plan change right now. Please try again.',
+    };
+  }
+  return {
+    status: 502,
+    code: 'CHANGE_PLAN_FAILED',
+    message: 'The plan change could not be processed right now. Please try again.',
+  };
+}
+
+interface VerifiedSubscriptionContext {
+  subscriptionId: string;
+  remoteSub: DodoSubscription;
+  currentPlan: MavlyPlanId | null;
+  currentPlanLabel: string;
+  currentCycle: MavlyBillingCycle;
+}
+
+async function verifyLiveSubscriptionForPlanChange(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  db: any,
+  dodo: DodoClient,
+  config: ServerConfig,
+  userId: string
+): Promise<
+  | { ok: true; context: VerifiedSubscriptionContext }
+  | { ok: false; status: number; code: string; message: string }
+> {
+  const [{ data: subRows }, { data: entRow }] = await Promise.all([
+    db
+      .from('mavly_subscriptions')
+      .select('provider_subscription_id, status, plan, billing_cycle')
+      .eq('user_id', userId)
+      .in('status', ['active', 'trialing'])
+      .order('created_at', { ascending: false })
+      .limit(1),
+    db
+      .from('mavly_billing_entitlements')
+      .select('provider_subscription_id, status, plan, billing_cycle')
+      .eq('mavly_user_id', userId)
+      .maybeSingle(),
+  ]);
+
+  const row = (Array.isArray(subRows) && subRows[0]
+    ? subRows[0]
+    : entRow &&
+        typeof entRow === 'object' &&
+        ((entRow as Record<string, unknown>).status === 'active' ||
+          (entRow as Record<string, unknown>).status === 'trialing')
+      ? entRow
+      : null) as Record<string, unknown> | null;
+
+  const subscriptionId = row ? String(row.provider_subscription_id ?? '').trim() : '';
+  if (!subscriptionId) {
+    return {
+      ok: false,
+      status: 409,
+      code: 'NO_ACTIVE_SUBSCRIPTION',
+      message: 'A plan change requires an active subscription.',
+    };
+  }
+
+  let remoteSub: DodoSubscription;
+  try {
+    remoteSub = await dodo.getSubscription(subscriptionId);
+  } catch (err) {
+    const mapped = mapDodoPlanChangeError(err);
+    return { ok: false, ...mapped };
+  }
+
+  const mappedStatus =
+    mapDodoSubscriptionStatus(remoteSub.status) ??
+    String(remoteSub.status ?? '').trim().toLowerCase();
+
+  if (mappedStatus === 'cancelled' || mappedStatus === 'expired') {
+    return {
+      ok: false,
+      status: 409,
+      code: 'SUBSCRIPTION_NOT_ACTIVE',
+      message:
+        'Your subscription is no longer active. Please start a new subscription instead.',
+    };
+  }
+
+  if (
+    mappedStatus === 'paused' ||
+    mappedStatus === 'unpaid' ||
+    mappedStatus === 'past_due'
+  ) {
+    return {
+      ok: false,
+      status: 409,
+      code: 'SUBSCRIPTION_REQUIRES_BILLING_ACTION',
+      message:
+        'Your subscription requires billing attention before changing plans. Please update your payment method in the billing portal.',
+    };
+  }
+
+  if (remoteSub.cancel_at_next_billing_date === true) {
+    return {
+      ok: false,
+      status: 409,
+      code: 'SUBSCRIPTION_CANCEL_SCHEDULED',
+      message:
+        'Your subscription is scheduled to cancel at the end of the current period. Resume it in the billing portal before switching plans.',
+    };
+  }
+
+  const fromProduct = resolvePlanAndCycleFromProductId(
+    config,
+    remoteSub.product_id
+  );
+  const storedPlanRaw = String(row?.plan ?? '').trim().toLowerCase();
+  const storedPlan = isMavlyPlanId(storedPlanRaw) ? storedPlanRaw : null;
+  const currentPlan = fromProduct?.planId ?? storedPlan;
+  const currentCycle: MavlyBillingCycle =
+    fromProduct?.cycle ??
+    (String(row?.billing_cycle ?? '').trim().toLowerCase() === 'yearly'
+      ? 'yearly'
+      : 'monthly');
+
+  return {
+    ok: true,
+    context: {
+      subscriptionId,
+      remoteSub,
+      currentPlan,
+      currentPlanLabel: currentPlan
+        ? MAVLY_PLANS[currentPlan].recordName
+        : String(row?.plan ?? 'Current Plan'),
+      currentCycle,
+    },
+  };
+}
+
+function buildPlanChangePreviewPayload(input: {
+  context: VerifiedSubscriptionContext;
+  targetPlan: MavlyPlanId;
+  targetCycle: MavlyBillingCycle;
+  targetProductId: string;
+  prorationBillingMode: DodoProrationBillingMode;
+  isUpgrade: boolean;
+  preview: DodoChangePlanPreview;
+  previewedAt?: string;
+}) {
+  const previewedAt = input.previewedAt ?? new Date().toISOString();
+  const expiresAt = new Date(
+    Date.parse(previewedAt) + PREVIEW_MAX_AGE_MS
+  ).toISOString();
+  const summary = input.preview.immediate_charge.summary;
+  const totalAmountMinor = summary.total_amount;
+  const taxMinor = summary.tax;
+  const subtotalAmountMinor =
+    taxMinor !== null
+      ? Math.round(new Decimal(totalAmountMinor).minus(taxMinor).toNumber())
+      : totalAmountMinor;
+
+  const lineItems = input.preview.immediate_charge.line_items.map((item) => {
+    const preTax = item.subtotal ?? item.total_amount;
+    const category: 'unused_credit' | 'new_plan_charge' | 'adjustment' =
+      (item.proration_factor !== null && item.proration_factor < 0) ||
+      preTax < 0 ||
+      item.total_amount < 0
+        ? 'unused_credit'
+        : item.type === 'subscription' && preTax > 0
+          ? 'new_plan_charge'
+          : 'adjustment';
+
+    return {
+      id: item.id,
+      type: item.type,
+      name: item.name,
+      description: item.description,
+      productId: item.product_id,
+      currency: item.currency,
+      unitPriceMinor: item.unit_price,
+      quantity: item.quantity,
+      prorationFactor: item.proration_factor,
+      taxMinor: item.tax,
+      taxRate: item.tax_rate,
+      subtotalMinor: item.subtotal,
+      totalAmountMinor: item.total_amount,
+      category,
+    };
+  });
+
+  const creditItems = lineItems.filter((item) => item.category === 'unused_credit');
+  const chargeItems = lineItems.filter((item) => item.category === 'new_plan_charge');
+
+  let unusedPlanCreditMinor: number | null = null;
+  if (creditItems.length > 0) {
+    let acc = new Decimal(0);
+    for (const item of creditItems) {
+      acc = acc.plus(item.subtotalMinor ?? item.totalAmountMinor);
+    }
+    unusedPlanCreditMinor = Math.round(acc.toNumber());
+  }
+
+  let newPlanChargeMinor: number | null = null;
+  if (chargeItems.length > 0) {
+    let acc = new Decimal(0);
+    for (const item of chargeItems) {
+      acc = acc.plus(item.subtotalMinor ?? item.totalAmountMinor);
+    }
+    newPlanChargeMinor = Math.round(acc.toNumber());
+  }
+
+  const nextFuture = input.preview.future_payments[0] ?? null;
+  const nextPlanRecurring = input.preview.new_plan?.recurring_pre_tax_amount ?? null;
+  const nextBillingDate =
+    nextFuture?.billing_date ?? input.preview.new_plan?.next_billing_date ?? null;
+  const nextRenewalAmountMinor = nextFuture?.amount ?? nextPlanRecurring;
+  const nextRenewalCurrency =
+    nextFuture?.currency ?? input.preview.new_plan?.currency ?? summary.currency;
+
+  const currentMinor = input.context.currentPlan
+    ? authoritativeAmountMinor(input.context.currentPlan, input.context.currentCycle)
+    : 0;
+  const targetMinor = authoritativeAmountMinor(input.targetPlan, input.targetCycle);
+
+  return {
+    previewId: crypto.randomUUID(),
+    previewedAt,
+    expiresAt,
+    currentPlan: input.context.currentPlanLabel,
+    currentPlanId: input.context.currentPlan,
+    currentCycle: input.context.currentCycle,
+    targetPlan: MAVLY_PLANS[input.targetPlan].recordName,
+    targetPlanId: input.targetPlan,
+    billingCycle: input.targetCycle,
+    targetProductId: input.targetProductId,
+    isUpgrade: input.isUpgrade,
+    prorationBillingMode: input.prorationBillingMode,
+    policyNote:
+      input.prorationBillingMode === 'prorated_immediately'
+        ? 'Credits unused time from your current cycle toward a full new cycle starting today.'
+        : 'Applies immediately while preserving your existing renewal date.',
+    currentAmountMinor: currentMinor,
+    targetAmountMinor: targetMinor,
+    recurringPlanPrice: {
+      amountMinor: targetMinor,
+      currency: 'USD' as const,
+      interval: input.targetCycle,
+      providerRecurringAmountMinor: nextPlanRecurring,
+      providerRecurringCurrency: input.preview.new_plan?.currency ?? null,
+    },
+    currentCredits: input.context.currentPlan
+      ? MAVLY_PLANS[input.context.currentPlan].monthlyCredits
+      : 0,
+    targetCredits: MAVLY_PLANS[input.targetPlan].monthlyCredits,
+    previewAvailable: true,
+    immediateCharge: {
+      totalAmountMinor,
+      currency: summary.currency,
+      subtotalAmountMinor,
+      taxMinor,
+      settlementAmountMinor: summary.settlement_amount,
+      settlementCurrency: summary.settlement_currency,
+      settlementTaxMinor: summary.settlement_tax,
+      customerCreditsMinor: summary.customer_credits,
+      customerCreditsCurrency: summary.customer_credits_currency,
+      unusedPlanCreditMinor,
+      newPlanChargeMinor,
+      lineItems,
+    },
+    futurePayments: {
+      nextBillingDate,
+      nextRenewalAmountMinor,
+      currency: nextRenewalCurrency,
+      items: input.preview.future_payments.map((fp) => ({
+        billingDate: fp.billing_date,
+        amountMinor: fp.amount,
+        currency: fp.currency,
+        taxMinor: fp.tax,
+      })),
+    },
+  };
 }
 
 export function createBillingRouter(config: ServerConfig): Router {
@@ -288,11 +675,21 @@ export function createBillingRouter(config: ServerConfig): Router {
         }
         if (subscriptionId && isMavlyPlanId(plan)) {
           try {
-            const currentCycle: MavlyBillingCycle =
-              existingCycle === 'yearly' ? 'yearly' : 'monthly';
+            const dodo = new DodoClient(config.dodo);
+            const verified = await verifyLiveSubscriptionForPlanChange(
+              db,
+              dodo,
+              config,
+              auth.user.id
+            );
+            if (!verified.ok) {
+              sendError(res, verified.status, verified.code, verified.message);
+              return;
+            }
+            const { context } = verified;
             const targetCycle: MavlyBillingCycle = isMavlyBillingCycle(body.cycle)
               ? body.cycle
-              : currentCycle;
+              : context.currentCycle;
             const cycleProductId = productIdForCycle(config.dodo, plan, targetCycle);
             if (!cycleProductId || isDuplicatePlanProductId(config.dodo, plan, targetCycle)) {
               sendError(
@@ -303,33 +700,31 @@ export function createBillingRouter(config: ServerConfig): Router {
               );
               return;
             }
-            const currentMinor = isMavlyPlanId(existingPlan)
-              ? authoritativeAmountMinor(existingPlan, currentCycle)
-              : 0;
+            const policy = resolvePlanChangePolicy({
+              currentPlan: context.currentPlan,
+              currentCycle: context.currentCycle,
+              targetPlan: plan,
+              targetCycle,
+            });
             const nextMinor = authoritativeAmountMinor(plan, targetCycle);
-            const isUpgrade = nextMinor >= currentMinor;
-            const prorationBillingMode = isUpgrade
-              ? 'prorated_immediately'
-              : 'prorated_immediately_keep_cycle';
             const attemptId = makeAttemptId(body.attemptId);
             const returnUrl = billingReturnUrl(config, body, {
               attemptId,
               kind: 'plan_change',
             });
-            const dodo = new DodoClient(config.dodo);
             const changeResult = await dodo.changePlan({
-              subscriptionId,
+              subscriptionId: context.subscriptionId,
               productId: cycleProductId,
-              prorationBillingMode,
-              onPaymentFailure: 'prevent_change',
-              collectViaPaymentLink: isUpgrade,
-              cancelOlderPaymentLink: isUpgrade,
-              effectiveAt: 'immediately',
+              prorationBillingMode: policy.prorationBillingMode,
+              onPaymentFailure: policy.onPaymentFailure,
+              collectViaPaymentLink: policy.collectViaPaymentLink,
+              cancelOlderPaymentLink: policy.collectViaPaymentLink,
+              effectiveAt: policy.effectiveAt,
               returnUrl,
               idempotencyKey: makeIdempotencyKey('mavly_change_plan', [
                 auth.user.id,
                 attemptId,
-                subscriptionId,
+                context.subscriptionId,
                 plan,
                 targetCycle,
               ]),
@@ -351,7 +746,7 @@ export function createBillingRouter(config: ServerConfig): Router {
                   p_checkout_kind: 'plan_change',
                   p_product_id: cycleProductId,
                   p_checkout_url: changeResult.payment_link,
-                  p_target_subscription_id: subscriptionId,
+                  p_target_subscription_id: context.subscriptionId,
                   p_expires_at: changeResult.expires_on,
                 });
               } catch {
@@ -376,10 +771,10 @@ export function createBillingRouter(config: ServerConfig): Router {
             }
 
             const remote = await billing
-              .reconcileSubscription(db, subscriptionId, auth.user.id)
+              .reconcileSubscription(db, context.subscriptionId, auth.user.id)
               .catch((reconcileErr) => {
                 console.warn('[billing] checkout plan-switch reconcile failed', {
-                  subscriptionId,
+                  subscriptionId: context.subscriptionId,
                   error:
                     reconcileErr instanceof Error
                       ? reconcileErr.message
@@ -410,24 +805,13 @@ export function createBillingRouter(config: ServerConfig): Router {
             });
             return;
           } catch (err) {
-            if (err instanceof DodoApiError && (err.status === 402 || err.status === 400)) {
-              sendError(
-                res,
-                402,
-                'PLAN_CHANGE_PAYMENT_FAILED',
-                err.message || 'Payment could not be completed. Your current plan was kept.'
-              );
-              return;
-            }
+            const mapped = mapDodoPlanChangeError(err);
             console.error('[billing] checkout plan switch failed', {
+              status: mapped.status,
+              code: mapped.code,
               error: err instanceof Error ? err.message : String(err),
             });
-            sendError(
-              res,
-              502,
-              'CHANGE_PLAN_FAILED',
-              'Your existing subscription could not be switched right now. Please try again.'
-            );
+            sendError(res, mapped.status, mapped.code, mapped.message);
             return;
           }
         }
@@ -994,112 +1378,90 @@ export function createBillingRouter(config: ServerConfig): Router {
       sendError(res, 400, 'INVALID_PLAN', 'Choose a valid Mavly plan.');
       return;
     }
+    if (body.cycle !== undefined && !isMavlyBillingCycle(body.cycle)) {
+      sendError(res, 400, 'INVALID_BILLING_CYCLE', 'Choose monthly or yearly billing.');
+      return;
+    }
 
     const { client: adminClient } = getSupabaseAdminClient(config);
     const db = adminClient ?? auth.client;
+    const dodo = new DodoClient(config.dodo);
 
-    const { data: subRow } = await db
-      .from('mavly_subscriptions')
-      .select('provider_subscription_id, status, plan, billing_cycle')
-      .eq('user_id', auth.user.id)
-      .in('status', ['active', 'trialing'])
-      .order('created_at', { ascending: false })
-      .limit(1);
+    const verified = await verifyLiveSubscriptionForPlanChange(
+      db,
+      dodo,
+      config,
+      auth.user.id
+    );
+    if (!verified.ok) {
+      sendError(res, verified.status, verified.code, verified.message);
+      return;
+    }
 
-    const row = (Array.isArray(subRow) ? subRow[0] : null) as Record<
-      string,
-      unknown
-    > | null;
-    const subscriptionId = row ? String(row.provider_subscription_id ?? '') : '';
+    const { context } = verified;
+    const targetCycle: MavlyBillingCycle = isMavlyBillingCycle(body.cycle)
+      ? body.cycle
+      : context.currentCycle;
 
-    if (!subscriptionId) {
+    if (context.currentPlan === plan && context.currentCycle === targetCycle) {
       sendError(
         res,
         409,
-        'NO_ACTIVE_SUBSCRIPTION',
-        'A plan change requires an active subscription.'
+        'PLAN_UNCHANGED',
+        'You are already on this plan and billing cycle.'
       );
       return;
     }
 
-    const currentPlan = String(row?.plan ?? '').toLowerCase();
-    if (currentPlan === plan) {
-      sendError(res, 409, 'PLAN_UNCHANGED', 'You are already on this plan.');
-      return;
-    }
-
-    const currentCycle: MavlyBillingCycle =
-      String(row?.billing_cycle ?? '').toLowerCase() === 'yearly'
-        ? 'yearly'
-        : 'monthly';
-    const cycleProductId = productIdForCycle(config.dodo, plan, currentCycle);
-    if (!cycleProductId || isDuplicatePlanProductId(config.dodo, plan, currentCycle)) {
+    const cycleProductId = productIdForCycle(config.dodo, plan, targetCycle);
+    if (!cycleProductId || isDuplicatePlanProductId(config.dodo, plan, targetCycle)) {
       sendError(
         res,
         503,
         'PLAN_UNAVAILABLE',
-        `${MAVLY_PLANS[plan].name} is not available for ${currentCycle} billing right now.`
+        `${MAVLY_PLANS[plan].name} is not available for ${targetCycle} billing right now.`
       );
       return;
     }
 
-    const currentMinor = isMavlyPlanId(currentPlan)
-      ? authoritativeAmountMinor(currentPlan, currentCycle)
-      : 0;
-    const nextMinor = authoritativeAmountMinor(plan, currentCycle);
-    const isUpgrade = nextMinor >= currentMinor;
-    const prorationBillingMode = isUpgrade
-      ? 'prorated_immediately'
-      : 'prorated_immediately_keep_cycle';
-
-    const dodo = new DodoClient(config.dodo);
-    let immediateCharge: {
-      totalAmountMinor: number;
-      currency: string;
-      taxMinor: number | null;
-      settlementAmountMinor: number | null;
-      settlementCurrency: string | null;
-    } | null = null;
-    let previewAvailable = false;
+    const policy = resolvePlanChangePolicy({
+      currentPlan: context.currentPlan,
+      currentCycle: context.currentCycle,
+      targetPlan: plan,
+      targetCycle,
+    });
 
     try {
       const preview = await dodo.previewChangePlan({
-        subscriptionId,
+        subscriptionId: context.subscriptionId,
         productId: cycleProductId,
-        prorationBillingMode,
+        prorationBillingMode: policy.prorationBillingMode,
       });
-      previewAvailable = true;
-      immediateCharge = {
-        totalAmountMinor: preview.immediate_charge.summary.total_amount,
-        currency: preview.immediate_charge.summary.currency,
-        taxMinor: preview.immediate_charge.summary.tax,
-        settlementAmountMinor: preview.immediate_charge.summary.settlement_amount,
-        settlementCurrency: preview.immediate_charge.summary.settlement_currency,
-      };
+
+      const payload = buildPlanChangePreviewPayload({
+        context,
+        targetPlan: plan,
+        targetCycle,
+        targetProductId: cycleProductId,
+        prorationBillingMode: policy.prorationBillingMode,
+        isUpgrade: policy.isUpgrade,
+        preview,
+      });
+
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        errors: null,
+        data: payload,
+      });
     } catch (err) {
-      console.warn('[billing] change-plan preview unavailable', {
+      const mapped = mapDodoPlanChangeError(err);
+      console.warn('[billing] change-plan preview failed', {
+        status: mapped.status,
+        code: mapped.code,
         error: err instanceof Error ? err.message : String(err),
       });
+      sendError(res, mapped.status, mapped.code, mapped.message);
     }
-
-    res.setHeader('Cache-Control', 'no-store');
-    res.json({
-      errors: null,
-      data: {
-        currentPlan: isMavlyPlanId(currentPlan) ? MAVLY_PLANS[currentPlan].recordName : row?.plan,
-        targetPlan: MAVLY_PLANS[plan].recordName,
-        targetPlanId: plan,
-        billingCycle: currentCycle,
-        isUpgrade,
-        prorationBillingMode,
-        currentAmountMinor: currentMinor,
-        targetAmountMinor: nextMinor,
-        currentCredits: isMavlyPlanId(currentPlan) ? MAVLY_PLANS[currentPlan].monthlyCredits : 0,
-        targetCredits: MAVLY_PLANS[plan].monthlyCredits,
-        previewAvailable,
-        immediateCharge,
-      },
-    });
   });
 
   router.post('/change-plan', async (req, res) => {
@@ -1128,65 +1490,59 @@ export function createBillingRouter(config: ServerConfig): Router {
       sendError(res, 400, 'INVALID_PLAN', 'Choose a valid Mavly plan.');
       return;
     }
+    if (body.cycle !== undefined && !isMavlyBillingCycle(body.cycle)) {
+      sendError(res, 400, 'INVALID_BILLING_CYCLE', 'Choose monthly or yearly billing.');
+      return;
+    }
 
     const { client: adminClient } = getSupabaseAdminClient(config);
     const db = adminClient ?? auth.client;
+    const dodo = new DodoClient(config.dodo);
 
-    const { data: subRow } = await db
-      .from('mavly_subscriptions')
-      .select('provider_subscription_id, status, plan, billing_cycle')
-      .eq('user_id', auth.user.id)
-      .in('status', ['active', 'trialing'])
-      .order('created_at', { ascending: false })
-      .limit(1);
+    const verified = await verifyLiveSubscriptionForPlanChange(
+      db,
+      dodo,
+      config,
+      auth.user.id
+    );
+    if (!verified.ok) {
+      sendError(res, verified.status, verified.code, verified.message);
+      return;
+    }
 
-    const row = (Array.isArray(subRow) ? subRow[0] : null) as Record<
-      string,
-      unknown
-    > | null;
-    const subscriptionId = row ? String(row.provider_subscription_id ?? '') : '';
+    const { context } = verified;
+    const targetCycle: MavlyBillingCycle = isMavlyBillingCycle(body.cycle)
+      ? body.cycle
+      : context.currentCycle;
 
-    if (!subscriptionId) {
+    if (context.currentPlan === plan && context.currentCycle === targetCycle) {
       sendError(
         res,
         409,
-        'NO_ACTIVE_SUBSCRIPTION',
-        'A plan change needs an active subscription. Start a new subscription instead.'
+        'PLAN_UNCHANGED',
+        'You are already on this plan and billing cycle.'
       );
       return;
     }
 
-    if (String(row?.plan ?? '').toLowerCase() === plan) {
-      sendError(res, 409, 'PLAN_UNCHANGED', 'You are already on this plan.');
-      return;
-    }
-
-    // A plan change stays on the customer's current billing cycle.
-    const currentCycle: MavlyBillingCycle =
-      String(row?.billing_cycle ?? '').toLowerCase() === 'yearly'
-        ? 'yearly'
-        : 'monthly';
-    const cycleProductId = productIdForCycle(config.dodo, plan, currentCycle);
-    if (!cycleProductId || isDuplicatePlanProductId(config.dodo, plan, currentCycle)) {
+    const cycleProductId = productIdForCycle(config.dodo, plan, targetCycle);
+    if (!cycleProductId || isDuplicatePlanProductId(config.dodo, plan, targetCycle)) {
       sendError(
         res,
         503,
         'PLAN_UNAVAILABLE',
-        `${MAVLY_PLANS[plan].name} is not available for ${currentCycle} billing right now.`
+        `${MAVLY_PLANS[plan].name} is not available for ${targetCycle} billing right now.`
       );
       return;
     }
 
-    // Proration is decided here, never by the client.
-    const currentPlan = String(row?.plan ?? '').toLowerCase();
-    const currentMinor = isMavlyPlanId(currentPlan)
-      ? authoritativeAmountMinor(currentPlan, currentCycle)
-      : 0;
-    const nextMinor = authoritativeAmountMinor(plan, currentCycle);
-    const isUpgrade = nextMinor >= currentMinor;
-    const prorationBillingMode = isUpgrade
-      ? 'prorated_immediately'
-      : 'prorated_immediately_keep_cycle';
+    // Proration policy is decided strictly server-side and shared between preview and execution.
+    const policy = resolvePlanChangePolicy({
+      currentPlan: context.currentPlan,
+      currentCycle: context.currentCycle,
+      targetPlan: plan,
+      targetCycle,
+    });
 
     const attemptId = makeAttemptId(body.attemptId);
     const returnUrl = billingReturnUrl(config, body, {
@@ -1195,24 +1551,98 @@ export function createBillingRouter(config: ServerConfig): Router {
     });
 
     try {
-      const dodo = new DodoClient(config.dodo);
-      const changeResult = await dodo.changePlan({
-        subscriptionId,
+      // Re-validate against live Dodo preview right before mutating so stale
+      // or changed proration totals require renewed customer confirmation.
+      const latestPreview = await dodo.previewChangePlan({
+        subscriptionId: context.subscriptionId,
         productId: cycleProductId,
-        prorationBillingMode,
-        onPaymentFailure: 'prevent_change',
-        collectViaPaymentLink: isUpgrade,
-        cancelOlderPaymentLink: isUpgrade,
-        effectiveAt: 'immediately',
+        prorationBillingMode: policy.prorationBillingMode,
+      });
+
+      const latestPreviewData = buildPlanChangePreviewPayload({
+        context,
+        targetPlan: plan,
+        targetCycle,
+        targetProductId: cycleProductId,
+        prorationBillingMode: policy.prorationBillingMode,
+        isUpgrade: policy.isUpgrade,
+        preview: latestPreview,
+      });
+
+      if (body.preview && typeof body.preview === 'object') {
+        const expected = body.preview as Record<string, unknown>;
+        const previewedAtMs =
+          typeof expected.previewedAt === 'string'
+            ? Date.parse(expected.previewedAt)
+            : Number.NaN;
+        const isExpired =
+          Number.isNaN(previewedAtMs) ||
+          Date.now() - previewedAtMs > PREVIEW_MAX_AGE_MS;
+
+        const expectedAmount =
+          typeof expected.totalAmountMinor === 'number' &&
+          Number.isFinite(expected.totalAmountMinor)
+            ? Math.round(expected.totalAmountMinor)
+            : null;
+        const expectedCurrency =
+          typeof expected.currency === 'string'
+            ? expected.currency.trim().toUpperCase()
+            : null;
+        const expectedMode =
+          typeof expected.prorationBillingMode === 'string'
+            ? expected.prorationBillingMode.trim()
+            : null;
+
+        const latestSummary = latestPreview.immediate_charge.summary;
+        const amountChanged =
+          expectedAmount !== null &&
+          expectedAmount !== latestSummary.total_amount;
+        const currencyChanged =
+          expectedCurrency !== null &&
+          expectedCurrency !== latestSummary.currency.toUpperCase();
+        const modeChanged =
+          expectedMode !== null &&
+          expectedMode !== policy.prorationBillingMode;
+
+        if (isExpired || amountChanged || currencyChanged || modeChanged) {
+          res.setHeader('Cache-Control', 'no-store');
+          res.status(409).json({
+            errors: {
+              errorCode: 'PREVIEW_PRICE_CHANGED',
+              errorMessage: isExpired
+                ? 'Your pricing preview expired. Review the updated charge before confirming.'
+                : 'The prorated charge updated since your preview. Review the updated amount before confirming.',
+            },
+            data: {
+              updatedPreview: latestPreviewData,
+            },
+          });
+          return;
+        }
+      }
+
+      const changeResult = await dodo.changePlan({
+        subscriptionId: context.subscriptionId,
+        productId: cycleProductId,
+        prorationBillingMode: policy.prorationBillingMode,
+        onPaymentFailure: policy.onPaymentFailure,
+        collectViaPaymentLink: policy.collectViaPaymentLink,
+        cancelOlderPaymentLink: policy.collectViaPaymentLink,
+        effectiveAt: policy.effectiveAt,
         returnUrl,
         idempotencyKey: makeIdempotencyKey('mavly_change_plan', [
           auth.user.id,
           attemptId,
-          subscriptionId,
+          context.subscriptionId,
           plan,
-          currentCycle,
+          targetCycle,
         ]),
       });
+
+      const recordedAmountMinor =
+        latestPreview.immediate_charge.summary.total_amount;
+      const recordedCurrency =
+        latestPreview.immediate_charge.summary.currency || 'USD';
 
       // When Dodo issues a payment link (e.g. 3DS/UPI/mandate or no card charge),
       // DO NOT switch the plan locally yet. Record the open attempt and hand
@@ -1226,14 +1656,14 @@ export function createBillingRouter(config: ServerConfig): Router {
             p_user_id: auth.user.id,
             p_user_email: auth.user.email,
             p_plan: MAVLY_PLANS[plan].recordName,
-            p_billing_cycle: currentCycle,
-            p_amount_minor: nextMinor,
-            p_currency: 'USD',
+            p_billing_cycle: targetCycle,
+            p_amount_minor: recordedAmountMinor,
+            p_currency: recordedCurrency,
             p_attempt_id: attemptId,
             p_checkout_kind: 'plan_change',
             p_product_id: cycleProductId,
             p_checkout_url: changeResult.payment_link,
-            p_target_subscription_id: subscriptionId,
+            p_target_subscription_id: context.subscriptionId,
             p_expires_at: changeResult.expires_on,
           })
           .then(async (resRpc) => {
@@ -1247,9 +1677,9 @@ export function createBillingRouter(config: ServerConfig): Router {
                 p_user_id: auth.user.id,
                 p_user_email: auth.user.email,
                 p_plan: MAVLY_PLANS[plan].recordName,
-                p_billing_cycle: currentCycle,
-                p_amount_minor: nextMinor,
-                p_currency: 'USD',
+                p_billing_cycle: targetCycle,
+                p_amount_minor: recordedAmountMinor,
+                p_currency: recordedCurrency,
               });
               if (v1.error) {
                 console.error('[billing] record_checkout_session failed', {
@@ -1268,9 +1698,10 @@ export function createBillingRouter(config: ServerConfig): Router {
             paymentId: changeResult.payment_id,
             expiresOn: changeResult.expires_on,
             attemptId,
-            subscriptionId,
+            subscriptionId: context.subscriptionId,
             targetPlan: MAVLY_PLANS[plan].recordName,
-            billingCycle: currentCycle,
+            billingCycle: targetCycle,
+            immediateCharge: latestPreviewData.immediateCharge,
           },
         });
         return;
@@ -1278,13 +1709,28 @@ export function createBillingRouter(config: ServerConfig): Router {
 
       // Immediate charge or no-bill downgrade: reconcile from Dodo and confirm
       // the remote subscription actually transitioned to the requested product.
-      const remote = await billing.reconcileSubscription(
-        db,
-        subscriptionId,
-        auth.user.id
-      );
+      const remote = await billing
+        .reconcileSubscription(db, context.subscriptionId, auth.user.id)
+        .catch((reconcileErr) => {
+          console.warn('[billing] change-plan reconcile failed', {
+            subscriptionId: context.subscriptionId,
+            error:
+              reconcileErr instanceof Error
+                ? reconcileErr.message
+                : String(reconcileErr),
+          });
+          return null;
+        });
 
-      if (remote && remote.product_id && remote.product_id !== cycleProductId) {
+      const verifiedRemote =
+        remote ??
+        (await dodo.getSubscription(context.subscriptionId).catch(() => null));
+
+      if (
+        verifiedRemote &&
+        verifiedRemote.product_id &&
+        verifiedRemote.product_id !== cycleProductId
+      ) {
         sendError(
           res,
           402,
@@ -1305,27 +1751,17 @@ export function createBillingRouter(config: ServerConfig): Router {
           status: entitlement.status,
           billingCycle: entitlement.billingCycle,
           currentPeriodEnd: entitlement.currentPeriodEnd,
+          immediateCharge: latestPreviewData.immediateCharge,
         },
       });
     } catch (err) {
-      if (err instanceof DodoApiError && (err.status === 402 || err.status === 400)) {
-        sendError(
-          res,
-          402,
-          'PLAN_CHANGE_PAYMENT_FAILED',
-          err.message || 'Payment could not be completed. Your current plan was kept.'
-        );
-        return;
-      }
+      const mapped = mapDodoPlanChangeError(err);
       console.error('[billing] change-plan failed', {
+        status: mapped.status,
+        code: mapped.code,
         error: err instanceof Error ? err.message : String(err),
       });
-      sendError(
-        res,
-        502,
-        'CHANGE_PLAN_FAILED',
-        'The plan change could not be completed. Please try again.'
-      );
+      sendError(res, mapped.status, mapped.code, mapped.message);
     }
   });
 

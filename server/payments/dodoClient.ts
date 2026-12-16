@@ -1,3 +1,4 @@
+import { Decimal } from 'decimal.js';
 import type { DodoPaymentsConfig } from '../config.ts';
 
 /**
@@ -83,6 +84,36 @@ export interface DodoCheckoutStatus {
   payment_status: string | null;
 }
 
+export interface DodoChangePlanLineItem {
+  id: string | null;
+  type: string;
+  name: string | null;
+  description: string | null;
+  product_id: string | null;
+  currency: string;
+  unit_price: number;
+  quantity: number;
+  proration_factor: number | null;
+  tax: number | null;
+  tax_rate: number | null;
+  subtotal: number | null;
+  total_amount: number;
+}
+
+export interface DodoFuturePaymentItem {
+  billing_date: string | null;
+  amount: number;
+  currency: string;
+  tax: number | null;
+}
+
+export interface DodoPreviewNewPlan extends DodoSubscription {
+  payment_frequency_interval: string | null;
+  payment_frequency_count: number | null;
+  subscription_period_interval: string | null;
+  subscription_period_count: number | null;
+}
+
 export interface DodoChangePlanPreview {
   immediate_charge: {
     summary: {
@@ -91,9 +122,14 @@ export interface DodoChangePlanPreview {
       tax: number | null;
       settlement_amount: number | null;
       settlement_currency: string | null;
+      settlement_tax: number | null;
+      customer_credits: number | null;
+      customer_credits_currency: string | null;
     };
+    line_items: DodoChangePlanLineItem[];
   };
-  new_plan?: DodoSubscription | null;
+  future_payments: DodoFuturePaymentItem[];
+  new_plan: DodoPreviewNewPlan | null;
 }
 
 export interface DodoChangePlanResult {
@@ -211,6 +247,102 @@ function normalizePayment(raw: unknown): DodoPayment {
     error_code: asString(row.error_code),
     error_message: asString(row.error_message),
   };
+}
+
+function normalizePreviewLineItems(
+  raw: unknown,
+  fallbackCurrency: string
+): DodoChangePlanLineItem[] {
+  if (!Array.isArray(raw)) return [];
+  const items: DodoChangePlanLineItem[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== 'object') continue;
+    const row = asRecord(entry);
+    const currency = asString(row.currency) ?? fallbackCurrency;
+    const unitPrice = asNumber(row.unit_price) ?? 0;
+    const quantity = asNumber(row.quantity) ?? 1;
+    const prorationFactor = asNumber(row.proration_factor);
+    const tax = asNumber(row.tax);
+    const taxRate = asNumber(row.tax_rate);
+    const explicitSubtotal = asNumber(row.subtotal) ?? asNumber(row.amount);
+    const explicitTotal = asNumber(row.total_amount);
+
+    const computedSubtotal =
+      explicitSubtotal !== null
+        ? Math.round(explicitSubtotal)
+        : Math.round(
+            new Decimal(unitPrice)
+              .times(quantity)
+              .times(prorationFactor ?? 1)
+              .toNumber()
+          );
+
+    const computedTotal =
+      explicitTotal !== null
+        ? Math.round(explicitTotal)
+        : Math.round(new Decimal(computedSubtotal).plus(tax ?? 0).toNumber());
+
+    items.push({
+      id: asString(row.id) ?? asString(row.addon_id) ?? asString(row.product_id),
+      type: asString(row.type) ?? 'subscription',
+      name: asString(row.name) ?? asString(row.title),
+      description: asString(row.description),
+      product_id: asString(row.product_id),
+      currency,
+      unit_price: Math.round(unitPrice),
+      quantity,
+      proration_factor: prorationFactor,
+      tax: tax !== null ? Math.round(tax) : null,
+      tax_rate: taxRate,
+      subtotal: explicitSubtotal !== null ? Math.round(explicitSubtotal) : computedSubtotal,
+      total_amount: computedTotal,
+    });
+  }
+  return items;
+}
+
+function normalizePreviewNewPlan(
+  raw: unknown,
+  fallbackSubscriptionId: string
+): DodoPreviewNewPlan | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const row = asRecord(raw);
+  if (Object.keys(row).length === 0) return null;
+  const sub = normalizeSubscription({
+    subscription_id: asString(row.subscription_id) ?? fallbackSubscriptionId,
+    ...row,
+  });
+  return {
+    ...sub,
+    payment_frequency_interval: asString(row.payment_frequency_interval),
+    payment_frequency_count: asNumber(row.payment_frequency_count),
+    subscription_period_interval: asString(row.subscription_period_interval),
+    subscription_period_count: asNumber(row.subscription_period_count),
+  };
+}
+
+function normalizeFuturePayments(
+  raw: unknown,
+  fallbackCurrency: string
+): DodoFuturePaymentItem[] {
+  if (!Array.isArray(raw)) return [];
+  const items: DodoFuturePaymentItem[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== 'object') continue;
+    const row = asRecord(entry);
+    const amount = asNumber(row.total_amount) ?? asNumber(row.amount);
+    if (amount === null) continue;
+    items.push({
+      billing_date:
+        asString(row.billing_date) ??
+        asString(row.date) ??
+        asString(row.next_billing_date),
+      amount: Math.round(amount),
+      currency: asString(row.currency) ?? fallbackCurrency,
+      tax: asNumber(row.tax) !== null ? Math.round(asNumber(row.tax)!) : null,
+    });
+  }
+  return items;
 }
 
 export interface DodoClientOptions {
@@ -511,13 +643,14 @@ export class DodoClient {
       | 'full_immediately'
       | 'difference_immediately'
       | 'do_not_bill';
+    quantity?: number;
   }): Promise<DodoChangePlanPreview> {
     const payload = await this.request<unknown>(
       'POST',
       `/subscriptions/${encodeURIComponent(input.subscriptionId)}/change-plan/preview`,
       {
         product_id: input.productId,
-        quantity: 1,
+        quantity: input.quantity ?? 1,
         proration_billing_mode: input.prorationBillingMode,
       }
     );
@@ -525,18 +658,50 @@ export class DodoClient {
     const row = asRecord(payload);
     const immediateCharge = asRecord(row.immediate_charge);
     const summary = asRecord(immediateCharge.summary);
-    const newPlan = asRecord(row.new_plan);
+    const summaryCurrency = asString(summary.currency) ?? 'USD';
+    const totalAmount = asNumber(summary.total_amount);
+    if (totalAmount === null) {
+      throw new DodoApiError(
+        'Dodo preview response did not include an immediate charge total_amount.',
+        502
+      );
+    }
+
+    const lineItems = normalizePreviewLineItems(
+      immediateCharge.line_items,
+      summaryCurrency
+    );
+    const newPlan = normalizePreviewNewPlan(row.new_plan, input.subscriptionId);
+    const futurePayments = normalizeFuturePayments(
+      row.future_payments,
+      newPlan?.currency ?? summaryCurrency
+    );
+
     return {
       immediate_charge: {
         summary: {
-          total_amount: asNumber(summary.total_amount) ?? 0,
-          currency: asString(summary.currency) ?? 'USD',
-          tax: asNumber(summary.tax),
-          settlement_amount: asNumber(summary.settlement_amount),
+          total_amount: Math.round(totalAmount),
+          currency: summaryCurrency,
+          tax: asNumber(summary.tax) !== null ? Math.round(asNumber(summary.tax)!) : null,
+          settlement_amount:
+            asNumber(summary.settlement_amount) !== null
+              ? Math.round(asNumber(summary.settlement_amount)!)
+              : null,
           settlement_currency: asString(summary.settlement_currency),
+          settlement_tax:
+            asNumber(summary.settlement_tax) !== null
+              ? Math.round(asNumber(summary.settlement_tax)!)
+              : null,
+          customer_credits:
+            asNumber(summary.customer_credits) !== null
+              ? Math.round(asNumber(summary.customer_credits)!)
+              : null,
+          customer_credits_currency: asString(summary.customer_credits_currency),
         },
+        line_items: lineItems,
       },
-      new_plan: newPlan.subscription_id ? normalizeSubscription(newPlan) : null,
+      future_payments: futurePayments,
+      new_plan: newPlan,
     };
   }
 

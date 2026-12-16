@@ -4,7 +4,12 @@ import { ArrowUpRight, BookOpen, Layers, Users } from 'lucide-react';
 import homeBannerUrl from '../../../HomeBanner.avif';
 import { MavlyButton } from '../MavlyButton';
 import { PricingSection } from '../PricingSection';
-import type { MavlyPlanId } from '../../services/billingApi';
+import type { PlanChangeOutcome } from '../billing/MavlyCheckoutProvider';
+import type {
+  ChangePlanPreviewSnapshot,
+  MavlyBillingCycle,
+  MavlyPlanId,
+} from '../../services/billingApi';
 import { CreditPacksSection } from '../billing/CreditPacksSection';
 import { CreditPurchaseResumeBanner } from '../billing/CreditPurchaseResumeBanner';
 import { useEntitlements } from '../../hooks/useEntitlements';
@@ -20,7 +25,11 @@ interface DashboardPricingPageProps {
     plan: MavlyPlanId;
     cycle: 'monthly' | 'yearly';
   }) => void;
-  onChangePlan?: (input: { plan: MavlyPlanId }) => Promise<boolean> | void;
+  onChangePlan?: (input: {
+    plan: MavlyPlanId;
+    cycle?: MavlyBillingCycle;
+    preview?: ChangePlanPreviewSnapshot;
+  }) => Promise<PlanChangeOutcome> | void;
   onManageBilling?: () => void;
   onResumeWork?: (jobId: string, projectId: string) => void;
 }

@@ -10,6 +10,8 @@ import {
   fetchCheckoutStatus,
   fetchCreditState,
   syncBilling,
+  type ChangePlanPreview,
+  type ChangePlanPreviewSnapshot,
   type MavlyBillingCycle,
   type MavlyPlanId,
 } from '../../services/billingApi';
@@ -182,9 +184,20 @@ export type StartCheckout = (input: {
   cycle: MavlyBillingCycle;
 }) => void;
 
+export type PlanChangeOutcome =
+  | boolean
+  | {
+      ok: boolean;
+      code?: string;
+      message?: string;
+      updatedPreview?: ChangePlanPreview;
+    };
+
 export type StartPlanChange = (input: {
   plan: MavlyPlanId;
-}) => Promise<boolean>;
+  cycle?: MavlyBillingCycle;
+  preview?: ChangePlanPreviewSnapshot;
+}) => Promise<PlanChangeOutcome>;
 
 interface MavlyCheckoutProviderProps {
   children: React.ReactNode;
@@ -557,7 +570,7 @@ export const MavlyCheckoutProvider: React.FC<MavlyCheckoutProviderProps> = ({
   );
 
   const startPlanChange = useCallback<StartPlanChange>(
-    async ({ plan }) => {
+    async ({ plan, cycle, preview }) => {
       if (!accessToken) {
         setMessage('Sign in to change your plan.');
         setPhase('failed');
@@ -572,6 +585,7 @@ export const MavlyCheckoutProvider: React.FC<MavlyCheckoutProviderProps> = ({
         const resume = readResumePurchaseContext();
         const attemptId = makeAttemptId();
         const result = await changeBillingPlan(accessToken, plan, {
+          cycle,
           attemptId,
           returnContext: resume
             ? {
@@ -580,6 +594,7 @@ export const MavlyCheckoutProvider: React.FC<MavlyCheckoutProviderProps> = ({
                 checkoutRef: createCheckoutRef(),
               }
             : undefined,
+          preview,
         });
 
         if (result.requiresPaymentAction) {
@@ -629,13 +644,34 @@ export const MavlyCheckoutProvider: React.FC<MavlyCheckoutProviderProps> = ({
         window.dispatchEvent(new CustomEvent('mavly:credits-updated'));
         return true;
       } catch (err) {
+        if (
+          err instanceof BillingApiError &&
+          err.code === 'PREVIEW_PRICE_CHANGED'
+        ) {
+          const errData =
+            err.data && typeof err.data === 'object'
+              ? (err.data as { updatedPreview?: ChangePlanPreview })
+              : null;
+          setPhase('idle');
+          setMessage(null);
+          return {
+            ok: false,
+            code: err.code,
+            message: err.message,
+            updatedPreview: errData?.updatedPreview,
+          };
+        }
         const detail =
           err instanceof BillingApiError
             ? err.message
             : 'The plan change could not be completed. Your current plan was kept.';
         setMessage(detail);
         setPhase('failed');
-        return false;
+        return {
+          ok: false,
+          code: err instanceof BillingApiError ? err.code : 'CHANGE_PLAN_FAILED',
+          message: detail,
+        };
       }
     },
     [accessToken, phase]

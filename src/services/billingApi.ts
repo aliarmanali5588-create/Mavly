@@ -163,25 +163,83 @@ export interface BillingCheckout {
   currency: string;
 }
 
+export interface ChangePlanPreviewLineItem {
+  id: string | null;
+  type: string;
+  name: string | null;
+  description: string | null;
+  productId: string | null;
+  currency: string;
+  unitPriceMinor: number;
+  quantity: number;
+  prorationFactor: number | null;
+  taxMinor: number | null;
+  taxRate: number | null;
+  subtotalMinor: number | null;
+  totalAmountMinor: number;
+  category: 'unused_credit' | 'new_plan_charge' | 'adjustment';
+}
+
+export interface ChangePlanFuturePaymentItem {
+  billingDate: string | null;
+  amountMinor: number;
+  currency: string;
+  taxMinor: number | null;
+}
+
 export interface ChangePlanPreview {
+  previewId: string;
+  previewedAt: string;
+  expiresAt: string;
   currentPlan: string;
+  currentPlanId: MavlyPlanId | null;
+  currentCycle: MavlyBillingCycle;
   targetPlan: string;
   targetPlanId: MavlyPlanId;
   billingCycle: MavlyBillingCycle;
+  targetProductId: string;
   isUpgrade: boolean;
   prorationBillingMode: string;
+  policyNote: string;
   currentAmountMinor: number;
   targetAmountMinor: number;
+  recurringPlanPrice: {
+    amountMinor: number;
+    currency: 'USD';
+    interval: MavlyBillingCycle;
+    providerRecurringAmountMinor: number | null;
+    providerRecurringCurrency: string | null;
+  };
   currentCredits: number;
   targetCredits: number;
   previewAvailable: boolean;
   immediateCharge: {
     totalAmountMinor: number;
     currency: string;
+    subtotalAmountMinor: number;
     taxMinor: number | null;
     settlementAmountMinor: number | null;
     settlementCurrency: string | null;
+    settlementTaxMinor: number | null;
+    customerCreditsMinor: number | null;
+    customerCreditsCurrency: string | null;
+    unusedPlanCreditMinor: number | null;
+    newPlanChargeMinor: number | null;
+    lineItems: ChangePlanPreviewLineItem[];
   } | null;
+  futurePayments: {
+    nextBillingDate: string | null;
+    nextRenewalAmountMinor: number | null;
+    currency: string | null;
+    items: ChangePlanFuturePaymentItem[];
+  };
+}
+
+export interface ChangePlanPreviewSnapshot {
+  previewedAt: string;
+  totalAmountMinor: number;
+  currency: string;
+  prorationBillingMode: string;
 }
 
 export type ChangePlanResult =
@@ -238,12 +296,19 @@ export interface CheckoutStatusResult {
 export class BillingApiError extends Error {
   readonly status: number;
   readonly code: string;
+  readonly data: unknown;
 
-  constructor(message: string, status: number, code: string) {
+  constructor(
+    message: string,
+    status: number,
+    code: string,
+    data: unknown = null
+  ) {
     super(message);
     this.name = 'BillingApiError';
     this.status = status;
     this.code = code;
+    this.data = data;
   }
 }
 
@@ -268,15 +333,19 @@ async function readPayload(response: Response): Promise<{
   }
 }
 
-function unwrap<T>(payload: {
-  data: unknown;
-  error: { errorCode: string; errorMessage: string } | null;
-}, response: Response): T {
+function unwrap<T>(
+  payload: {
+    data: unknown;
+    error: { errorCode: string; errorMessage: string } | null;
+  },
+  response: Response
+): T {
   if (!response.ok || payload.error) {
     throw new BillingApiError(
       payload.error?.errorMessage ?? 'The billing request failed.',
       response.status,
-      payload.error?.errorCode ?? 'BILLING_REQUEST_FAILED'
+      payload.error?.errorCode ?? 'BILLING_REQUEST_FAILED',
+      payload.data
     );
   }
   return payload.data as T;
@@ -425,7 +494,8 @@ export async function cancelBillingSubscription(
 
 export async function previewBillingPlanChange(
   accessToken: string,
-  plan: MavlyPlanId
+  plan: MavlyPlanId,
+  cycle?: MavlyBillingCycle
 ): Promise<ChangePlanPreview> {
   const response = await fetch('/api/billing/change-plan/preview', {
     method: 'POST',
@@ -434,7 +504,10 @@ export async function previewBillingPlanChange(
       'Content-Type': 'application/json',
     },
     cache: 'no-store',
-    body: JSON.stringify({ plan }),
+    body: JSON.stringify({
+      plan,
+      ...(cycle ? { cycle } : {}),
+    }),
   });
   return unwrap<ChangePlanPreview>(await readPayload(response), response);
 }
@@ -443,8 +516,10 @@ export async function changeBillingPlan(
   accessToken: string,
   plan: MavlyPlanId,
   input?: {
+    cycle?: MavlyBillingCycle;
     attemptId?: string;
     returnContext?: CheckoutReturnContext;
+    preview?: ChangePlanPreviewSnapshot;
   }
 ): Promise<ChangePlanResult> {
   const response = await fetch('/api/billing/change-plan', {
@@ -455,8 +530,10 @@ export async function changeBillingPlan(
     },
     body: JSON.stringify({
       plan,
+      ...(input?.cycle ? { cycle: input.cycle } : {}),
       ...(input?.attemptId ? { attemptId: input.attemptId } : {}),
       ...(input?.returnContext ? { returnContext: input.returnContext } : {}),
+      ...(input?.preview ? { preview: input.preview } : {}),
     }),
   });
   return unwrap<ChangePlanResult>(await readPayload(response), response);
