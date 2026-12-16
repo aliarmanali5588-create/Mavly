@@ -237,8 +237,8 @@ export const DashboardInvitePage: React.FC = () => {
 
   if (loading && !profile) {
     return (
-      <div className="mx-auto w-full max-w-[1120px] px-4 pb-14 pt-6 sm:px-8 sm:pb-16 sm:pt-10">
-        <div className="flex items-center gap-2 text-[14px] text-[var(--color-text-secondary)]">
+      <div className="flex flex-1 items-center justify-center px-4 py-12 text-[14px] text-[var(--color-text-secondary)]">
+        <div className="flex items-center gap-2">
           <Loader2 className="h-4 w-4 animate-spin" strokeWidth={2} />
           <span>Loading your referral details…</span>
         </div>

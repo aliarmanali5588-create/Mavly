@@ -1,5 +1,6 @@
 import React from 'react';
-import { ChevronRight, LogOut, Menu } from 'lucide-react';
+import { ChevronRight, LogOut, Menu, Moon, Sun } from 'lucide-react';
+import { useTheme } from '../../context/ThemeContext';
 import {
   ADMIN_ROUTES,
   type AdminDashboardRoute,
@@ -39,6 +40,9 @@ export const AdminHeader: React.FC<AdminHeaderProps> = ({
   onSignOut,
 }) => {
   const meta = ROUTE_META[activeRoute];
+  const { theme, toggleTheme } = useTheme();
+  const themeToggleLabel =
+    theme === 'dark' ? 'Switch to Light Mode' : 'Switch to Dark Mode';
 
   return (
     <header className="sticky top-0 z-30 flex min-h-[60px] w-full shrink-0 items-center justify-between gap-2 border-b border-[var(--color-border)] bg-[var(--color-surface)] px-3 py-2 sm:min-h-[64px] sm:gap-4 sm:px-7 sm:py-2.5">
@@ -76,7 +80,7 @@ export const AdminHeader: React.FC<AdminHeaderProps> = ({
         </div>
       </div>
 
-      {/* Right: Verified admin indicator + Admin Identity + Sign Out */}
+      {/* Right: Verified admin indicator + Admin Identity + Theme Toggle + Sign Out */}
       <div className="flex shrink-0 items-center gap-2 sm:gap-3.5">
         <span className="hidden rounded-md border border-[var(--color-accent)]/25 bg-[var(--color-accent-tint)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--color-accent)] whitespace-nowrap sm:inline-block">
           Verified Admin
@@ -98,6 +102,21 @@ export const AdminHeader: React.FC<AdminHeaderProps> = ({
             </p>
           </div>
         </div>
+
+        <button
+          type="button"
+          onClick={toggleTheme}
+          aria-label={themeToggleLabel}
+          title={themeToggleLabel}
+          aria-pressed={theme === 'dark'}
+          className="flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-lg border border-[var(--color-border)] bg-[var(--color-surface-elevated)] text-[var(--color-text-secondary)] transition-colors duration-150 hover:border-[var(--color-accent)]/55 hover:text-[var(--color-text-primary)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)]"
+        >
+          {theme === 'dark' ? (
+            <Sun className="h-4 w-4 text-[var(--color-accent)]" strokeWidth={1.85} />
+          ) : (
+            <Moon className="h-4 w-4" strokeWidth={1.85} />
+          )}
+        </button>
 
         <button
           type="button"

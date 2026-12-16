@@ -11,6 +11,7 @@ import {
   formatCredits,
   type CreditLedgerTransaction,
 } from '../../services/creditsApi';
+import { CreditPacksSection } from '../billing/CreditPacksSection';
 
 const easeMinimal = [0.16, 1, 0.3, 1] as const;
 
@@ -460,6 +461,9 @@ export const DashboardCreditsPage: React.FC<DashboardCreditsPageProps> = ({
           </p>
         </div>
       </motion.section>
+
+      {/* Credit Packs */}
+      <CreditPacksSection />
 
       {/* C. Credit Usage History */}
       <motion.section

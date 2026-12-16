@@ -10,7 +10,6 @@ import type {
   MavlyBillingCycle,
   MavlyPlanId,
 } from '../../services/billingApi';
-import { CreditPacksSection } from '../billing/CreditPacksSection';
 import { CreditPurchaseResumeBanner } from '../billing/CreditPurchaseResumeBanner';
 import { useEntitlements } from '../../hooks/useEntitlements';
 
@@ -83,9 +82,6 @@ export const DashboardPricingPage: React.FC<DashboardPricingPageProps> = ({
           onChangePlan={onChangePlan}
           onManageBilling={onManageBilling}
         />
-        {/* Dashboard-only: one-time credit packs, below the subscription
-            cards. The public landing pricing section is untouched. */}
-        <CreditPacksSection />
       </div>
     </div>
   );
