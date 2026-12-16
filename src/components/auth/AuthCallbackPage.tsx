@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { AlertCircle, Loader2 } from 'lucide-react';
 import { isSupabaseConfigured, supabase } from '../../lib/supabaseClient';
 import {
@@ -6,6 +6,7 @@ import {
   describeOAuthError,
   getAuthProviderIdentity,
   logAuthDiagnostic,
+  logAuthFailureDiagnostic,
   readAndClearOAuthFlow,
   readRawNextParam,
   readRememberedOAuthDestination,
@@ -25,6 +26,7 @@ const AUTH_URL_PARAMS = [
   'error_code',
   'error_description',
   'state',
+  'sb',
   'sb_flow_id',
   'access_token',
   'refresh_token',
@@ -35,6 +37,9 @@ const AUTH_URL_PARAMS = [
   'provider_token',
   'provider_refresh_token',
 ] as const;
+
+/** Single-flight guard so React StrictMode double-mounts share one code exchange. */
+let activeCallbackRun: { key: string; promise: Promise<void> } | null = null;
 
 function isValidAuthCode(value: string): boolean {
   return /^[A-Za-z0-9._~-]{8,512}$/.test(value);
@@ -81,14 +86,10 @@ function cleanAuthParamsFromUrl(): void {
  */
 export const AuthCallbackPage: React.FC = () => {
   const [error, setError] = useState<string | null>(null);
-  const [deviceLimitReached, setDeviceLimitReached] = useState(false);
+  const [deviceLimitReached, _setDeviceLimitReached] = useState(false);
   const [isCompleting, setIsCompleting] = useState(true);
-  const startedRef = useRef(false);
 
   useEffect(() => {
-    if (startedRef.current) return;
-    startedRef.current = true;
-
     let cancelled = false;
 
     const fail = (message: string) => {
@@ -105,52 +106,61 @@ export const AuthCallbackPage: React.FC = () => {
     }
 
     const client = supabase;
-    const pendingFlow = readAndClearOAuthFlow();
-    const rawNext = readRawNextParam();
-    const rememberedNext = readRememberedOAuthDestination();
-    const next = rawNext
-      ? sanitizeRedirectPath(rawNext)
-      : rememberedNext ?? DEFAULT_AUTH_DESTINATION;
+    const callbackKey = window.location.href;
 
-    const query = new URLSearchParams(window.location.search);
-    const hash = new URLSearchParams(window.location.hash.replace(/^#/, ''));
+    const run = async (): Promise<void> => {
+      const pendingFlow = readAndClearOAuthFlow();
+      const rawNext = readRawNextParam();
+      const rememberedNext = readRememberedOAuthDestination();
+      const next = rawNext
+        ? sanitizeRedirectPath(rawNext)
+        : rememberedNext ?? DEFAULT_AUTH_DESTINATION;
 
-    const providerError =
-      query.get('error') ??
-      query.get('error_code') ??
-      hash.get('error') ??
-      hash.get('error_code');
-    const providerErrorDescription =
-      query.get('error_description') ?? hash.get('error_description');
+      const query = new URLSearchParams(window.location.search);
+      const hash = new URLSearchParams(window.location.hash.replace(/^#/, ''));
 
-    if (providerError || providerErrorDescription) {
-      cleanAuthParamsFromUrl();
-      const precheckReachedLimit = consumeDeviceLimitAttempt();
-      void releaseDeviceSignupReservation();
-      logAuthDiagnostic('oauth_callback_provider_error', {
-        provider: pendingFlow?.provider ?? null,
-        error_code: providerError ?? null,
-      });
-      /* IP_ACCOUNT_LIMIT_TEMPORARILY_DISABLED
-      if (
-        providerErrorDescription?.includes('DEVICE_ACCOUNT_LIMIT_REACHED') ||
-        (precheckReachedLimit &&
-          providerError?.toLowerCase().includes('hook'))
-      ) {
-        setDeviceLimitReached(true);
-        setIsCompleting(false);
+      const providerError =
+        query.get('error') ??
+        query.get('error_code') ??
+        hash.get('error') ??
+        hash.get('error_code');
+      const providerErrorDescription =
+        query.get('error_description') ?? hash.get('error_description');
+
+      if (providerError || providerErrorDescription) {
+        cleanAuthParamsFromUrl();
+        consumeDeviceLimitAttempt();
+        void releaseDeviceSignupReservation();
+        logAuthFailureDiagnostic('oauth_callback_provider_error', {
+          provider: pendingFlow?.provider ?? null,
+          error_code: providerError ?? null,
+          has_description: Boolean(providerErrorDescription),
+        });
+        /* IP_ACCOUNT_LIMIT_TEMPORARILY_DISABLED
+        if (
+          providerErrorDescription?.includes('DEVICE_ACCOUNT_LIMIT_REACHED') ||
+          (precheckReachedLimit &&
+            providerError?.toLowerCase().includes('hook'))
+        ) {
+          setDeviceLimitReached(true);
+          setIsCompleting(false);
+          return;
+        }
+        */
+        fail(describeOAuthError(providerError, providerErrorDescription));
         return;
       }
-      */
-      fail(describeOAuthError(providerError, providerErrorDescription));
-      return;
-    }
 
-    const code = (query.get('code') ?? '').trim();
-    const hashAccessToken = (hash.get('access_token') ?? '').trim();
-    const hashRefreshToken = (hash.get('refresh_token') ?? '').trim();
+      const code = (query.get('code') ?? '').trim();
+      const urlFlowId = (
+        query.get('sb_flow_id') ??
+        hash.get('sb_flow_id') ??
+        ''
+      ).trim();
+      const effectiveFlowId = pendingFlow?.flowId ?? (urlFlowId || null);
+      const hashAccessToken = (hash.get('access_token') ?? '').trim();
+      const hashRefreshToken = (hash.get('refresh_token') ?? '').trim();
 
-    const completeSignIn = async () => {
       try {
         // With detectSessionInUrl disabled this resolves the session from
         // storage only; it never exchanges the callback code behind our back.
@@ -165,25 +175,39 @@ export const AuthCallbackPage: React.FC = () => {
           // code. If there is no new code to exchange, the init error is fatal.
           if (!code && !(hashAccessToken && hashRefreshToken)) throw initError;
         }
-        if (cancelled) return;
 
         if (code) {
           if (!isValidAuthCode(code)) {
             throw new Error('The sign-in callback contained an invalid code.');
           }
 
-          const { data, error: exchangeError } =
-            await client.auth.exchangeCodeForSession(
-              code,
-              pendingFlow?.flowId ? { flowId: pendingFlow.flowId } : undefined
-            );
-          if (exchangeError) throw exchangeError;
-          if (!data.session) {
+          let exchangeResult = await client.auth.exchangeCodeForSession(
+            code,
+            effectiveFlowId ? { flowId: effectiveFlowId } : undefined
+          );
+
+          // If a flow-scoped verifier was missing (e.g. cross-tab or mobile
+          // handoff), try the default verifier slot once before failing.
+          if (exchangeResult.error && effectiveFlowId) {
+            const msg = (exchangeResult.error.message ?? '').toLowerCase();
+            if (
+              msg.includes('code verifier') ||
+              msg.includes('flow state') ||
+              msg.includes('pkce')
+            ) {
+              exchangeResult = await client.auth.exchangeCodeForSession(code);
+            }
+          }
+
+          if (exchangeResult.error) {
+            const { data: existingAfterError } = await client.auth.getSession();
+            if (!existingAfterError.session?.user) {
+              throw exchangeResult.error;
+            }
+          } else if (!exchangeResult.data.session) {
             throw new Error('The sign-in session could not be established.');
           }
         } else if (hashAccessToken && hashRefreshToken) {
-          // Compatibility fallback if this Supabase project is ever switched
-          // to the implicit flow. PKCE remains the configured default.
           const { error: setSessionError } = await client.auth.setSession({
             access_token: hashAccessToken,
             refresh_token: hashRefreshToken,
@@ -203,8 +227,6 @@ export const AuthCallbackPage: React.FC = () => {
           }
         }
 
-        // Confirm the session is established in Supabase storage before
-        // claiming success or navigating anywhere.
         const { data: verified, error: verifyError } =
           await client.auth.getSession();
         if (verifyError) throw verifyError;
@@ -218,12 +240,9 @@ export const AuthCallbackPage: React.FC = () => {
           expected_provider: expectedProvider,
           primary_provider: identity.primary,
           identities: identity.identities.join(','),
-          flow_id_present: Boolean(pendingFlow?.flowId),
+          flow_id_present: Boolean(effectiveFlowId),
         });
 
-        // The provider actually used must match the provider whose button was
-        // pressed. This is the guard that prevents a GitHub click from
-        // silently producing a Google session (or vice versa).
         if (
           expectedProvider &&
           !userMatchesOAuthProvider(verified.session.user, expectedProvider)
@@ -236,7 +255,7 @@ export const AuthCallbackPage: React.FC = () => {
             // Local session is cleared by Supabase on a best-effort basis.
           }
           cleanAuthParamsFromUrl();
-          logAuthDiagnostic('oauth_callback_provider_mismatch', {
+          logAuthFailureDiagnostic('oauth_callback_provider_mismatch', {
             expected_provider: expectedProvider,
             primary_provider: identity.primary,
           });
@@ -244,10 +263,9 @@ export const AuthCallbackPage: React.FC = () => {
           return;
         }
 
-        if (cancelled) return;
         consumeDeviceLimitAttempt();
         await releaseDeviceSignupReservation();
-        setIsCompleting(false);
+        if (!cancelled) setIsCompleting(false);
         cleanAuthParamsFromUrl();
         window.location.replace(next);
       } catch (err) {
@@ -259,16 +277,21 @@ export const AuthCallbackPage: React.FC = () => {
           err && typeof err === 'object' && 'code' in err
             ? String((err as { code?: unknown }).code ?? '')
             : '';
-        logAuthDiagnostic('oauth_callback_failed', {
+        logAuthFailureDiagnostic('oauth_callback_failed', {
           provider: pendingFlow?.provider ?? null,
           error_code: codeFromError || null,
           error_name: err instanceof Error ? err.name : 'unknown',
+          had_code: Boolean(code),
+          had_flow_id: Boolean(effectiveFlowId),
         });
         fail(describeOAuthError(codeFromError, message));
       }
     };
 
-    void completeSignIn();
+    if (!activeCallbackRun || activeCallbackRun.key !== callbackKey) {
+      activeCallbackRun = { key: callbackKey, promise: run() };
+    }
+    void activeCallbackRun.promise;
 
     return () => {
       cancelled = true;

@@ -353,6 +353,21 @@ export function logAuthDiagnostic(
   }
 }
 
+/**
+ * Credential-free failure diagnostic logged in all environments so callback
+ * failures can be traced without exposing tokens, codes, or secrets.
+ */
+export function logAuthFailureDiagnostic(
+  event: string,
+  details: Record<string, DiagnosticValue> = {}
+): void {
+  try {
+    console.warn(`[mavly-auth] ${event}`, details);
+  } catch {
+    // Ignore diagnostic logging failures.
+  }
+}
+
 const PROVIDER_CACHE_TTL_MS = 5 * 60 * 1000;
 let providerCache: { at: number; enabled: Record<string, boolean> } | null =
   null;
@@ -495,8 +510,47 @@ export function describeOAuthError(
     return 'We could not reach the authentication service. Check your connection and try again.';
   }
 
-  if (haystack.includes('email not confirmed')) {
+  if (
+    haystack.includes('email not confirmed')
+  ) {
     return 'Your email address is not confirmed yet. Please confirm it and try again.';
+  }
+
+  if (
+    haystack.includes('unreserved auth signup') ||
+    haystack.includes('verified ip intelligence') ||
+    haystack.includes('security challenge')
+  ) {
+    return 'Your sign-up verification expired before completion. Please return to the login page and try again.';
+  }
+
+  if (
+    haystack.includes('rate limit') ||
+    haystack.includes('too many')
+  ) {
+    return 'Too many sign-up attempts from this connection. Please wait a moment and try again.';
+  }
+
+  if (haystack.includes('disposable')) {
+    return 'Disposable email addresses are not supported. Please use a permanent email address.';
+  }
+
+  if (
+    haystack.includes('bad oauth state') ||
+    haystack.includes('bad oauth callback')
+  ) {
+    return 'The sign-in session expired or was interrupted. Please return to the login page and try again.';
+  }
+
+  if (
+    normalizedCode === 'server error' ||
+    normalizedCode === 'server_error' ||
+    normalizedCode === 'unexpected_failure' ||
+    haystack.includes('database error saving new user') ||
+    haystack.includes('error running hook') ||
+    haystack.includes('signup security verification')
+  ) {
+    return 'We could not finish creating your account right now. Please return to the login page and try again.';
   }
 
   return 'We could not complete sign-in. Please return to the login page and try again.';

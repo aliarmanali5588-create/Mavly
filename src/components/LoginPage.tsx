@@ -150,6 +150,16 @@ export const LoginPage: React.FC<LoginPageProps> = ({
         authProvider: provider,
       });
       if (!precheck.allowed && precheck.errorCode) {
+        if (precheck.errorCode !== 'DEVICE_ACCOUNT_LIMIT_REACHED') {
+          void releaseDeviceSignupReservation();
+          oauthInFlightRef.current = false;
+          setAuthError(
+            precheck.errorMessage ||
+              'Signup security verification is temporarily unavailable. Please try again.'
+          );
+          setPendingProvider(null);
+          return;
+        }
         console.info(
           '[device-security] signup precheck deferred to the Supabase creation gate:',
           precheck.errorCode
