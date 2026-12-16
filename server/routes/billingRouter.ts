@@ -38,6 +38,12 @@ import {
   type MavlyBillingCycle,
   type MavlyPlanId,
 } from '../payments/plans.ts';
+import {
+  comparePreviewFinancials,
+  createPlanChangePreviewStore,
+  prorationMinorUnitTolerance,
+  type PlanChangePreviewSnapshotRecord,
+} from '../payments/previewStore.ts';
 
 /**
  * Mavly billing API.
@@ -379,7 +385,143 @@ async function verifyLiveSubscriptionForPlanChange(
   };
 }
 
+function resolveVerifiedFutureRenewal(input: {
+  preview: DodoChangePlanPreview;
+  targetPlan: MavlyPlanId;
+  targetCycle: MavlyBillingCycle;
+}): {
+  nextBillingDate: string | null;
+  nextRenewalAmountMinor: number | null;
+  currency: string | null;
+  taxMinor: number | null;
+  taxIncluded: boolean | null;
+  localizedConfirmed: boolean;
+  fallbackRecurringAmountMinor: number;
+  fallbackRecurringCurrency: 'USD';
+} {
+  const catalogBaseMinor = authoritativeAmountMinor(
+    input.targetPlan,
+    input.targetCycle
+  );
+  const summary = input.preview.immediate_charge.summary;
+  const summaryCurrency = summary.currency.trim().toUpperCase();
+  const nextFuture = input.preview.future_payments[0] ?? null;
+  const newPlan = input.preview.new_plan;
+  const nextBillingDate =
+    nextFuture?.billing_date ?? newPlan?.next_billing_date ?? null;
+
+  const impliedFx =
+    summary.settlement_amount !== null &&
+    summary.settlement_amount > 0 &&
+    summary.total_amount > 0 &&
+    summary.settlement_currency &&
+    summary.settlement_currency.trim().toUpperCase() !== summaryCurrency
+      ? summary.total_amount / summary.settlement_amount
+      : null;
+
+  const isConsistentWithCatalog = (
+    amountMinor: number | null | undefined,
+    rawCurrency: string | null | undefined,
+    explicitCurrency: boolean
+  ): rawCurrency is string => {
+    if (
+      amountMinor === null ||
+      amountMinor === undefined ||
+      !Number.isFinite(amountMinor) ||
+      amountMinor <= 0 ||
+      !rawCurrency
+    ) {
+      return false;
+    }
+    const normCur = rawCurrency.trim().toUpperCase();
+    if (!normCur) return false;
+
+    if (normCur === 'USD') {
+      // A USD recurring charge for a $19-$59/mo ($182.40-$566.40/yr) plan
+      // cannot be 100x larger (e.g. INR minor units mislabeled as USD).
+      return amountMinor <= catalogBaseMinor * 2;
+    }
+
+    const matchesSummaryOrPlan =
+      explicitCurrency ||
+      (normCur === summaryCurrency &&
+        newPlan?.currency?.trim().toUpperCase() === normCur);
+    if (!matchesSummaryOrPlan) return false;
+
+    if (impliedFx !== null && impliedFx > 2 && normCur === summaryCurrency) {
+      const expectedLocalBase = catalogBaseMinor * impliedFx;
+      if (
+        amountMinor < expectedLocalBase * 0.2 ||
+        amountMinor > expectedLocalBase * 4
+      ) {
+        return false;
+      }
+    }
+
+    return true;
+  };
+
+  if (
+    nextFuture &&
+    isConsistentWithCatalog(
+      nextFuture.amount,
+      nextFuture.currency,
+      nextFuture.currency_explicit
+    )
+  ) {
+    return {
+      nextBillingDate,
+      nextRenewalAmountMinor: nextFuture.amount,
+      currency: nextFuture.currency.trim().toUpperCase(),
+      taxMinor: nextFuture.tax,
+      taxIncluded:
+        nextFuture.tax_inclusive ?? (nextFuture.tax !== null ? true : null),
+      localizedConfirmed: true,
+      fallbackRecurringAmountMinor: catalogBaseMinor,
+      fallbackRecurringCurrency: 'USD',
+    };
+  }
+
+  // If future_payments was omitted or had inconsistent currency metadata, fall
+  // back to new_plan ONLY when its currency and pre-tax recurring amount are
+  // internally consistent and confirmed; otherwise expose verified USD base.
+  if (
+    !nextFuture &&
+    newPlan &&
+    isConsistentWithCatalog(
+      newPlan.recurring_pre_tax_amount,
+      newPlan.currency,
+      Boolean(newPlan.currency)
+    )
+  ) {
+    return {
+      nextBillingDate,
+      nextRenewalAmountMinor: newPlan.recurring_pre_tax_amount,
+      currency: newPlan.currency.trim().toUpperCase(),
+      taxMinor: null,
+      taxIncluded: false,
+      localizedConfirmed: true,
+      fallbackRecurringAmountMinor: catalogBaseMinor,
+      fallbackRecurringCurrency: 'USD',
+    };
+  }
+
+  return {
+    nextBillingDate,
+    nextRenewalAmountMinor: null,
+    currency: null,
+    taxMinor: null,
+    taxIncluded: null,
+    localizedConfirmed: false,
+    fallbackRecurringAmountMinor: catalogBaseMinor,
+    fallbackRecurringCurrency: 'USD',
+  };
+}
+
 function buildPlanChangePreviewPayload(input: {
+  previewId?: string;
+  previewedAt?: string;
+  expiresAt?: string;
   context: VerifiedSubscriptionContext;
   targetPlan: MavlyPlanId;
   targetCycle: MavlyBillingCycle;
@@ -387,12 +529,11 @@ function buildPlanChangePreviewPayload(input: {
   prorationBillingMode: DodoProrationBillingMode;
   isUpgrade: boolean;
   preview: DodoChangePlanPreview;
-  previewedAt?: string;
 }) {
   const previewedAt = input.previewedAt ?? new Date().toISOString();
-  const expiresAt = new Date(
-    Date.parse(previewedAt) + PREVIEW_MAX_AGE_MS
-  ).toISOString();
+  const expiresAt =
+    input.expiresAt ??
+    new Date(Date.parse(previewedAt) + PREVIEW_MAX_AGE_MS).toISOString();
   const summary = input.preview.immediate_charge.summary;
   const totalAmountMinor = summary.total_amount;
   const taxMinor = summary.tax;
@@ -451,13 +592,11 @@ function buildPlanChangePreviewPayload(input: {
     newPlanChargeMinor = Math.round(acc.toNumber());
   }
 
-  const nextFuture = input.preview.future_payments[0] ?? null;
-  const nextPlanRecurring = input.preview.new_plan?.recurring_pre_tax_amount ?? null;
-  const nextBillingDate =
-    nextFuture?.billing_date ?? input.preview.new_plan?.next_billing_date ?? null;
-  const nextRenewalAmountMinor = nextFuture?.amount ?? nextPlanRecurring;
-  const nextRenewalCurrency =
-    nextFuture?.currency ?? input.preview.new_plan?.currency ?? summary.currency;
+  const verifiedFuture = resolveVerifiedFutureRenewal({
+    preview: input.preview,
+    targetPlan: input.targetPlan,
+    targetCycle: input.targetCycle,
+  });
 
   const currentMinor = input.context.currentPlan
     ? authoritativeAmountMinor(input.context.currentPlan, input.context.currentCycle)
@@ -465,7 +604,7 @@ function buildPlanChangePreviewPayload(input: {
   const targetMinor = authoritativeAmountMinor(input.targetPlan, input.targetCycle);
 
   return {
-    previewId: crypto.randomUUID(),
+    previewId: input.previewId ?? crypto.randomUUID(),
     previewedAt,
     expiresAt,
     currentPlan: input.context.currentPlanLabel,
@@ -487,8 +626,12 @@ function buildPlanChangePreviewPayload(input: {
       amountMinor: targetMinor,
       currency: 'USD' as const,
       interval: input.targetCycle,
-      providerRecurringAmountMinor: nextPlanRecurring,
-      providerRecurringCurrency: input.preview.new_plan?.currency ?? null,
+      providerRecurringAmountMinor: verifiedFuture.localizedConfirmed
+        ? input.preview.new_plan?.recurring_pre_tax_amount ?? null
+        : null,
+      providerRecurringCurrency: verifiedFuture.localizedConfirmed
+        ? verifiedFuture.currency
+        : null,
     },
     currentCredits: input.context.currentPlan
       ? MAVLY_PLANS[input.context.currentPlan].monthlyCredits
@@ -510,15 +653,24 @@ function buildPlanChangePreviewPayload(input: {
       lineItems,
     },
     futurePayments: {
-      nextBillingDate,
-      nextRenewalAmountMinor,
-      currency: nextRenewalCurrency,
-      items: input.preview.future_payments.map((fp) => ({
-        billingDate: fp.billing_date,
-        amountMinor: fp.amount,
-        currency: fp.currency,
-        taxMinor: fp.tax,
-      })),
+      nextBillingDate: verifiedFuture.nextBillingDate,
+      nextRenewalAmountMinor: verifiedFuture.nextRenewalAmountMinor,
+      currency: verifiedFuture.currency,
+      taxMinor: verifiedFuture.taxMinor,
+      taxIncluded: verifiedFuture.taxIncluded,
+      localizedConfirmed: verifiedFuture.localizedConfirmed,
+      fallbackRecurringAmountMinor: verifiedFuture.fallbackRecurringAmountMinor,
+      fallbackRecurringCurrency: verifiedFuture.fallbackRecurringCurrency,
+      items: verifiedFuture.localizedConfirmed
+        ? input.preview.future_payments
+            .filter((fp) => Boolean(fp.currency))
+            .map((fp) => ({
+              billingDate: fp.billing_date,
+              amountMinor: fp.amount,
+              currency: fp.currency as string,
+              taxMinor: fp.tax,
+            }))
+        : [],
     },
   };
 }
@@ -526,6 +678,7 @@ function buildPlanChangePreviewPayload(input: {
 export function createBillingRouter(config: ServerConfig): Router {
   const router = Router();
   const billing = new BillingService(config);
+  const previewStore = createPlanChangePreviewStore();
 
   // -------------------------------------------------------------------------
   // Public authoritative plan catalog (never exposes Dodo product IDs)
@@ -1436,9 +1589,17 @@ export function createBillingRouter(config: ServerConfig): Router {
         subscriptionId: context.subscriptionId,
         productId: cycleProductId,
         prorationBillingMode: policy.prorationBillingMode,
+        quantity: 1,
       });
 
+      const previewedAt = new Date().toISOString();
+      const expiresAt = new Date(
+        Date.parse(previewedAt) + PREVIEW_MAX_AGE_MS
+      ).toISOString();
+
       const payload = buildPlanChangePreviewPayload({
+        previewedAt,
+        expiresAt,
         context,
         targetPlan: plan,
         targetCycle,
@@ -1447,6 +1608,40 @@ export function createBillingRouter(config: ServerConfig): Router {
         isUpgrade: policy.isUpgrade,
         preview,
       });
+
+      const saved = await previewStore.createSnapshot(db, {
+        previewId: payload.previewId,
+        userId: auth.user.id,
+        subscriptionId: context.subscriptionId,
+        subscriptionStatus: context.remoteSub.status,
+        currentPlan: context.currentPlanLabel,
+        currentPlanId: context.currentPlan,
+        currentBillingCycle: context.currentCycle,
+        targetProductId: cycleProductId,
+        targetPlan: MAVLY_PLANS[plan].recordName,
+        targetPlanId: plan,
+        targetBillingCycle: targetCycle,
+        quantity: 1,
+        prorationBillingMode: policy.prorationBillingMode,
+        adaptiveCurrencyFeesInclusive: null,
+        discountCodes: [],
+        addons: [],
+        immediateTotalMinor: payload.immediateCharge.totalAmountMinor,
+        chargeCurrency: payload.immediateCharge.currency,
+        subtotalMinor: payload.immediateCharge.subtotalAmountMinor,
+        taxMinor: payload.immediateCharge.taxMinor,
+        settlementAmountMinor: payload.immediateCharge.settlementAmountMinor,
+        settlementCurrency: payload.immediateCharge.settlementCurrency,
+        futureRenewalAmountMinor: payload.futurePayments.nextRenewalAmountMinor,
+        futureRenewalCurrency: payload.futurePayments.currency,
+        futureRenewalTaxMinor: payload.futurePayments.taxMinor,
+        futureRenewalConfirmed: payload.futurePayments.localizedConfirmed,
+        nextBillingDate: payload.futurePayments.nextBillingDate,
+        previewedAt,
+        expiresAt,
+      });
+
+      payload.previewId = saved.previewId;
 
       res.setHeader('Cache-Control', 'no-store');
       res.json({
@@ -1544,22 +1739,87 @@ export function createBillingRouter(config: ServerConfig): Router {
       targetCycle,
     });
 
-    const attemptId = makeAttemptId(body.attemptId);
-    const returnUrl = billingReturnUrl(config, body, {
-      attemptId,
-      kind: 'plan_change',
-    });
+    const bodyPreview =
+      body.preview && typeof body.preview === 'object'
+        ? (body.preview as Record<string, unknown>)
+        : null;
+    const requestedPreviewId =
+      typeof body.previewId === 'string' && body.previewId.trim()
+        ? body.previewId.trim()
+        : bodyPreview &&
+            typeof bodyPreview.previewId === 'string' &&
+            bodyPreview.previewId.trim()
+          ? bodyPreview.previewId.trim()
+          : null;
 
-    try {
-      // Re-validate against live Dodo preview right before mutating so stale
-      // or changed proration totals require renewed customer confirmation.
-      const latestPreview = await dodo.previewChangePlan({
-        subscriptionId: context.subscriptionId,
-        productId: cycleProductId,
-        prorationBillingMode: policy.prorationBillingMode,
-      });
+    let storedSnapshot: PlanChangePreviewSnapshotRecord | null = null;
+    if (requestedPreviewId) {
+      storedSnapshot = await previewStore.getSnapshot(db, requestedPreviewId);
+      if (!storedSnapshot) {
+        sendError(
+          res,
+          404,
+          'PREVIEW_NOT_FOUND',
+          'Your pricing preview could not be found. Please review a fresh quote before confirming.'
+        );
+        return;
+      }
+      if (storedSnapshot.userId !== auth.user.id) {
+        sendError(
+          res,
+          403,
+          'PREVIEW_FORBIDDEN',
+          'This pricing preview does not belong to your account.'
+        );
+        return;
+      }
+      if (storedSnapshot.subscriptionId !== context.subscriptionId) {
+        sendError(
+          res,
+          409,
+          'PREVIEW_SUBSCRIPTION_MISMATCH',
+          'This pricing preview applies to a different subscription.'
+        );
+        return;
+      }
+      if (
+        storedSnapshot.targetPlanId !== plan ||
+        storedSnapshot.targetBillingCycle !== targetCycle ||
+        storedSnapshot.targetProductId !== cycleProductId
+      ) {
+        sendError(
+          res,
+          409,
+          'PREVIEW_PLAN_MISMATCH',
+          'This pricing preview does not match the selected plan or billing cycle.'
+        );
+        return;
+      }
+      if (
+        storedSnapshot.status === 'superseded' ||
+        storedSnapshot.status === 'consumed' ||
+        storedSnapshot.status === 'cancelled'
+      ) {
+        sendError(
+          res,
+          409,
+          'PREVIEW_SUPERSEDED',
+          'This pricing preview is no longer active because a newer quote was issued or already used.'
+        );
+        return;
+      }
+    }
 
-      const latestPreviewData = buildPlanChangePreviewPayload({
+    const persistFreshUpdatedPreview = async (
+      latestPreview: DodoChangePlanPreview
+    ) => {
+      const nowIso = new Date().toISOString();
+      const expIso = new Date(
+        Date.parse(nowIso) + PREVIEW_MAX_AGE_MS
+      ).toISOString();
+      const updatedPayload = buildPlanChangePreviewPayload({
+        previewedAt: nowIso,
+        expiresAt: expIso,
         context,
         targetPlan: plan,
         targetCycle,
@@ -1569,34 +1829,184 @@ export function createBillingRouter(config: ServerConfig): Router {
         preview: latestPreview,
       });
 
-      if (body.preview && typeof body.preview === 'object') {
-        const expected = body.preview as Record<string, unknown>;
+      const saved = await previewStore.createSnapshot(db, {
+        previewId: updatedPayload.previewId,
+        userId: auth.user.id,
+        subscriptionId: context.subscriptionId,
+        subscriptionStatus: context.remoteSub.status,
+        currentPlan: context.currentPlanLabel,
+        currentPlanId: context.currentPlan,
+        currentBillingCycle: context.currentCycle,
+        targetProductId: cycleProductId,
+        targetPlan: MAVLY_PLANS[plan].recordName,
+        targetPlanId: plan,
+        targetBillingCycle: targetCycle,
+        quantity: storedSnapshot?.quantity ?? 1,
+        prorationBillingMode: policy.prorationBillingMode,
+        adaptiveCurrencyFeesInclusive:
+          storedSnapshot?.adaptiveCurrencyFeesInclusive ?? null,
+        discountCodes: storedSnapshot?.discountCodes ?? [],
+        addons: storedSnapshot?.addons ?? [],
+        immediateTotalMinor: updatedPayload.immediateCharge.totalAmountMinor,
+        chargeCurrency: updatedPayload.immediateCharge.currency,
+        subtotalMinor: updatedPayload.immediateCharge.subtotalAmountMinor,
+        taxMinor: updatedPayload.immediateCharge.taxMinor,
+        settlementAmountMinor: updatedPayload.immediateCharge.settlementAmountMinor,
+        settlementCurrency: updatedPayload.immediateCharge.settlementCurrency,
+        futureRenewalAmountMinor:
+          updatedPayload.futurePayments.nextRenewalAmountMinor,
+        futureRenewalCurrency: updatedPayload.futurePayments.currency,
+        futureRenewalTaxMinor: updatedPayload.futurePayments.taxMinor,
+        futureRenewalConfirmed: updatedPayload.futurePayments.localizedConfirmed,
+        nextBillingDate: updatedPayload.futurePayments.nextBillingDate,
+        previewedAt: nowIso,
+        expiresAt: expIso,
+      });
+
+      updatedPayload.previewId = saved.previewId;
+      return updatedPayload;
+    };
+
+    const attemptId = makeAttemptId(body.attemptId);
+    const returnUrl = billingReturnUrl(config, body, {
+      attemptId,
+      kind: 'plan_change',
+    });
+
+    const financialQuantity = storedSnapshot?.quantity ?? 1;
+    const financialAdaptiveInclusive =
+      storedSnapshot?.adaptiveCurrencyFeesInclusive ?? null;
+    const financialDiscounts = storedSnapshot?.discountCodes ?? [];
+    const financialAddons = storedSnapshot?.addons ?? [];
+
+    try {
+      // Re-validate against live Dodo preview right before mutating using
+      // identical financial parameters so stale or materially changed totals
+      // stop before creating a payment link or altering the subscription.
+      const latestPreview = await dodo.previewChangePlan({
+        subscriptionId: context.subscriptionId,
+        productId: cycleProductId,
+        prorationBillingMode: policy.prorationBillingMode,
+        quantity: financialQuantity,
+        adaptiveCurrencyFeesInclusive: financialAdaptiveInclusive,
+        discountCodes: financialDiscounts,
+        addons: financialAddons,
+      });
+
+      const latestPreviewData = buildPlanChangePreviewPayload({
+        previewId: storedSnapshot?.previewId,
+        context,
+        targetPlan: plan,
+        targetCycle,
+        targetProductId: cycleProductId,
+        prorationBillingMode: policy.prorationBillingMode,
+        isUpgrade: policy.isUpgrade,
+        preview: latestPreview,
+      });
+
+      if (storedSnapshot) {
+        const expiresMs = Date.parse(storedSnapshot.expiresAt);
+        const isExpired =
+          storedSnapshot.status === 'expired' ||
+          Number.isNaN(expiresMs) ||
+          Date.now() > expiresMs;
+
+        if (isExpired) {
+          await previewStore.markStatus(db, storedSnapshot.previewId, 'expired');
+          const updatedPreview = await persistFreshUpdatedPreview(latestPreview);
+          res.setHeader('Cache-Control', 'no-store');
+          res.status(409).json({
+            errors: {
+              errorCode: 'PREVIEW_PRICE_CHANGED',
+              errorMessage:
+                'Your pricing preview expired. Review the updated charge before confirming.',
+            },
+            data: {
+              reason: 'PREVIEW_EXPIRED',
+              updatedPreview,
+            },
+          });
+          return;
+        }
+
+        const comparison = comparePreviewFinancials(storedSnapshot, {
+          subscriptionStatus: context.remoteSub.status,
+          targetProductId: cycleProductId,
+          targetBillingCycle: targetCycle,
+          quantity: financialQuantity,
+          prorationBillingMode: policy.prorationBillingMode,
+          adaptiveCurrencyFeesInclusive: financialAdaptiveInclusive,
+          immediateTotalMinor: latestPreviewData.immediateCharge.totalAmountMinor,
+          chargeCurrency: latestPreviewData.immediateCharge.currency,
+          subtotalMinor: latestPreviewData.immediateCharge.subtotalAmountMinor,
+          taxMinor: latestPreviewData.immediateCharge.taxMinor,
+          settlementAmountMinor:
+            latestPreviewData.immediateCharge.settlementAmountMinor,
+          settlementCurrency:
+            latestPreviewData.immediateCharge.settlementCurrency,
+          futureRenewalAmountMinor:
+            latestPreviewData.futurePayments.nextRenewalAmountMinor,
+          futureRenewalCurrency: latestPreviewData.futurePayments.currency,
+          futureRenewalConfirmed:
+            latestPreviewData.futurePayments.localizedConfirmed,
+        });
+
+        if (comparison.materialChange) {
+          await previewStore.markStatus(
+            db,
+            storedSnapshot.previewId,
+            'superseded'
+          );
+          const updatedPreview = await persistFreshUpdatedPreview(latestPreview);
+          res.setHeader('Cache-Control', 'no-store');
+          res.status(409).json({
+            errors: {
+              errorCode: 'PREVIEW_PRICE_CHANGED',
+              errorMessage:
+                'The prorated charge updated since your preview. Review the updated amount before confirming.',
+            },
+            data: {
+              reason: comparison.reason,
+              updatedPreview,
+            },
+          });
+          return;
+        }
+      } else if (bodyPreview) {
         const previewedAtMs =
-          typeof expected.previewedAt === 'string'
-            ? Date.parse(expected.previewedAt)
+          typeof bodyPreview.previewedAt === 'string'
+            ? Date.parse(bodyPreview.previewedAt)
             : Number.NaN;
         const isExpired =
           Number.isNaN(previewedAtMs) ||
           Date.now() - previewedAtMs > PREVIEW_MAX_AGE_MS;
 
         const expectedAmount =
-          typeof expected.totalAmountMinor === 'number' &&
-          Number.isFinite(expected.totalAmountMinor)
-            ? Math.round(expected.totalAmountMinor)
+          typeof bodyPreview.totalAmountMinor === 'number' &&
+          Number.isFinite(bodyPreview.totalAmountMinor)
+            ? Math.round(bodyPreview.totalAmountMinor)
             : null;
         const expectedCurrency =
-          typeof expected.currency === 'string'
-            ? expected.currency.trim().toUpperCase()
+          typeof bodyPreview.currency === 'string'
+            ? bodyPreview.currency.trim().toUpperCase()
             : null;
         const expectedMode =
-          typeof expected.prorationBillingMode === 'string'
-            ? expected.prorationBillingMode.trim()
+          typeof bodyPreview.prorationBillingMode === 'string'
+            ? bodyPreview.prorationBillingMode.trim()
             : null;
 
         const latestSummary = latestPreview.immediate_charge.summary;
+        const tolerance =
+          expectedAmount !== null
+            ? prorationMinorUnitTolerance(
+                latestSummary.currency,
+                expectedAmount,
+                policy.prorationBillingMode
+              )
+            : 0;
         const amountChanged =
           expectedAmount !== null &&
-          expectedAmount !== latestSummary.total_amount;
+          Math.abs(latestSummary.total_amount - expectedAmount) > tolerance;
         const currencyChanged =
           expectedCurrency !== null &&
           expectedCurrency !== latestSummary.currency.toUpperCase();
@@ -1605,6 +2015,7 @@ export function createBillingRouter(config: ServerConfig): Router {
           expectedMode !== policy.prorationBillingMode;
 
         if (isExpired || amountChanged || currencyChanged || modeChanged) {
+          const updatedPreview = await persistFreshUpdatedPreview(latestPreview);
           res.setHeader('Cache-Control', 'no-store');
           res.status(409).json({
             errors: {
@@ -1614,7 +2025,8 @@ export function createBillingRouter(config: ServerConfig): Router {
                 : 'The prorated charge updated since your preview. Review the updated amount before confirming.',
             },
             data: {
-              updatedPreview: latestPreviewData,
+              reason: isExpired ? 'PREVIEW_EXPIRED' : 'PREVIEW_AMOUNT_CHANGED',
+              updatedPreview,
             },
           });
           return;
@@ -1625,6 +2037,10 @@ export function createBillingRouter(config: ServerConfig): Router {
         subscriptionId: context.subscriptionId,
         productId: cycleProductId,
         prorationBillingMode: policy.prorationBillingMode,
+        quantity: financialQuantity,
+        adaptiveCurrencyFeesInclusive: financialAdaptiveInclusive,
+        discountCodes: financialDiscounts,
+        addons: financialAddons,
         onPaymentFailure: policy.onPaymentFailure,
         collectViaPaymentLink: policy.collectViaPaymentLink,
         cancelOlderPaymentLink: policy.collectViaPaymentLink,
@@ -1632,6 +2048,7 @@ export function createBillingRouter(config: ServerConfig): Router {
         returnUrl,
         idempotencyKey: makeIdempotencyKey('mavly_change_plan', [
           auth.user.id,
+          storedSnapshot?.previewId ?? attemptId,
           attemptId,
           context.subscriptionId,
           plan,
@@ -1645,9 +2062,84 @@ export function createBillingRouter(config: ServerConfig): Router {
         latestPreview.immediate_charge.summary.currency || 'USD';
 
       // When Dodo issues a payment link (e.g. 3DS/UPI/mandate or no card charge),
-      // DO NOT switch the plan locally yet. Record the open attempt and hand
-      // the customer to Dodo Checkout so payment completion drives activation.
+      // verify the returned payment amount when readable from Dodo before
+      // handing the customer the checkout URL. DO NOT switch the plan locally yet.
       if (changeResult.payment_link) {
+        if (changeResult.payment_id) {
+          const providerPayment = await dodo
+            .getPayment(changeResult.payment_id)
+            .catch(() => null);
+          if (
+            providerPayment &&
+            providerPayment.total_amount !== null &&
+            providerPayment.currency
+          ) {
+            const approvedBaseMinor =
+              storedSnapshot?.immediateTotalMinor ?? recordedAmountMinor;
+            const approvedBaseCur = (
+              storedSnapshot?.chargeCurrency ?? recordedCurrency
+            ).toUpperCase();
+            const paymentTol = prorationMinorUnitTolerance(
+              providerPayment.currency,
+              approvedBaseMinor,
+              policy.prorationBillingMode
+            );
+            const paymentCurMismatch =
+              providerPayment.currency.trim().toUpperCase() !== approvedBaseCur;
+            const paymentAmtMismatch =
+              Math.abs(providerPayment.total_amount - approvedBaseMinor) >
+              paymentTol;
+
+            if (paymentCurMismatch || paymentAmtMismatch) {
+              if (storedSnapshot) {
+                await previewStore.markStatus(
+                  db,
+                  storedSnapshot.previewId,
+                  'superseded'
+                );
+              }
+              const refreshedPreview = await dodo
+                .previewChangePlan({
+                  subscriptionId: context.subscriptionId,
+                  productId: cycleProductId,
+                  prorationBillingMode: policy.prorationBillingMode,
+                  quantity: financialQuantity,
+                  adaptiveCurrencyFeesInclusive: financialAdaptiveInclusive,
+                  discountCodes: financialDiscounts,
+                  addons: financialAddons,
+                })
+                .catch(() => latestPreview);
+              const updatedPreview =
+                await persistFreshUpdatedPreview(refreshedPreview);
+              res.setHeader('Cache-Control', 'no-store');
+              res.status(409).json({
+                errors: {
+                  errorCode: 'PREVIEW_PRICE_CHANGED',
+                  errorMessage:
+                    'The checkout payment amount differed from your preview. Please review the updated charge before continuing.',
+                },
+                data: {
+                  reason: 'CHECKOUT_AMOUNT_MISMATCH',
+                  updatedPreview,
+                },
+              });
+              return;
+            }
+          }
+        }
+
+        if (storedSnapshot) {
+          await previewStore.markStatus(
+            db,
+            storedSnapshot.previewId,
+            'consumed',
+            {
+              attemptId,
+              providerPaymentId: changeResult.payment_id,
+            }
+          );
+        }
+
         const sessionKey = changeResult.payment_id ?? `pc_${attemptId}`;
         await db
           .rpc('record_checkout_session_v2', {
@@ -1738,6 +2230,18 @@ export function createBillingRouter(config: ServerConfig): Router {
           'Payment did not succeed, so your existing plan was kept unchanged.'
         );
         return;
+      }
+
+      if (storedSnapshot) {
+        await previewStore.markStatus(
+          db,
+          storedSnapshot.previewId,
+          'consumed',
+          {
+            attemptId,
+            providerPaymentId: changeResult.payment_id,
+          }
+        );
       }
 
       const entitlement = await billing.readEntitlement(db, auth.user.id);

@@ -569,15 +569,32 @@ export const MavlyCheckoutProvider: React.FC<MavlyCheckoutProviderProps> = ({
     [accessToken, phase]
   );
 
+  const planChangeInFlightRef = useRef(false);
+
   const startPlanChange = useCallback<StartPlanChange>(
     async ({ plan, cycle, preview }) => {
       if (!accessToken) {
         setMessage('Sign in to change your plan.');
         setPhase('failed');
-        return false;
+        return {
+          ok: false,
+          code: 'UNAUTHENTICATED',
+          message: 'Sign in to change your plan.',
+        };
       }
-      if (phase === 'processing' || phase === 'redirecting') return false;
+      if (
+        planChangeInFlightRef.current ||
+        phase === 'processing' ||
+        phase === 'redirecting'
+      ) {
+        return {
+          ok: false,
+          code: 'REQUEST_IN_PROGRESS',
+          message: 'A plan change request is already in progress.',
+        };
+      }
 
+      planChangeInFlightRef.current = true;
       setMessage(null);
       setPhase('processing');
 
@@ -646,7 +663,9 @@ export const MavlyCheckoutProvider: React.FC<MavlyCheckoutProviderProps> = ({
       } catch (err) {
         if (
           err instanceof BillingApiError &&
-          err.code === 'PREVIEW_PRICE_CHANGED'
+          (err.code === 'PREVIEW_PRICE_CHANGED' ||
+            err.code === 'PREVIEW_EXPIRED' ||
+            err.code === 'PREVIEW_SUPERSEDED')
         ) {
           const errData =
             err.data && typeof err.data === 'object'
@@ -665,16 +684,18 @@ export const MavlyCheckoutProvider: React.FC<MavlyCheckoutProviderProps> = ({
           err instanceof BillingApiError
             ? err.message
             : 'The plan change could not be completed. Your current plan was kept.';
-        setMessage(detail);
-        setPhase('failed');
+        setPhase('idle');
+        setMessage(null);
         return {
           ok: false,
           code: err instanceof BillingApiError ? err.code : 'CHANGE_PLAN_FAILED',
           message: detail,
         };
+      } finally {
+        planChangeInFlightRef.current = false;
       }
     },
-    [accessToken, phase]
+    [accessToken, phase, showPlanSuccessIfUnseen]
   );
 
   const value = React.useMemo(

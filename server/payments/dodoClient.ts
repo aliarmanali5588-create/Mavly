@@ -103,8 +103,15 @@ export interface DodoChangePlanLineItem {
 export interface DodoFuturePaymentItem {
   billing_date: string | null;
   amount: number;
-  currency: string;
+  currency: string | null;
+  currency_explicit: boolean;
   tax: number | null;
+  tax_inclusive: boolean | null;
+}
+
+export interface DodoPlanChangeAddonInput {
+  addon_id: string;
+  quantity: number;
 }
 
 export interface DodoPreviewNewPlan extends DodoSubscription {
@@ -321,28 +328,65 @@ function normalizePreviewNewPlan(
   };
 }
 
-function normalizeFuturePayments(
-  raw: unknown,
-  fallbackCurrency: string
-): DodoFuturePaymentItem[] {
+function normalizeFuturePayments(raw: unknown): DodoFuturePaymentItem[] {
   if (!Array.isArray(raw)) return [];
   const items: DodoFuturePaymentItem[] = [];
   for (const entry of raw) {
     if (!entry || typeof entry !== 'object') continue;
     const row = asRecord(entry);
-    const amount = asNumber(row.total_amount) ?? asNumber(row.amount);
+    const totalVal = asNumber(row.total_amount);
+    const amountVal = asNumber(row.amount);
+    const amount = totalVal ?? amountVal;
     if (amount === null) continue;
+    const explicitCurrency = asString(row.currency);
     items.push({
       billing_date:
         asString(row.billing_date) ??
         asString(row.date) ??
         asString(row.next_billing_date),
       amount: Math.round(amount),
-      currency: asString(row.currency) ?? fallbackCurrency,
+      currency: explicitCurrency,
+      currency_explicit: Boolean(explicitCurrency),
       tax: asNumber(row.tax) !== null ? Math.round(asNumber(row.tax)!) : null,
+      tax_inclusive:
+        typeof row.tax_inclusive === 'boolean'
+          ? row.tax_inclusive
+          : totalVal !== null
+            ? true
+            : null,
     });
   }
   return items;
+}
+
+function buildDodoPlanChangeFinancialBody(input: {
+  productId: string;
+  quantity?: number;
+  prorationBillingMode:
+    | 'prorated_immediately'
+    | 'prorated_immediately_keep_cycle'
+    | 'full_immediately'
+    | 'difference_immediately'
+    | 'do_not_bill';
+  adaptiveCurrencyFeesInclusive?: boolean | null;
+  discountCodes?: string[];
+  addons?: DodoPlanChangeAddonInput[];
+}): Record<string, unknown> {
+  const body: Record<string, unknown> = {
+    product_id: input.productId,
+    quantity: input.quantity ?? 1,
+    proration_billing_mode: input.prorationBillingMode,
+  };
+  if (typeof input.adaptiveCurrencyFeesInclusive === 'boolean') {
+    body.adaptive_currency_fees_inclusive = input.adaptiveCurrencyFeesInclusive;
+  }
+  if (input.discountCodes && input.discountCodes.length > 0) {
+    body.discount_codes = input.discountCodes;
+  }
+  if (input.addons && input.addons.length > 0) {
+    body.addons = input.addons;
+  }
+  return body;
 }
 
 export interface DodoClientOptions {
@@ -644,15 +688,14 @@ export class DodoClient {
       | 'difference_immediately'
       | 'do_not_bill';
     quantity?: number;
+    adaptiveCurrencyFeesInclusive?: boolean | null;
+    discountCodes?: string[];
+    addons?: DodoPlanChangeAddonInput[];
   }): Promise<DodoChangePlanPreview> {
     const payload = await this.request<unknown>(
       'POST',
       `/subscriptions/${encodeURIComponent(input.subscriptionId)}/change-plan/preview`,
-      {
-        product_id: input.productId,
-        quantity: input.quantity ?? 1,
-        proration_billing_mode: input.prorationBillingMode,
-      }
+      buildDodoPlanChangeFinancialBody(input)
     );
 
     const row = asRecord(payload);
@@ -672,10 +715,7 @@ export class DodoClient {
       summaryCurrency
     );
     const newPlan = normalizePreviewNewPlan(row.new_plan, input.subscriptionId);
-    const futurePayments = normalizeFuturePayments(
-      row.future_payments,
-      newPlan?.currency ?? summaryCurrency
-    );
+    const futurePayments = normalizeFuturePayments(row.future_payments);
 
     return {
       immediate_charge: {
@@ -719,6 +759,10 @@ export class DodoClient {
       | 'full_immediately'
       | 'difference_immediately'
       | 'do_not_bill';
+    quantity?: number;
+    adaptiveCurrencyFeesInclusive?: boolean | null;
+    discountCodes?: string[];
+    addons?: DodoPlanChangeAddonInput[];
     onPaymentFailure?: 'prevent_change' | 'apply_change';
     collectViaPaymentLink?: boolean;
     cancelOlderPaymentLink?: boolean;
@@ -727,9 +771,7 @@ export class DodoClient {
     idempotencyKey: string;
   }): Promise<DodoChangePlanResult> {
     const body: Record<string, unknown> = {
-      product_id: input.productId,
-      quantity: 1,
-      proration_billing_mode: input.prorationBillingMode,
+      ...buildDodoPlanChangeFinancialBody(input),
       on_payment_failure: input.onPaymentFailure ?? 'prevent_change',
     };
     if (input.collectViaPaymentLink) {
@@ -741,6 +783,8 @@ export class DodoClient {
       if (input.returnUrl) {
         body.return_url = input.returnUrl;
       }
+    } else if (input.effectiveAt) {
+      body.effective_at = input.effectiveAt;
     }
 
     const payload = await this.request<unknown>(

@@ -460,8 +460,13 @@ export const PricingSection: React.FC<PricingSectionProps> = ({
     message: string;
   } | null>(null);
   const [previewUpdateNotice, setPreviewUpdateNotice] = useState<string | null>(null);
+  const [confirmError, setConfirmError] = useState<string | null>(null);
   const [previewRetryTick, setPreviewRetryTick] = useState(0);
   const [submitting, setSubmitting] = useState(false);
+  const submittingRef = useRef(false);
+  const previewReqSeqRef = useRef(0);
+  const accessTokenRef = useRef(accessToken);
+  accessTokenRef.current = accessToken;
 
   // Sync authoritative plan catalog from backend.
   useEffect(() => {
@@ -519,31 +524,39 @@ export const PricingSection: React.FC<PricingSectionProps> = ({
   const activeCycle: BillingCycle =
     effectiveBillingCycle === 'yearly' ? 'yearly' : 'monthly';
 
-  // Fetch server-computed proration preview whenever confirming a plan change.
+  const pendingMode = pendingAction?.mode ?? null;
+  const pendingPlanId = pendingAction?.plan.id ?? null;
+  const pendingCycle = pendingAction?.cycle ?? null;
+  const hasAccessToken = Boolean(accessToken);
+
+  // Fetch server-computed proration preview strictly once per modal plan/cycle
+  // selection (or explicit retry), ignoring unrelated React rerenders or token refreshes.
   useEffect(() => {
-    if (!pendingAction || pendingAction.mode !== 'plan_change' || !accessToken) {
+    const token = accessTokenRef.current;
+    if (pendingMode !== 'plan_change' || !pendingPlanId || !pendingCycle || !token) {
       setPreview(null);
       setPreviewLoading(false);
       setPreviewError(null);
       setPreviewUpdateNotice(null);
+      setConfirmError(null);
       return;
     }
+
+    const reqSeq = ++previewReqSeqRef.current;
     let cancelled = false;
     setPreviewLoading(true);
-    setPreview(null);
     setPreviewError(null);
     setPreviewUpdateNotice(null);
+    setConfirmError(null);
 
-    void previewBillingPlanChange(
-      accessToken,
-      pendingAction.plan.id,
-      pendingAction.cycle
-    )
+    void previewBillingPlanChange(token, pendingPlanId, pendingCycle)
       .then((next) => {
-        if (!cancelled) setPreview(next);
+        if (!cancelled && reqSeq === previewReqSeqRef.current) {
+          setPreview(next);
+        }
       })
       .catch((err) => {
-        if (!cancelled) {
+        if (!cancelled && reqSeq === previewReqSeqRef.current) {
           setPreview(null);
           if (err instanceof BillingApiError) {
             setPreviewError({ code: err.code, message: err.message });
@@ -557,13 +570,15 @@ export const PricingSection: React.FC<PricingSectionProps> = ({
         }
       })
       .finally(() => {
-        if (!cancelled) setPreviewLoading(false);
+        if (!cancelled && reqSeq === previewReqSeqRef.current) {
+          setPreviewLoading(false);
+        }
       });
 
     return () => {
       cancelled = true;
     };
-  }, [pendingAction, accessToken, previewRetryTick]);
+  }, [pendingMode, pendingPlanId, pendingCycle, hasAccessToken, previewRetryTick]);
 
   useEffect(() => {
     if (!pendingAction) return;
@@ -577,19 +592,22 @@ export const PricingSection: React.FC<PricingSectionProps> = ({
   }, [pendingAction, submitting]);
 
   const handleConfirmAction = async () => {
-    if (!pendingAction || submitting) return;
+    if (!pendingAction || submitting || submittingRef.current) return;
     if (
       pendingAction.mode === 'plan_change' &&
       (previewLoading || previewError || !preview?.previewAvailable || !preview.immediateCharge)
     ) {
       return;
     }
+    submittingRef.current = true;
     setSubmitting(true);
+    setConfirmError(null);
     try {
       if (pendingAction.mode === 'plan_change' && effectiveChangePlan) {
         const snapshot: ChangePlanPreviewSnapshot | undefined =
           preview && preview.immediateCharge
             ? {
+                previewId: preview.previewId,
                 previewedAt: preview.previewedAt,
                 totalAmountMinor: preview.immediateCharge.totalAmountMinor,
                 currency: preview.immediateCharge.currency,
@@ -601,20 +619,50 @@ export const PricingSection: React.FC<PricingSectionProps> = ({
           cycle: pendingAction.cycle,
           preview: snapshot,
         });
-        if (
-          outcome &&
-          typeof outcome === 'object' &&
-          outcome.code === 'PREVIEW_PRICE_CHANGED'
-        ) {
-          if (outcome.updatedPreview) {
-            setPreview(outcome.updatedPreview);
-          } else {
-            setPreviewRetryTick((t) => t + 1);
+        if (outcome === true) {
+          setPendingAction(null);
+          return;
+        }
+        if (outcome && typeof outcome === 'object') {
+          if (outcome.ok) {
+            setPendingAction(null);
+            return;
           }
-          setPreviewUpdateNotice(
+          if (outcome.code === 'REQUEST_IN_PROGRESS') {
+            return;
+          }
+          if (
+            outcome.code === 'PREVIEW_PRICE_CHANGED' ||
+            outcome.code === 'PREVIEW_EXPIRED'
+          ) {
+            if (outcome.updatedPreview) {
+              previewReqSeqRef.current += 1;
+              setPreview(outcome.updatedPreview);
+            } else {
+              setPreviewRetryTick((t) => t + 1);
+            }
+            setPreviewUpdateNotice(
+              outcome.message ||
+                'The prorated charge updated since your preview. Please review the updated amount below before confirming.'
+            );
+            return;
+          }
+          if (outcome.code === 'PREVIEW_SUPERSEDED') {
+            setPreviewRetryTick((t) => t + 1);
+            setPreviewUpdateNotice(
+              outcome.message ||
+                'Your quote was refreshed. Please review the current amount before confirming.'
+            );
+            return;
+          }
+          // Preserve modal and current preview on recoverable errors.
+          setConfirmError(
             outcome.message ||
-              'The prorated charge updated since your preview. Please review the updated amount below before confirming.'
+              'Could not complete the plan change right now. Please try again.'
           );
+          return;
+        }
+        if (outcome === false) {
           return;
         }
       } else if (effectiveSelectPlan) {
@@ -625,6 +673,7 @@ export const PricingSection: React.FC<PricingSectionProps> = ({
       }
       setPendingAction(null);
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
     }
   };
@@ -1100,12 +1149,12 @@ export const PricingSection: React.FC<PricingSectionProps> = ({
               <div className="flex items-center justify-between gap-3 py-3">
                 <span className="text-[var(--color-text-muted)]">New plan</span>
                 <span className="font-semibold text-[var(--color-text-primary)]">
-                  {pendingAction.plan.name} · {pendingAction.cycle === 'yearly' ? 'Yearly' : 'Monthly'}
+                  {pendingAction.plan.name} {pendingAction.cycle === 'yearly' ? 'Yearly' : 'Monthly'}
                 </span>
               </div>
 
               <div className="flex items-center justify-between gap-3 py-3">
-                <span className="text-[var(--color-text-muted)]">Full recurring price</span>
+                <span className="text-[var(--color-text-muted)]">Full recurring base price</span>
                 <span className="font-semibold text-[var(--color-text-primary)] tabular-nums">
                   {pendingAction.cycle === 'yearly'
                     ? `${pendingAction.plan.yearlyAnnualTotal} / year (${pendingAction.plan.yearlyMonthlyEquivalent}/mo)`
@@ -1314,12 +1363,20 @@ export const PricingSection: React.FC<PricingSectionProps> = ({
                             Next renewal
                           </span>
                           <span className="font-medium text-[var(--color-text-secondary)] tabular-nums">
-                            {preview.futurePayments.nextRenewalAmountMinor !== null
-                              ? formatMinorCurrency(
+                            {preview.futurePayments.localizedConfirmed &&
+                            preview.futurePayments.nextRenewalAmountMinor !== null &&
+                            preview.futurePayments.currency
+                              ? `${formatMinorCurrency(
                                   preview.futurePayments.nextRenewalAmountMinor,
-                                  preview.futurePayments.currency ??
-                                    preview.immediateCharge.currency
-                                )
+                                  preview.futurePayments.currency
+                                )}${
+                                  preview.futurePayments.taxIncluded === false
+                                    ? ' + applicable taxes'
+                                    : preview.futurePayments.taxMinor &&
+                                        preview.futurePayments.taxMinor > 0
+                                      ? ' (incl. tax)'
+                                      : ''
+                                }`
                               : pendingAction.cycle === 'yearly'
                                 ? `${pendingAction.plan.yearlyAnnualTotal} / year`
                                 : `${pendingAction.plan.monthlyPrice} / month`}
@@ -1337,6 +1394,20 @@ export const PricingSection: React.FC<PricingSectionProps> = ({
                 </div>
               )}
             </div>
+
+            {confirmError && (
+              <div
+                role="alert"
+                className="mt-3.5 flex items-start gap-2 rounded-xl border border-[var(--color-danger-border)] bg-[var(--color-danger-bg)] p-3 text-[12px] leading-relaxed text-[var(--color-danger)]"
+              >
+                <AlertCircle
+                  aria-hidden="true"
+                  className="mt-0.5 h-4 w-4 shrink-0"
+                  strokeWidth={2}
+                />
+                <span>{confirmError}</span>
+              </div>
+            )}
 
             <div className="mt-3.5 flex items-start gap-2 rounded-xl border border-[var(--color-border)] bg-[var(--color-background)] p-3 text-[12px] leading-relaxed text-[var(--color-text-muted)]">
               <ShieldCheck

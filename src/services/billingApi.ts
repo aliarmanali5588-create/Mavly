@@ -231,11 +231,17 @@ export interface ChangePlanPreview {
     nextBillingDate: string | null;
     nextRenewalAmountMinor: number | null;
     currency: string | null;
+    taxMinor?: number | null;
+    taxIncluded?: boolean | null;
+    localizedConfirmed?: boolean;
+    fallbackRecurringAmountMinor?: number;
+    fallbackRecurringCurrency?: 'USD';
     items: ChangePlanFuturePaymentItem[];
   };
 }
 
 export interface ChangePlanPreviewSnapshot {
+  previewId?: string;
   previewedAt: string;
   totalAmountMinor: number;
   currency: string;
@@ -533,6 +539,7 @@ export async function changeBillingPlan(
       ...(input?.cycle ? { cycle: input.cycle } : {}),
       ...(input?.attemptId ? { attemptId: input.attemptId } : {}),
       ...(input?.returnContext ? { returnContext: input.returnContext } : {}),
+      ...(input?.preview?.previewId ? { previewId: input.preview.previewId } : {}),
       ...(input?.preview ? { preview: input.preview } : {}),
     }),
   });

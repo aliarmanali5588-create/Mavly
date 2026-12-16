@@ -22,12 +22,19 @@ import {
   minorToDecimal,
   sumMinorAmounts,
 } from '../src/lib/currency.ts';
+import {
+  comparePreviewFinancials,
+  prorationMinorUnitTolerance,
+} from '../server/payments/previewStore.ts';
 
 type Row = Record<string, unknown>;
 
 const USER_ID = '22222222-2222-4222-8222-222222222222';
 const USER_EMAIL = 'proration@example.test';
+const OTHER_USER_ID = '33333333-3333-4333-8333-333333333333';
+const OTHER_USER_EMAIL = 'other@example.test';
 const ACCESS_TOKEN = 'test-access-token';
+const OTHER_ACCESS_TOKEN = 'other-access-token';
 
 interface DodoCall {
   method: string;
@@ -47,6 +54,7 @@ interface StubState {
   previewError: { status: number; code: string; message: string } | null;
   changePlanError: { status: number; code: string; message: string } | null;
   changePlanReturnsLink: boolean;
+  paymentDetailsOverride: Partial<Row> | null;
 }
 
 function makeState(): StubState {
@@ -141,6 +149,7 @@ function makeState(): StubState {
     previewError: null,
     changePlanError: null,
     changePlanReturnsLink: true,
+    paymentDetailsOverride: null,
   };
 }
 
@@ -154,10 +163,12 @@ function makeSupabaseStub(state: StubState) {
     res.setHeader('Content-Type', 'application/json');
 
     if (path === '/auth/v1/user') {
+      const authHeader = String(req.headers.authorization ?? '');
+      const isOther = authHeader.includes(OTHER_ACCESS_TOKEN);
       res.end(
         JSON.stringify({
-          id: USER_ID,
-          email: USER_EMAIL,
+          id: isOther ? OTHER_USER_ID : USER_ID,
+          email: isOther ? OTHER_USER_EMAIL : USER_EMAIL,
           aud: 'authenticated',
           role: 'authenticated',
         })
@@ -329,6 +340,25 @@ function makeDodoStub(state: StubState) {
       return;
     }
 
+    if (req.method === 'GET' && path.startsWith('/payments/')) {
+      const paymentId = path.slice('/payments/'.length);
+      if (state.paymentDetailsOverride) {
+        res.end(
+          JSON.stringify({
+            payment_id: paymentId,
+            status: 'requires_payment_method',
+            currency: 'INR',
+            total_amount: 113042,
+            ...state.paymentDetailsOverride,
+          })
+        );
+        return;
+      }
+      res.statusCode = 404;
+      res.end(JSON.stringify({ message: 'Payment not found', code: 'NOT_FOUND' }));
+      return;
+    }
+
     res.statusCode = 404;
     res.end(JSON.stringify({ message: 'not found' }));
   });
@@ -403,12 +433,17 @@ async function withServer<T>(
   }
 }
 
-async function postJson(baseUrl: string, path: string, payload: Row) {
+async function postJson(
+  baseUrl: string,
+  path: string,
+  payload: Row,
+  token: string = ACCESS_TOKEN
+) {
   const res = await fetch(`${baseUrl}${path}`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
-      Authorization: `Bearer ${ACCESS_TOKEN}`,
+      Authorization: `Bearer ${token}`,
     },
     body: JSON.stringify(payload),
   });
@@ -780,4 +815,347 @@ test('13. DodoClient.previewChangePlan normalizes new_plan even when subscriptio
   assert.equal(preview.immediate_charge.line_items[0].total_amount, 241158);
   assert.equal(preview.new_plan?.subscription_id, 'sub_123');
   assert.equal(preview.new_plan?.recurring_pre_tax_amount, 241158);
+});
+
+test('14. Persisted previewId: unchanged preview confirms cleanly; consumed ID cannot be double-clicked', async () => {
+  const state = makeState();
+  await withServer(state, async (baseUrl) => {
+    const prevRes = await postJson(baseUrl, '/api/billing/change-plan/preview', {
+      plan: 'pro',
+      cycle: 'monthly',
+    });
+    assert.equal(prevRes.status, 200);
+    const previewData = prevRes.body.data as Row;
+    const previewId = String(previewData.previewId);
+    assert.ok(previewId);
+
+    const confirmRes = await postJson(baseUrl, '/api/billing/change-plan', {
+      plan: 'pro',
+      cycle: 'monthly',
+      previewId,
+      attemptId: 'att_first_confirm',
+    });
+    assert.equal(confirmRes.status, 200);
+    assert.equal((confirmRes.body.data as Row).requiresPaymentAction, true);
+
+    // Double-click / replay of the same consumed previewId must be rejected cleanly.
+    const replayRes = await postJson(baseUrl, '/api/billing/change-plan', {
+      plan: 'pro',
+      cycle: 'monthly',
+      previewId,
+      attemptId: 'att_second_confirm',
+    });
+    assert.equal(replayRes.status, 409);
+    assert.equal((replayRes.body.errors as Row).errorCode, 'PREVIEW_SUPERSEDED');
+  });
+});
+
+test('15. Material change issues new previewId, rejects stale ID, and accepts updatedPreviewId', async () => {
+  const state = makeState();
+  await withServer(state, async (baseUrl) => {
+    const prevRes = await postJson(baseUrl, '/api/billing/change-plan/preview', {
+      plan: 'pro',
+      cycle: 'monthly',
+    });
+    assert.equal(prevRes.status, 200);
+    const firstPreview = prevRes.body.data as Row;
+    const firstPreviewId = String(firstPreview.previewId);
+
+    // Dodo price increases materially (₹1,130.42 -> ₹1,185.00) before user confirms.
+    const summary = (state.previewResponse.immediate_charge as Row).summary as Row;
+    summary.total_amount = 118500;
+
+    const firstConfirm = await postJson(baseUrl, '/api/billing/change-plan', {
+      plan: 'pro',
+      cycle: 'monthly',
+      previewId: firstPreviewId,
+      attemptId: 'att_mat_1',
+    });
+    assert.equal(firstConfirm.status, 409);
+    assert.equal((firstConfirm.body.errors as Row).errorCode, 'PREVIEW_PRICE_CHANGED');
+
+    const updatedPreview = (firstConfirm.body.data as Row).updatedPreview as Row;
+    const updatedPreviewId = String(updatedPreview.previewId);
+    assert.ok(updatedPreviewId);
+    assert.notEqual(updatedPreviewId, firstPreviewId);
+    assert.equal((updatedPreview.immediateCharge as Row).totalAmountMinor, 118500);
+
+    // Trying to reuse the old superseded previewId must be rejected without calling change-plan.
+    const staleConfirm = await postJson(baseUrl, '/api/billing/change-plan', {
+      plan: 'pro',
+      cycle: 'monthly',
+      previewId: firstPreviewId,
+      attemptId: 'att_mat_stale',
+    });
+    assert.equal(staleConfirm.status, 409);
+    assert.equal((staleConfirm.body.errors as Row).errorCode, 'PREVIEW_SUPERSEDED');
+    assert.equal(
+      state.dodoRequests.some((r) => r.path.endsWith('/change-plan')),
+      false
+    );
+
+    // Confirming with the NEW updatedPreviewId succeeds on the first try.
+    const finalConfirm = await postJson(baseUrl, '/api/billing/change-plan', {
+      plan: 'pro',
+      cycle: 'monthly',
+      previewId: updatedPreviewId,
+      attemptId: 'att_mat_2',
+    });
+    assert.equal(finalConfirm.status, 200);
+    assert.equal((finalConfirm.body.data as Row).requiresPaymentAction, true);
+  });
+});
+
+test('16. Minor time-based proration drift (1-5 paise) does NOT trap customer in PREVIEW_PRICE_CHANGED loop', async () => {
+  const state = makeState();
+  await withServer(state, async (baseUrl) => {
+    const prevRes = await postJson(baseUrl, '/api/billing/change-plan/preview', {
+      plan: 'pro',
+      cycle: 'monthly',
+    });
+    const firstPreview = prevRes.body.data as Row;
+    const previewId = String(firstPreview.previewId);
+
+    // Simulate 15 seconds elapsing under prorated_immediately: 113042 -> 113044 (+2 paise)
+    const summary = (state.previewResponse.immediate_charge as Row).summary as Row;
+    summary.total_amount = 113044;
+
+    const confirmRes = await postJson(baseUrl, '/api/billing/change-plan', {
+      plan: 'pro',
+      cycle: 'monthly',
+      previewId,
+      attemptId: 'att_minor_drift',
+    });
+    assert.equal(confirmRes.status, 200);
+    assert.equal((confirmRes.body.data as Row).requiresPaymentAction, true);
+  });
+});
+
+test('17. Cross-user previewId is rejected with 403 PREVIEW_FORBIDDEN and zero data leak', async () => {
+  const state = makeState();
+  await withServer(state, async (baseUrl) => {
+    const prevRes = await postJson(baseUrl, '/api/billing/change-plan/preview', {
+      plan: 'pro',
+      cycle: 'monthly',
+    });
+    assert.equal(prevRes.status, 200);
+    const victimPreviewId = String((prevRes.body.data as Row).previewId);
+
+    // Add an active subscription for the other user so subscription check passes first.
+    state.subscriptions.push({
+      provider_subscription_id: 'sub_other_user',
+      user_id: OTHER_USER_ID,
+      plan: 'Starter',
+      status: 'active',
+      billing_cycle: 'monthly',
+      provider_product_id: 'pdt_starter_monthly',
+      current_period_end: state.subscriptions[0].current_period_end,
+    });
+    state.entitlements.push({
+      mavly_user_id: OTHER_USER_ID,
+      plan: 'Starter',
+      status: 'active',
+      provider: 'dodo',
+      provider_subscription_id: 'sub_other_user',
+      billing_cycle: 'monthly',
+      current_period_end: state.subscriptions[0].current_period_end,
+    });
+
+    const hijackRes = await postJson(
+      baseUrl,
+      '/api/billing/change-plan',
+      {
+        plan: 'pro',
+        cycle: 'monthly',
+        previewId: victimPreviewId,
+      },
+      OTHER_ACCESS_TOKEN
+    );
+    assert.equal(hijackRes.status, 403);
+    assert.equal((hijackRes.body.errors as Row).errorCode, 'PREVIEW_FORBIDDEN');
+    assert.equal(hijackRes.body.data, null);
+  });
+});
+
+test('18. Final checkout payment amount mismatch stops redirect and demands renewed confirmation', async () => {
+  const state = makeState();
+  // Dodo preview quoted 113042 INR, but GET /payments/:id returns 125000 INR.
+  state.paymentDetailsOverride = {
+    total_amount: 125000,
+    currency: 'INR',
+  };
+
+  await withServer(state, async (baseUrl) => {
+    const prevRes = await postJson(baseUrl, '/api/billing/change-plan/preview', {
+      plan: 'pro',
+      cycle: 'monthly',
+    });
+    const previewId = String((prevRes.body.data as Row).previewId);
+
+    const confirmRes = await postJson(baseUrl, '/api/billing/change-plan', {
+      plan: 'pro',
+      cycle: 'monthly',
+      previewId,
+      attemptId: 'att_mismatch_1',
+    });
+    assert.equal(confirmRes.status, 409);
+    assert.equal((confirmRes.body.errors as Row).errorCode, 'PREVIEW_PRICE_CHANGED');
+    assert.equal(state.checkoutSessions.length, 0);
+  });
+});
+
+test('19. Corrupted/mislabeled futurePayments currency (327792 paired with USD for $29 plan) falls back safely to $29/month', async () => {
+  const state = makeState();
+  // Reproduce the exact reported bug: Dodo returns 327792 (INR paise + 18% GST)
+  // paired with currency: USD (or omitted currency falling back to new_plan.currency USD).
+  state.previewResponse.future_payments = [
+    {
+      billing_date: '2027-01-16T00:00:00Z',
+      amount: 327792,
+      currency: 'USD',
+      tax: 50002,
+    },
+  ];
+  (state.previewResponse.new_plan as Row).currency = 'USD';
+  (state.previewResponse.new_plan as Row).recurring_pre_tax_amount = 277790;
+
+  await withServer(state, async (baseUrl) => {
+    const res = await postJson(baseUrl, '/api/billing/change-plan/preview', {
+      plan: 'pro',
+      cycle: 'monthly',
+    });
+    assert.equal(res.status, 200);
+    const data = res.body.data as Row;
+    const future = data.futurePayments as Row;
+    assert.equal(future.localizedConfirmed, false);
+    assert.equal(future.nextRenewalAmountMinor, null);
+    assert.equal(future.currency, null);
+    assert.equal(future.fallbackRecurringAmountMinor, 2900);
+    assert.equal(future.fallbackRecurringCurrency, 'USD');
+    assert.equal(future.nextBillingDate, '2027-01-16T00:00:00Z');
+  });
+});
+
+test('20. FuturePayments without explicit currency on item never inherits USD from new_plan for localized INR amount', async () => {
+  const state = makeState();
+  state.previewResponse.future_payments = [
+    {
+      billing_date: '2027-01-16T00:00:00Z',
+      amount: 327792,
+      tax: 50002,
+    },
+  ];
+  (state.previewResponse.new_plan as Row).currency = 'USD';
+  (state.previewResponse.new_plan as Row).recurring_pre_tax_amount = 277790;
+
+  await withServer(state, async (baseUrl) => {
+    const res = await postJson(baseUrl, '/api/billing/change-plan/preview', {
+      plan: 'pro',
+      cycle: 'monthly',
+    });
+    assert.equal(res.status, 200);
+    const future = (res.body.data as Row).futurePayments as Row;
+    assert.equal(future.localizedConfirmed, false);
+    assert.equal(future.nextRenewalAmountMinor, null);
+    assert.equal(future.currency, null);
+    assert.equal(future.fallbackRecurringAmountMinor, 2900);
+  });
+});
+
+test('21. Currency-aware proration rounding tolerance & financial comparison rules', () => {
+  assert.equal(
+    prorationMinorUnitTolerance('INR', 113042, 'prorated_immediately'),
+    5
+  );
+  assert.equal(
+    prorationMinorUnitTolerance('USD', 2900, 'prorated_immediately'),
+    2
+  );
+  assert.equal(
+    prorationMinorUnitTolerance('JPY', 1500, 'prorated_immediately'),
+    1
+  );
+  assert.equal(
+    prorationMinorUnitTolerance('USD', 2900, 'full_immediately'),
+    0
+  );
+
+  const base = {
+    subscriptionStatus: 'active',
+    targetProductId: 'pdt_pro_monthly',
+    targetBillingCycle: 'monthly' as const,
+    quantity: 1,
+    prorationBillingMode: 'prorated_immediately' as const,
+    adaptiveCurrencyFeesInclusive: null,
+    immediateTotalMinor: 113042,
+    chargeCurrency: 'INR',
+    subtotalMinor: 95798,
+    taxMinor: 17244,
+    settlementAmountMinor: 1357,
+    settlementCurrency: 'USD',
+    futureRenewalAmountMinor: 284567,
+    futureRenewalCurrency: 'INR',
+    futureRenewalConfirmed: true,
+  };
+
+  // 2-paisa time drift is tolerated
+  const driftRes = comparePreviewFinancials(base, {
+    ...base,
+    immediateTotalMinor: 113044,
+    subtotalMinor: 95800,
+  });
+  assert.equal(driftRes.materialChange, false);
+
+  // ₹20 material price increase triggers materialChange
+  const materialRes = comparePreviewFinancials(base, {
+    ...base,
+    immediateTotalMinor: 115042,
+    subtotalMinor: 97798,
+  });
+  assert.equal(materialRes.materialChange, true);
+  assert.equal(materialRes.reason, 'immediate_charge_changed');
+});
+
+test('22. Stored previewId expires after 5-minute TTL and returns fresh previewId for confirmation', async (t) => {
+  const state = makeState();
+  const baseNow = Date.now();
+  t.mock.timers.enable({ apis: ['Date'], now: baseNow });
+  try {
+    await withServer(state, async (baseUrl) => {
+      const prevRes = await postJson(baseUrl, '/api/billing/change-plan/preview', {
+        plan: 'pro',
+        cycle: 'monthly',
+      });
+      assert.equal(prevRes.status, 200);
+      const firstId = String((prevRes.body.data as Row).previewId);
+
+      // Advance clock past the 5-minute TTL.
+      t.mock.timers.tick(6 * 60 * 1000);
+
+      const expiredConfirm = await postJson(baseUrl, '/api/billing/change-plan', {
+        plan: 'pro',
+        cycle: 'monthly',
+        previewId: firstId,
+        attemptId: 'att_ttl_1',
+      });
+      assert.equal(expiredConfirm.status, 409);
+      assert.equal((expiredConfirm.body.errors as Row).errorCode, 'PREVIEW_PRICE_CHANGED');
+      assert.equal((expiredConfirm.body.data as Row).reason, 'PREVIEW_EXPIRED');
+
+      const refreshed = (expiredConfirm.body.data as Row).updatedPreview as Row;
+      const newId = String(refreshed.previewId);
+      assert.ok(newId);
+      assert.notEqual(newId, firstId);
+
+      const confirmUpdated = await postJson(baseUrl, '/api/billing/change-plan', {
+        plan: 'pro',
+        cycle: 'monthly',
+        previewId: newId,
+        attemptId: 'att_ttl_2',
+      });
+      assert.equal(confirmUpdated.status, 200);
+    });
+  } finally {
+    t.mock.timers.reset();
+  }
 });
