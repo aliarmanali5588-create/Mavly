@@ -43,7 +43,7 @@ import {
 } from './context/AccountStatusContext';
 import { sanitizeRedirectPath } from './lib/authOAuth';
 import { MavlyLogo } from './components/MavlyLogo';
-import { SpeedInsights } from '@vercel/speed-insights/next';
+import { SpeedInsights } from '@vercel/speed-insights/react';
 
 // Route and below-fold sections load on demand so the landing page does not
 // parse dashboard, workspace, admin or auth code up front.
