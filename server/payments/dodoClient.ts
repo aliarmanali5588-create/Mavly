@@ -782,9 +782,7 @@ export class DodoClient {
     if (input.collectViaPaymentLink) {
       body.collect_via_payment_link = true;
       body.effective_at = input.effectiveAt ?? 'immediately';
-      if (input.cancelOlderPaymentLink !== undefined) {
-        body.cancel_older_payment_link = input.cancelOlderPaymentLink;
-      }
+      body.cancel_older_payment_link = input.cancelOlderPaymentLink ?? true;
       if (input.returnUrl) {
         body.return_url = input.returnUrl;
       }

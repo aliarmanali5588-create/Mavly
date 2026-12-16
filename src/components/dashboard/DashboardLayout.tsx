@@ -44,6 +44,11 @@ const DashboardInvitePage = lazy(() =>
     default: m.DashboardInvitePage,
   })),
 );
+const DashboardRecentWebsitesPage = lazy(() =>
+  import('./DashboardRecentWebsitesPage').then((m) => ({
+    default: m.DashboardRecentWebsitesPage,
+  })),
+);
 const DashboardPricingPage = lazy(() =>
   import('./DashboardSecondaryPages').then((m) => ({
     default: m.DashboardPricingPage,
@@ -389,6 +394,21 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({
                   null
                 )
               }
+            />
+          )}
+
+          {activeRoute === '/dashboard/recent-websites' && (
+            <DashboardRecentWebsitesPage
+              liveProjects={liveProjects}
+              liveProjectsLoading={liveProjectsLoading}
+              liveProjectsError={liveProjectsError}
+              isSignedIn={Boolean(accessToken)}
+              onRefreshLiveProjects={() => void refreshLiveProjects()}
+              onOpenLiveProject={(projectId) =>
+                onNavigate(`/projectworkspace?project=${encodeURIComponent(projectId)}`)
+              }
+              onNavigateLogin={() => onNavigate('/login')}
+              onNavigateHome={() => handleNavigateDashboard('/dashboard', null)}
             />
           )}
 

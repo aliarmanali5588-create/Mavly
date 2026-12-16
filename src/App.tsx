@@ -569,6 +569,7 @@ function AppRoutes() {
   const DASHBOARD_ROUTES: DashboardRoute[] = [
     '/dashboard',
     '/dashboard/templates',
+    '/dashboard/recent-websites',
     '/dashboard/websites',
     '/dashboard/credits',
     '/dashboard/pricing',

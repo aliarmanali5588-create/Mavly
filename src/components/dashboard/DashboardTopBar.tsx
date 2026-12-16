@@ -21,6 +21,7 @@ interface DashboardTopBarProps {
 const ROUTE_TITLES: Partial<Record<DashboardRoute, string>> = {
   '/dashboard': 'Home',
   '/dashboard/templates': 'Templates',
+  '/dashboard/recent-websites': 'Recent Websites',
   '/dashboard/websites': 'All Websites',
   '/dashboard/credits': 'Credits',
   '/dashboard/pricing': 'Pricing',

@@ -3,6 +3,7 @@ export type DashboardRoute =
   | '/dashboard/templates'
   | `/dashboard/templates/${string}`
   | '/dashboard/websites'
+  | '/dashboard/recent-websites'
   | '/dashboard/credits'
   | '/dashboard/pricing'
   | '/dashboard/settings/account'

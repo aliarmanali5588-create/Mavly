@@ -56,6 +56,12 @@ const PRIMARY_NAV = [
   { id: 'home', label: 'Home', icon: House, route: '/dashboard' as DashboardRoute },
   { id: 'templates', label: 'Templates', icon: LayoutTemplate, route: '/dashboard/templates' as DashboardRoute },
   {
+    id: 'recent',
+    label: 'Recent Websites',
+    icon: Globe,
+    route: '/dashboard/recent-websites' as DashboardRoute,
+  },
+  {
     id: 'websites',
     label: 'All Websites',
     icon: Folder,
@@ -137,9 +143,6 @@ export const DashboardSidebar: React.FC<DashboardSidebarProps> = ({
       : 'Loading balance';
   const desktopProfileTriggerRef = useRef<HTMLButtonElement>(null);
   const mobileProfileTriggerRef = useRef<HTMLButtonElement>(null);
-
-  const recentLiveProjects = liveProjects.slice(0, 3);
-  const recentWebsites = websites.slice(0, 3);
 
   const renderSidebarContent = (
     collapsed: boolean,
@@ -312,90 +315,8 @@ export const DashboardSidebar: React.FC<DashboardSidebarProps> = ({
             })}
           </nav>
 
-          {/* C. Recent Websites */}
-          {!collapsed ? (
-            <div className="mt-6 border-t border-[var(--color-divider)] pt-4">
-              <div className="mb-2 flex items-center justify-between px-2">
-                <span className="text-[11px] font-medium tracking-[0.06em] uppercase text-[var(--color-text-muted)]">
-                  Recent Websites
-                </span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    onNavigateDashboard('/dashboard');
-                    if (isMobileDrawer) onCloseMobile();
-                  }}
-                  aria-label="Start new website prompt"
-                  title="Start new website"
-                  className="flex h-5 w-5 cursor-pointer items-center justify-center rounded text-[var(--color-text-muted)] transition-colors duration-150 hover:bg-[var(--color-accent-tint-soft)] hover:text-[var(--color-text-primary)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)]"
-                >
-                  <Plus className="h-3.5 w-3.5" strokeWidth={2} />
-                </button>
-              </div>
-
-              {recentLiveProjects.length > 0 ? (
-                <div className="space-y-1">
-                  {recentLiveProjects.map((project) => (
-                    <button
-                      key={project.projectId}
-                      type="button"
-                      onClick={() => {
-                        onNavigateExternalRoute(
-                          `/projectworkspace?project=${encodeURIComponent(
-                            project.projectId
-                          )}`
-                        );
-                        if (isMobileDrawer) onCloseMobile();
-                      }}
-                      className="flex w-full cursor-pointer items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[13px] text-[var(--color-text-secondary)] transition-colors duration-150 hover:bg-[var(--color-accent-tint-soft)] hover:text-[var(--color-text-primary)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)]"
-                    >
-                      <Globe
-                        className="h-3.5 w-3.5 shrink-0 text-[var(--color-accent)]"
-                        strokeWidth={1.8}
-                      />
-                      <span className="truncate">{project.label}</span>
-                    </button>
-                  ))}
-                </div>
-              ) : recentWebsites.length === 0 ? (
-                <p className="px-2 py-2 text-[12px] text-[var(--color-text-muted)]">
-                  No websites yet.
-                </p>
-              ) : (
-                <div className="space-y-1">
-                  {recentWebsites.map((project) => {
-                    const isHighlighted =
-                      activeRoute === '/dashboard/websites' &&
-                      highlightedWebsiteId === project.id;
-                    return (
-                      <button
-                        key={project.id}
-                        type="button"
-                        onClick={() => {
-                          onNavigateDashboard('/dashboard/websites', project.id);
-                          if (isMobileDrawer) onCloseMobile();
-                        }}
-                        className={`flex w-full cursor-pointer items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[13px] transition-colors duration-150 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)] ${
-                          isHighlighted
-                            ? 'bg-[var(--color-accent-tint)] font-medium text-[var(--color-text-primary)]'
-                            : 'text-[var(--color-text-secondary)] hover:bg-[var(--color-accent-tint-soft)] hover:text-[var(--color-text-primary)]'
-                        }`}
-                      >
-                        <Globe
-                          className={`h-3.5 w-3.5 shrink-0 ${
-                            isHighlighted ? 'text-[var(--color-accent)]' : 'text-[var(--color-text-muted)]'
-                          }`}
-                          strokeWidth={1.8}
-                        />
-                        <span className="truncate">{project.name}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-          ) : (
-            <div className="my-4 border-t border-[var(--color-divider)]" />
+          {collapsed && (
+            <div className="my-3 border-t border-[var(--color-divider)]" />
           )}
         </div>
       </div>
