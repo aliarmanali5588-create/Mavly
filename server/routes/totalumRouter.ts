@@ -633,6 +633,78 @@ function normalizeRemoteCreditLimits(
   };
 }
 
+/**
+ * Resolves the development preview URL from a Get Project response.
+ *
+ * v2 (current engine) follows the official reference order —
+ * preview.temporalLinkUrl || preview.url || temporalDevelopmentProjectUrl —
+ * and NEVER falls back to a stale stored URL: Totalum rotates the temporal
+ * preview URL monthly and after project activity, so a stored value is only
+ * ever a fallback for legacy projects that report no URL at all.
+ *
+ * Legacy projects follow `developmentUrlFieldToUse`, which is a FIELD NAME,
+ * not a URL: "cachedDevelopmentUrl" means read data.cachedDevelopmentUrl
+ * (the static snapshot served while the sandbox is archived), otherwise read
+ * data.temporalDevelopmentProjectUrl.
+ */
+function resolveTotalumPreviewUrl(
+  raw: Record<string, unknown> | null,
+  storedPreviewUrl: string | null | undefined
+): { url: string | null; source: string } {
+  const r = raw ?? {};
+  const preview = asObject(r.preview);
+  const isV2 = asString(r.engineVersion)?.toLowerCase() === 'v2';
+
+  if (isV2) {
+    const candidates: Array<[string, unknown]> = [
+      ['preview.temporalLinkUrl', preview?.temporalLinkUrl],
+      ['preview.url', preview?.url],
+      ['temporalDevelopmentProjectUrl', r.temporalDevelopmentProjectUrl],
+    ];
+    for (const [source, value] of candidates) {
+      const normalized = normalizeTotalumUrl(value);
+      if (normalized) return { url: normalized, source };
+    }
+    // v2 with no URL anywhere: never serve a stale stored value.
+    return { url: null, source: 'none' };
+  }
+
+  // Legacy: developmentUrlFieldToUse selects WHICH FIELD to read.
+  const field = asString(r.developmentUrlFieldToUse);
+  const selected: unknown =
+    field === 'cachedDevelopmentUrl'
+      ? r.cachedDevelopmentUrl
+      : r.temporalDevelopmentProjectUrl;
+  const selectedUrl = normalizeTotalumUrl(selected);
+  if (selectedUrl) {
+    return { url: selectedUrl, source: field === 'cachedDevelopmentUrl' ? 'cachedDevelopmentUrl' : 'temporalDevelopmentProjectUrl' };
+  }
+  // The selected field can be empty; fall back to the other documented one
+  // before considering any stale stored value.
+  const fallbackField =
+    field === 'cachedDevelopmentUrl'
+      ? r.temporalDevelopmentProjectUrl
+      : r.cachedDevelopmentUrl;
+  const fallbackUrl = normalizeTotalumUrl(fallbackField);
+  if (fallbackUrl) {
+    return { url: fallbackUrl, source: 'fallback-field' };
+  }
+  const stored = normalizeTotalumUrl(storedPreviewUrl);
+  if (stored) return { url: stored, source: 'stored' };
+  return { url: null, source: 'none' };
+}
+
+/** Redacted log of a preview URL: origin + pathname only, never queries. */
+function redactPreviewUrl(value: string | null): string | null {
+  if (!value) return null;
+  try {
+    const u = new URL(value);
+    return `${u.origin}${u.pathname}`;
+  } catch {
+    return '<unparseable>';
+  }
+}
+
 function normalizeRemoteProjectSnapshot(
   raw: Record<string, unknown> | null,
   dbRow: TotalumProjectRecord
@@ -642,10 +714,30 @@ function normalizeRemoteProjectSnapshot(
   const deployment = asObject(r.deployment);
   const lastBuildError = asObject(r.lastBuildError);
 
-  const previewUrl =
-    normalizeTotalumUrl(r.temporalDevelopmentProjectUrl) ??
-    normalizeTotalumUrl(preview?.url) ??
-    normalizeTotalumUrl(dbRow.preview_url);
+  const resolved = resolveTotalumPreviewUrl(raw, dbRow.preview_url);
+  const previewUrl = resolved.url;
+  if (raw) {
+    // Temporary diagnostic (preview root-cause investigation): tells us, for
+    // every project read, which field produced the URL and whether the stored
+    // mapping was stale. Logs no secrets and no query parameters.
+    console.info('[preview-diag] snapshot', {
+      projectId: dbRow.project_id,
+      engineVersion: asString(r.engineVersion) ?? null,
+      agentProcessStatus: asString(r.agentProcessStatus) ?? null,
+      agentServerStatus: asString(r.agentServerStatus) ?? null,
+      previewStatus: asString(preview?.status) ?? null,
+      previewDeployState: asString(preview?.deployState) ?? null,
+      developmentUrlFieldToUse: asString(r.developmentUrlFieldToUse) ?? null,
+      selectedField: resolved.source,
+      selectedUrl: redactPreviewUrl(previewUrl),
+      storedUrl: redactPreviewUrl(dbRow.preview_url),
+      storedStale: Boolean(
+        previewUrl &&
+          dbRow.preview_url &&
+          normalizeTotalumUrl(dbRow.preview_url) !== previewUrl
+      ),
+    });
+  }
   // Only the persisted Vercel-confirmed URL can be a customer production URL.
   // Totalum's `productionProjectUrl` is preview/runtime hosting and is ignored.
   const productionUrl = sanitizeCustomerProductionUrl(dbRow.production_url);
@@ -713,13 +805,12 @@ function buildProjectDbPatch(
   previous: TotalumProjectRecord
 ): ProjectDbPatch {
   const r = remote ?? {};
-  const preview = asObject(r.preview);
   const deployment = asObject(r.deployment);
   const lastBuildError = asObject(r.lastBuildError);
 
-  const previewUrl =
-    normalizeTotalumUrl(r.temporalDevelopmentProjectUrl) ??
-    normalizeTotalumUrl(preview?.url);
+  // Same resolution contract as the snapshot: v2 never re-persists a stale
+  // stored URL; legacy honours developmentUrlFieldToUse.
+  const previewUrl = resolveTotalumPreviewUrl(remote, previous.preview_url).url;
   const agentStatus =
     asString(r.agentProcessStatus) ?? asString(r.agentStatus);
   const deploymentStatus = asString(deployment?.status);
@@ -1396,11 +1487,33 @@ export function createTotalumRouter(config: ServerConfig): Router {
         rawPath.includes('\0') ||
         rawPath.split('/').includes('..')
       ) {
+        // Temporary diagnostic (preview root-cause investigation): the exact
+        // value being rejected, with queries never logged.
+        console.warn('[preview-diag] proxy rejected rawPath', {
+          projectId,
+          rawPath: rawPath.slice(0, 300),
+          reason:
+            !rawPath.startsWith('/')
+              ? 'not-root-relative'
+              : rawPath.startsWith('//')
+                ? 'protocol-relative'
+                : rawPath.includes('\0')
+                  ? 'nul-byte'
+                  : 'dot-segment',
+          basePath,
+          baseOrigin: baseUrl.origin,
+        });
         res.status(400).type('text/plain').send('Invalid preview path.');
         return;
       }
       const targetUrl = buildPreviewTargetUrl(baseUrl.origin, basePath, rawPath);
       if (!targetUrl || targetUrl.origin !== baseUrl.origin) {
+        console.warn('[preview-diag] proxy target build failed', {
+          projectId,
+          rawPath: rawPath.slice(0, 300),
+          basePath,
+          baseOrigin: baseUrl.origin,
+        });
         res.status(400).type('text/plain').send('Invalid preview path.');
         return;
       }

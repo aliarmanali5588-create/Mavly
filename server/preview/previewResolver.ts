@@ -119,17 +119,41 @@ function readString(value: unknown): string | null {
   return typeof value === 'string' && value.trim() ? value.trim() : null;
 }
 
-/** Extracts the current preview URL from a Totalum project payload. */
+/**
+ * Extracts the current preview URL from a Totalum Get Project payload.
+ *
+ * Follows the official contract:
+ * - v2 projects: preview.temporalLinkUrl || preview.url ||
+ *   temporalDevelopmentProjectUrl.
+ * - Legacy projects: `developmentUrlFieldToUse` is a FIELD NAME, not a URL.
+ *   "cachedDevelopmentUrl" means read data.cachedDevelopmentUrl (the static
+ *   snapshot served while the sandbox is archived); otherwise read
+ *   data.temporalDevelopmentProjectUrl. The other documented field is used
+ *   as a fallback when the selected one is empty.
+ */
 export function extractTotalumPreviewUrl(
   data: Record<string, unknown> | null
 ): string | null {
   if (!data) return null;
   const preview = asRecord(data.preview);
-  const candidates = [
-    data.temporalDevelopmentProjectUrl,
-    preview?.url,
-    data.previewUrl,
-  ];
+  const isV2 =
+    typeof data.engineVersion === 'string' &&
+    data.engineVersion.toLowerCase() === 'v2';
+
+  let candidates: unknown[];
+  if (isV2) {
+    candidates = [
+      preview?.temporalLinkUrl,
+      preview?.url,
+      data.temporalDevelopmentProjectUrl,
+    ];
+  } else {
+    const useCached = data.developmentUrlFieldToUse === 'cachedDevelopmentUrl';
+    candidates = useCached
+      ? [data.cachedDevelopmentUrl, data.temporalDevelopmentProjectUrl]
+      : [data.temporalDevelopmentProjectUrl, data.cachedDevelopmentUrl];
+  }
+
   for (const candidate of candidates) {
     const sanitized = sanitizeApprovedPreviewUrl(candidate);
     if (sanitized) return sanitized.url;
