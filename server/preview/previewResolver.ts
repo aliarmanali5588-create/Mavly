@@ -150,8 +150,18 @@ export function extractTotalumPreviewUrl(
   } else {
     const useCached = data.developmentUrlFieldToUse === 'cachedDevelopmentUrl';
     candidates = useCached
-      ? [data.cachedDevelopmentUrl, data.temporalDevelopmentProjectUrl]
-      : [data.temporalDevelopmentProjectUrl, data.cachedDevelopmentUrl];
+      ? [
+          data.cachedDevelopmentUrl,
+          data.temporalDevelopmentProjectUrl,
+          preview?.temporalLinkUrl,
+          preview?.url,
+        ]
+      : [
+          data.temporalDevelopmentProjectUrl,
+          data.cachedDevelopmentUrl,
+          preview?.temporalLinkUrl,
+          preview?.url,
+        ];
   }
 
   for (const candidate of candidates) {

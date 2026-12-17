@@ -14,9 +14,11 @@ export function buildPreviewPageUrl(options: {
   path: string;
   snapshotId?: string | null;
 }): string {
+  const normalizedPath = options.path || '/';
   const params = new URLSearchParams();
   params.set('token', options.token);
-  params.set('path', options.path || '/');
+  params.set('path', normalizedPath);
+  params.set('previewPath', normalizedPath);
   if (options.snapshotId) params.set('snapshot', options.snapshotId);
   return `${options.proxyPath}/${encodeURIComponent(options.projectId)}?${params.toString()}`;
 }

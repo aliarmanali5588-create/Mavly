@@ -1479,17 +1479,36 @@ export function createTotalumRouter(config: ServerConfig): Router {
       }
       const basePath = normalizeBasePath(payload.bp);
 
-      const rawPath =
-        typeof req.query.path === 'string' && req.query.path ? req.query.path : '/';
+      const resolveRawPath = (): string => {
+        if (typeof req.query.previewPath === 'string' && req.query.previewPath) {
+          return req.query.previewPath;
+        }
+        if (typeof req.query.path === 'string') {
+          return req.query.path || '/';
+        }
+        if (Array.isArray(req.query.path)) {
+          const rewriteSlugA = `totalum/design-preview/${projectId}`;
+          const rewriteSlugB = `totalum/design-preview/${encodeURIComponent(projectId)}`;
+          const candidates = req.query.path.filter(
+            (entry): entry is string =>
+              typeof entry === 'string' &&
+              entry !== rewriteSlugA &&
+              entry !== rewriteSlugB
+          );
+          if (candidates.length === 0) return '/';
+          if (candidates.length === 1) return candidates[0] || '/';
+          return '//ambiguous-preview-path';
+        }
+        return '/';
+      };
+      const rawPath = resolveRawPath();
       if (
         !rawPath.startsWith('/') ||
         rawPath.startsWith('//') ||
         rawPath.includes('\0') ||
         rawPath.split('/').includes('..')
       ) {
-        // Temporary diagnostic (preview root-cause investigation): the exact
-        // value being rejected, with queries never logged.
-        console.warn('[preview-diag] proxy rejected rawPath', {
+        console.warn('[design-system] proxy rejected rawPath', {
           projectId,
           rawPath: rawPath.slice(0, 300),
           reason:
@@ -1508,7 +1527,7 @@ export function createTotalumRouter(config: ServerConfig): Router {
       }
       const targetUrl = buildPreviewTargetUrl(baseUrl.origin, basePath, rawPath);
       if (!targetUrl || targetUrl.origin !== baseUrl.origin) {
-        console.warn('[preview-diag] proxy target build failed', {
+        console.warn('[design-system] proxy target build failed', {
           projectId,
           rawPath: rawPath.slice(0, 300),
           basePath,

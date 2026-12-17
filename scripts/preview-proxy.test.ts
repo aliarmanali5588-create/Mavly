@@ -361,6 +361,81 @@ test('preview-session URL built for the iframe uses path "/" and is accepted by 
   // Parse the way Express/qs would:
   const parsed = new URLSearchParams(url.split('?')[1]!);
   assert.equal(parsed.get('path'), '/');
+  assert.equal(parsed.get('previewPath'), '/');
   assert.ok(parsed.get('path')!.startsWith('/'));
   assert.ok(!parsed.get('path')!.startsWith('//'));
+});
+
+test('vercel.json API rewrite does not capture :path* so ?path= query params reach Express intact', () => {
+  const vercelConfig = JSON.parse(fs.readFileSync('vercel.json', 'utf8')) as {
+    rewrites?: Array<{ source?: string; destination?: string }>;
+  };
+  const apiRewrite = vercelConfig.rewrites?.find((rule) => rule.destination === '/api');
+  assert.ok(apiRewrite, 'vercel.json must define a rewrite to /api');
+  assert.doesNotMatch(
+    apiRewrite.source ?? '',
+    /:path\*/,
+    'vercel.json /api rewrite must not name its wildcard :path*, which overwrites req.query.path'
+  );
+});
+
+test('preview proxy survives proxy-injected path slugs when previewPath or array path is present, while blocking traversal', async () => {
+  const db = await makeDb();
+  await seedOwnedProject(db);
+  await withServer(db, async (base) => {
+    const token = signToken({
+      pid: PROJECT_ID,
+      base: PREVIEW_ORIGIN,
+      exp: Date.now() + 30 * 60 * 1000,
+    });
+
+    // 1. Simulated Vercel :path* overwrite where path=totalum/design-preview/<pid>
+    //    alongside previewPath=/ emitted by buildPreviewPageUrl.
+    const clobberedParams = new URLSearchParams();
+    clobberedParams.set('token', token);
+    clobberedParams.set('path', `totalum/design-preview/${PROJECT_ID}`);
+    clobberedParams.set('previewPath', '/');
+    const clobberedRes = await fetch(
+      `${base}/api/totalum/design-preview/${encodeURIComponent(PROJECT_ID)}?${clobberedParams}`
+    );
+    assert.ok(
+      clobberedRes.status === 200 || clobberedRes.status === 302,
+      `previewPath=/ must recover from proxy path collision, got ${clobberedRes.status}`
+    );
+
+    // 2. Simulated rewrite appending path=totalum/design-preview/<pid> alongside path=/about.
+    const arrayParams = new URLSearchParams();
+    arrayParams.append('token', token);
+    arrayParams.append('path', `totalum/design-preview/${PROJECT_ID}`);
+    arrayParams.append('path', '/about');
+    const arrayRes = await fetch(
+      `${base}/api/totalum/design-preview/${encodeURIComponent(PROJECT_ID)}?${arrayParams}`
+    );
+    assert.notEqual(
+      arrayRes.status,
+      400,
+      'array containing rewrite artifact and legitimate /about path must not return 400 Invalid preview path.'
+    );
+
+    // 3. Traversal via previewPath or duplicate conflicting path params must still return 400.
+    const badPreviewPathParams = new URLSearchParams();
+    badPreviewPathParams.set('token', token);
+    badPreviewPathParams.set('path', '/');
+    badPreviewPathParams.set('previewPath', '/../etc/passwd');
+    const badPreviewPathRes = await fetch(
+      `${base}/api/totalum/design-preview/${encodeURIComponent(PROJECT_ID)}?${badPreviewPathParams}`
+    );
+    assert.equal(badPreviewPathRes.status, 400);
+    assert.equal(await badPreviewPathRes.text(), 'Invalid preview path.');
+
+    const ambiguousParams = new URLSearchParams();
+    ambiguousParams.append('token', token);
+    ambiguousParams.append('path', '/');
+    ambiguousParams.append('path', '/../etc/passwd');
+    const ambiguousRes = await fetch(
+      `${base}/api/totalum/design-preview/${encodeURIComponent(PROJECT_ID)}?${ambiguousParams}`
+    );
+    assert.equal(ambiguousRes.status, 400);
+    assert.equal(await ambiguousRes.text(), 'Invalid preview path.');
+  });
 });
