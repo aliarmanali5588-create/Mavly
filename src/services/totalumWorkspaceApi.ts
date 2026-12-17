@@ -433,22 +433,6 @@ export function createDesignPreviewSession(
   );
 }
 
-export function generateAiDesignSystem(
-  accessToken: string,
-  projectId: string,
-  prompt: string
-): Promise<{ designSystem: ProjectDesignSystem }> {
-  return requestTotalumApi<{ designSystem: ProjectDesignSystem }>(
-    projectPath(projectId, '/design-system/generate'),
-    accessToken,
-    {
-      method: 'POST',
-      body: { prompt },
-      timeoutMs: 60000,
-    }
-  );
-}
-
 export type { TotalumProjectSummary };
 
 export interface HostingDnsInstruction {

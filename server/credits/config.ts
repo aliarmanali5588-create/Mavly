@@ -19,6 +19,12 @@ export interface CreditEngineSettings {
   conversionApproved: boolean;
   /** Normalized decimal string, or null when missing/invalid. */
   conversionRate: string | null;
+  /**
+   * Authoritative Totalum->Mavly multiplier from
+   * TOTALUM_TO_MAVLY_CREDIT_MULTIPLIER. Server-side only; never sent to the
+   * browser. When set it overrides MAVLY_CREDIT_CONVERSION_RATE.
+   */
+  totalumToMavlyMultiplier: string | null;
   /** Minimum credits reserved before a generation run. */
   reservationCredits: string;
   /**
@@ -136,7 +142,17 @@ export function resolveCreditEngineSettings(
 
   const enabled = readFlag(env.CREDIT_ENGINE_ENABLED);
   const conversionApproved = readFlag(env.MAVLY_CREDIT_CONVERSION_APPROVED);
-  const rate = parsePositiveDecimal(env.MAVLY_CREDIT_CONVERSION_RATE);
+  const rawMultiplier = (env.TOTALUM_TO_MAVLY_CREDIT_MULTIPLIER ?? '').trim();
+  const multiplier = rawMultiplier ? parsePositiveDecimal(rawMultiplier) : null;
+  if (rawMultiplier && !multiplier) {
+    errors.push(
+      'TOTALUM_TO_MAVLY_CREDIT_MULTIPLIER is invalid; it must be a positive decimal.'
+    );
+  }
+  // The explicit multiplier is authoritative when configured. The legacy
+  // MAVLY_CREDIT_CONVERSION_RATE remains for staged rollout/backward
+  // compatibility; there is no hardcoded fallback.
+  const rate = multiplier ?? parsePositiveDecimal(env.MAVLY_CREDIT_CONVERSION_RATE);
   const reservation =
     parsePositiveDecimal(env.MAVLY_GENERATION_RESERVATION_CREDITS) ??
     new Decimal(DEFAULT_GENERATION_RESERVATION_CREDITS);
@@ -190,6 +206,7 @@ export function resolveCreditEngineSettings(
     enabled,
     conversionApproved,
     conversionRate: rate ? rate.toString() : null,
+    totalumToMavlyMultiplier: multiplier ? multiplier.toString() : null,
     reservationCredits: reservation.toString(),
     generationMaxAuthorizedCredits: maxAuthorized
       ? maxAuthorized.toString()

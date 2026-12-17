@@ -8,6 +8,7 @@ import {
   type DemoWebsiteProject,
 } from './dashboardData';
 import { useAuth } from '../../context/AuthContext';
+import { fetchEntitlements } from '../../services/entitlementsApi';
 import {
   listTotalumProjects,
   renameTotalumProject,
@@ -143,6 +144,12 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({
   const [liveProjectsError, setLiveProjectsError] = useState<string | null>(
     null
   );
+  // Server-side plan project limit (admin/plan-configured). null = no limit
+  // configured for the effective plan; the resolver is the only source.
+  const [projectLimit, setProjectLimit] = useState<number | null>(null);
+  const [projectLimitPlanName, setProjectLimitPlanName] = useState<
+    string | null
+  >(null);
   const [highlightedWebsiteId, setHighlightedWebsiteId] = useState<
     string | null
   >(null);
@@ -227,6 +234,40 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({
   useEffect(() => {
     void refreshLiveProjects();
   }, [refreshLiveProjects]);
+
+  // The project limit comes from the authoritative entitlement resolver,
+  // never from client-side inference. A failed read simply shows no limit.
+  useEffect(() => {
+    let cancelled = false;
+    if (!accessToken) {
+      setProjectLimit(null);
+      setProjectLimitPlanName(null);
+      return;
+    }
+    fetchEntitlements(accessToken)
+      .then((entitlements) => {
+        if (cancelled) return;
+        const configured = entitlements.configuredLimits ?? [];
+        const limit = configured.includes('projects')
+          ? Number(entitlements.limits?.projects ?? NaN)
+          : Number.NaN;
+        setProjectLimit(Number.isFinite(limit) && limit >= 0 ? limit : null);
+        setProjectLimitPlanName(
+          typeof entitlements.planName === 'string' && entitlements.planName
+            ? entitlements.planName
+            : null
+        );
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setProjectLimit(null);
+          setProjectLimitPlanName(null);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [accessToken]);
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -374,6 +415,9 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({
                 onNavigate(`/projectworkspace?project=${encodeURIComponent(projectId)}`);
               }}
               onNavigateLogin={() => onNavigate('/login')}
+              onNavigateToPricing={() =>
+                handleNavigateDashboard('/dashboard/pricing', null)
+              }
               onNavigateToTemplates={() =>
                 handleNavigateDashboard('/dashboard/templates', null)
               }
@@ -419,6 +463,11 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({
               liveProjectsLoading={liveProjectsLoading}
               liveProjectsError={liveProjectsError}
               isSignedIn={Boolean(accessToken)}
+              projectLimit={projectLimit}
+              planName={projectLimitPlanName}
+              onUpgradePlans={() =>
+                handleNavigateDashboard('/dashboard/pricing', null)
+              }
               onRefreshLiveProjects={() => void refreshLiveProjects()}
               onRenameLiveProject={handleRenameLiveProject}
               onOpenLiveProject={(projectId) =>

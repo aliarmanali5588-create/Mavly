@@ -707,6 +707,7 @@ function AppRoutes() {
           onPromptChange={setPrompt}
           focusTrigger={focusTrigger}
           onNavigateToLogin={() => navigateTo('/login')}
+          onNavigateToPricing={() => navigateToSection('pricing')}
           onNavigateToWorkspace={(projectId) =>
             navigateTo(
               `${PROJECT_WORKSPACE_ROUTE}?project=${encodeURIComponent(projectId)}`

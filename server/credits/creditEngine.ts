@@ -11,10 +11,7 @@ import {
 import type { CreditEngineSettings } from './config.ts';
 import { monthlyCreditsForPlan } from './allowances.ts';
 import { getCreditEngineV2Settings } from './v2/config.ts';
-import {
-  observeGenerationShadow,
-  settleGenerationV2,
-} from './v2/settlementService.ts';
+import { observeGenerationShadow } from './v2/settlementService.ts';
 
 /**
  * The server-side credit engine.
@@ -1526,57 +1523,22 @@ export class CreditEngine {
       };
     }
 
-    // Credit Engine V2 actual-cost path. Runs only when V2 is explicitly
-    // enabled, approved and valid. An enabled-but-invalid V2 configuration
-    // fails closed instead of silently using the legacy conversion.
+    // Cost and margin (Credit Engine V2) are internal reporting only. They
+    // never decide the customer charge. The customer charge is always the
+    // verified Totalum usage multiplied by the configured rate.
     const v2 = this.serverConfig
       ? getCreditEngineV2Settings(this.serverConfig)
       : null;
-    if (v2?.enabled && !v2.active) {
-      return {
-        ok: false,
-        code: 'CREDIT_ENGINE_V2_CONFIG_ERROR',
-        message:
-          v2.errors.join(' ') ||
-          'Credit Engine V2 is enabled but not approved/configured correctly.',
-      };
-    }
-    if (v2?.active && this.serverConfig) {
-      if (!parsed) {
-        return {
-          ok: true,
-          charged: '0.00000000',
-          duplicate: false,
-          pending: true,
-          unbilled: '0.00000000',
-          state: 'usage_pending',
-        };
-      }
-      return settleGenerationV2({
-        config: this.serverConfig,
-        admin,
-        operationId: input.operationId,
-        userId: input.userId,
-        projectId: input.metadata?.projectId
-          ? String(input.metadata.projectId)
-          : '',
-        totalumProjectId: input.metadata?.totalumProjectId
-          ? String(input.metadata.totalumProjectId)
-          : '',
-        runId: input.runId,
-        totalumCredits: parsed,
-        description: input.description,
-        metadata: input.metadata,
-        taskState: input.taskState ?? null,
-      });
-    }
 
     const rate = this.conversionRate();
     const mavlyCredits = parsed
       ? convertTotalumToMavly(parsed, rate)
       : null;
-    const authorized = this.engineSettings.generationMaxAuthorizedCredits;
 
+    // Never pass an authorization or reservation cap: a reservation is a
+    // temporary hold only. Insufficient balance is handled atomically by
+    // credit_engine_settle (charge up to available, record the remainder as
+    // outstanding and mark reconciliation required).
     const { data, error } = await admin.rpc(
       'credit_engine_settle_generation',
       {
@@ -1589,10 +1551,18 @@ export class CreditEngine {
         p_description:
           input.description ??
           (parsed
-            ? `Generation run ${input.runId ?? ''} (${parsed.toString()} Totalum credits)`
+            ? `Generation run ${input.runId ?? ''} (${parsed.toString()} Totalum credits × ${rate})`
             : 'Generation usage pending'),
-        p_metadata: input.metadata ?? {},
-        p_authorized_credits: authorized,
+        p_metadata: {
+          ...(input.metadata ?? {}),
+          appliedMultiplier: rate,
+          verifiedTotalumCredits: parsed ? toLedgerString(parsed) : null,
+          calculatedMavlyCredits: mavlyCredits
+            ? toLedgerString(mavlyCredits)
+            : null,
+          usageSource: '/projects/:projectId/agent/status',
+        },
+        p_authorized_credits: null,
       }
     );
     if (error || !data) {
@@ -1618,7 +1588,7 @@ export class CreditEngine {
         message: 'The settlement was rejected by the database.',
       };
     }
-    if (v2?.shadowMode && !v2.active && this.serverConfig && parsed) {
+    if (v2 && (v2.shadowMode || v2.enabled) && this.serverConfig && parsed) {
       try {
         await observeGenerationShadow({
           config: this.serverConfig,

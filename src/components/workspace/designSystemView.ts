@@ -1,8 +1,10 @@
 import {
   buildDesignSystemCss,
   fontStack,
-  getPalettePreset,
   getThemePresetConfig,
+  getVisualStyle,
+  radiusClassFor,
+  resolveDesignPalette,
   type DesignColors,
   type ProjectDesignSystem,
 } from '../../../shared/designSystem';
@@ -14,79 +16,92 @@ import {
   type ThemePreset,
 } from './workspaceData';
 
-export const COLOR_TOKEN_LABELS: Array<{ key: keyof DesignColors; label: string }> = [
-  { key: 'pageBackground', label: 'Page background' },
-  { key: 'surfacePrimary', label: 'Primary surface' },
-  { key: 'surfaceSecondary', label: 'Secondary surface' },
-  { key: 'sectionBackground', label: 'Section background' },
-  { key: 'textPrimary', label: 'Primary text' },
-  { key: 'textSecondary', label: 'Secondary text' },
-  { key: 'textMuted', label: 'Muted text' },
-  { key: 'accentPrimary', label: 'Accent primary' },
-  { key: 'accentSecondary', label: 'Accent secondary' },
-  { key: 'accentHover', label: 'Accent hover' },
-  { key: 'accentTint', label: 'Accent tint' },
-  { key: 'borderPrimary', label: 'Border primary' },
-  { key: 'borderSecondary', label: 'Border secondary' },
-  { key: 'inputBackground', label: 'Input background' },
-  { key: 'focusRing', label: 'Focus ring' },
-  { key: 'headingColor', label: 'Heading color' },
-  { key: 'linkColor', label: 'Link color' },
-];
+export const COLOR_TOKEN_LABELS: Array<{ key: keyof DesignColors; label: string }> =
+  (Object.entries({
+    pageBackground: 'Page background',
+    surfacePrimary: 'Primary surface',
+    surfaceSecondary: 'Secondary surface',
+    sectionBackground: 'Section background',
+    textPrimary: 'Primary text',
+    textSecondary: 'Secondary text',
+    textMuted: 'Muted text',
+    accentPrimary: 'Accent primary',
+    accentSecondary: 'Accent secondary',
+    accentHover: 'Accent hover',
+    accentTint: 'Accent tint',
+    borderPrimary: 'Border primary',
+    borderSecondary: 'Border secondary',
+    inputBackground: 'Input background',
+    focusRing: 'Focus ring',
+    headingColor: 'Heading color',
+    linkColor: 'Link color',
+  }) as Array<[keyof DesignColors, string]>).map(([key, label]) => ({ key, label }));
 
 export function themeViewFromDesign(design: ProjectDesignSystem): ThemePreset {
-  const config = getThemePresetConfig(design.themePreset);
+  const style = design.visualStyle;
+  const definition = getVisualStyle(style.id);
+  const legacyConfig = getThemePresetConfig(design.themePreset);
+  const cardRadius = design.components?.cards?.radius || style.cardRadius;
+  const buttonRadius = design.components?.buttons?.radius || style.buttonRadius;
+  const isLegacyPreset = design.themePreset !== style.id && legacyConfig.id === design.themePreset;
+  const surfaceTint =
+    style.surfaceTreatment === 'soft' ||
+    style.surfaceTreatment === 'clay' ||
+    style.cardAppearance === 'soft' ||
+    style.cardAppearance === 'clay'
+      ? 'tinted'
+      : style.surfaceTreatment === 'grid' || style.cardAppearance === 'grid'
+        ? 'grid'
+        : 'default';
   return {
-    id: config.id === 'structured-grid' ? 'structured-mono' : config.id,
-    name: config.name,
-    subtitle: config.subtitle,
-    radiusClass: config.radiusClass,
-    buttonRadiusClass: config.buttonRadiusClass,
-    headingTracking: design.typography.headingLetterSpacing || config.headingTracking,
-    borderWidthClass: config.borderWidthClass,
-    surfaceTint: config.surfaceTint,
+    id: design.themePreset,
+    name: isLegacyPreset ? legacyConfig.name : definition.name,
+    subtitle: isLegacyPreset ? legacyConfig.subtitle : definition.description,
+    radiusClass: radiusClassFor(cardRadius),
+    buttonRadiusClass: radiusClassFor(buttonRadius),
+    headingTracking: design.typography.headingLetterSpacing,
+    borderWidthClass:
+      style.borderWidth === '0px'
+        ? 'border-0'
+        : style.borderWidth === '2px'
+          ? 'border-2'
+          : style.borderWidth === '1.5px'
+            ? 'border-[1.5px]'
+            : 'border',
+    surfaceTint,
+    cardShadowClass:
+      style.shadowIntensity === 'none'
+        ? 'shadow-none'
+        : style.shadowIntensity === 'strong'
+          ? 'shadow-2xl'
+          : style.shadowIntensity === 'medium'
+            ? 'shadow-lg'
+            : 'shadow-sm',
   };
 }
 
 export function paletteViewFromDesign(design: ProjectDesignSystem): ColorPalettePreset {
-  const preset = getPalettePreset(design.colorPalette);
-  const colors = design.colors;
-  const swatches = [
-    { label: 'Canvas', hex: colors.pageBackground },
-    { label: 'Surface', hex: colors.surfacePrimary },
-    { label: 'Accent', hex: colors.accentPrimary },
-    { label: 'Ink', hex: colors.textPrimary },
-    { label: 'Tint', hex: colors.accentTint },
-  ];
-  if (preset) {
-    return {
-      id: preset.id,
-      name: preset.name,
-      description: preset.description,
-      background: colors.pageBackground,
-      surface: colors.surfacePrimary,
-      accent: colors.accentPrimary,
-      accentContrast: preset.accentContrast,
-      text: colors.textPrimary,
-      muted: colors.textMuted,
-      softSurface: colors.surfaceSecondary,
-      border: colors.borderPrimary,
-      swatches,
-    };
-  }
+  const definition = resolveDesignPalette(design);
+  const tokens = definition.tokens;
   return {
-    id: 'custom',
-    name: 'Custom Palette',
-    description: 'Custom semantic colors applied across the website',
-    background: colors.pageBackground,
-    surface: colors.surfacePrimary,
-    accent: colors.accentPrimary,
-    accentContrast: '#FFFFFF',
-    text: colors.textPrimary,
-    muted: colors.textMuted,
-    softSurface: colors.surfaceSecondary,
-    border: colors.borderPrimary,
-    swatches,
+    id: definition.id,
+    name: definition.name,
+    description: definition.description,
+    background: tokens.background,
+    surface: tokens.surface,
+    accent: tokens.primary,
+    accentContrast: tokens.primaryForeground,
+    text: tokens.textPrimary,
+    muted: tokens.textSecondary,
+    softSurface: tokens.surfaceMuted,
+    border: tokens.border,
+    swatches: [
+      { label: 'Canvas', hex: tokens.background },
+      { label: 'Surface', hex: tokens.surface },
+      { label: 'Accent', hex: tokens.primary },
+      { label: 'Ink', hex: tokens.textPrimary },
+      { label: 'Tint', hex: tokens.accent },
+    ],
   };
 }
 

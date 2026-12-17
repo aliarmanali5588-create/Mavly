@@ -1,18 +1,111 @@
-export const DESIGN_SYSTEM_VERSION = 1;
+export {
+  COLOR_TOKEN_GROUPS,
+  COLOR_TOKEN_KEYS,
+  COLOR_TOKEN_LABELS,
+  CURATED_PALETTE_IDS,
+  DEFAULT_TYPOGRAPHY,
+  FONT_BY_FAMILY,
+  FONT_CATALOG,
+  FONT_CATEGORIES,
+  FONT_PAIRINGS,
+  INITIAL_PALETTE_IDS,
+  LEGACY_THEME_ALIASES,
+  MAX_PALETTE_SEED,
+  PALETTE_COMBINATION_COUNT,
+  VISUAL_STYLES,
+  VISUAL_STYLE_IDS,
+  contrastRatio,
+  createInitialPaletteBatch,
+  ensureContrast,
+  fontStack,
+  generatePaletteBatch,
+  getFontPairing,
+  getVisualStyle,
+  hexToRgb,
+  hexToRgbString,
+  hslToHex,
+  isHexColor,
+  isSupportedPaletteId,
+  loadGoogleFontsStylesheet,
+  mixHex,
+  normalizeHexColor,
+  relativeLuminance,
+  resolvePalette,
+  resolveVisualStyleId,
+  rgbToHex,
+  shadeHex,
+  validatePaletteContrast,
+  validatePaletteTokens,
+  validateTokenStructure,
+  visualStyleStateFrom,
+  defaultComponentsForStyle,
+  defaultVisualStyleState,
+} from './designEngine';
 
-export type ThemePresetId =
-  | 'architectural-porcelain'
-  | 'editorial-sharp'
-  | 'soft-atelier'
-  | 'structured-grid';
+import {
+  COLOR_TOKEN_KEYS,
+  CURATED_PALETTE_IDS,
+  DEFAULT_TYPOGRAPHY,
+  FONT_BY_FAMILY,
+  FONT_PAIRINGS,
+  INITIAL_PALETTE_IDS,
+  LEGACY_THEME_ALIASES,
+  VISUAL_STYLES,
+  VISUAL_STYLE_IDS,
+  contrastRatio,
+  defaultComponentsForStyle,
+  defaultVisualStyleState,
+  fontStack,
+  getFontPairing,
+  getVisualStyle,
+  hexToRgbString,
+  isSupportedPaletteId,
+  loadGoogleFontsStylesheet,
+  normalizeHexColor,
+  resolvePalette,
+  resolveVisualStyleId,
+  shadeHex,
+  validatePaletteContrast,
+  validateTokenStructure,
+  visualStyleStateFrom,
+  type CardAppearance,
+  type ColorTokenKey,
+  type ColorTokens,
+  type ComponentThemeConfig,
+  type DesignMode,
+  type DesignTypography,
+  type FontCategory,
+  type FontOption,
+  type HoverBehavior,
+  type InputAppearance,
+  type NavAppearance,
+  type OverlayAppearance,
+  type PaletteDefinition,
+  type SurfaceTreatment,
+  type TextTransformOption,
+  type TransitionBehavior,
+  type TypographyRoleConfig,
+  type VisualStyleDefinition,
+  type VisualStyleState,
+} from './designEngine';
 
-export type PalettePresetId =
-  | 'verdant-sage'
-  | 'nordic-slate'
-  | 'terracotta-linen'
-  | 'espresso-stone'
-  | 'midnight-indigo'
-  | 'custom';
+export type {
+  ColorTokenKey,
+  ColorTokens,
+  ComponentThemeConfig,
+  DesignMode,
+  DesignTypography,
+  FontCategory,
+  FontOption,
+  TextTransformOption,
+  TypographyRoleConfig,
+  VisualStyleState,
+};
+
+export const DESIGN_SYSTEM_VERSION = 2;
+
+export type ThemePresetId = string;
+export type PalettePresetId = string;
 
 export interface DesignColors {
   pageBackground: string;
@@ -34,17 +127,6 @@ export interface DesignColors {
   linkColor: string;
 }
 
-export interface DesignTypography {
-  headingFontFamily: string;
-  bodyFontFamily: string;
-  headingFontWeight: number;
-  bodyFontWeight: number;
-  headingLineHeight: number;
-  bodyLineHeight: number;
-  headingLetterSpacing: string;
-  bodyLetterSpacing: string;
-}
-
 export interface DesignLayout {
   layoutPreset: string;
   containerWidth: string;
@@ -61,49 +143,34 @@ export interface DesignLayout {
   buttonStyle: string;
 }
 
+export interface DesignPaletteMeta {
+  id: string;
+  name: string;
+  description: string;
+}
+
+export interface CustomPaletteTokens {
+  light: ColorTokens;
+  dark: ColorTokens;
+}
+
 export interface ProjectDesignSystem {
   version: number;
   projectId: string;
+  mode: DesignMode;
+  palette: DesignPaletteMeta;
+  customPalette: CustomPaletteTokens | null;
+  typography: DesignTypography;
+  visualStyle: VisualStyleState;
+  components: ComponentThemeConfig;
+  // Legacy v1 compatibility fields kept in sync for existing components.
   themePreset: ThemePresetId;
   colorPalette: PalettePresetId;
   colors: DesignColors;
-  typography: DesignTypography;
   layout: DesignLayout;
   updatedAt: string;
   revision: number;
 }
-
-export interface FontOption {
-  family: string;
-  category: 'sans-serif' | 'serif' | 'display';
-  weights: number[];
-  stack: string;
-}
-
-export const FONT_CATALOG: readonly FontOption[] = [
-  { family: 'DM Sans', category: 'sans-serif', weights: [400, 500, 600, 700], stack: "'DM Sans', ui-sans-serif, system-ui, sans-serif" },
-  { family: 'Inter', category: 'sans-serif', weights: [300, 400, 500, 600, 700, 800], stack: "'Inter', ui-sans-serif, system-ui, sans-serif" },
-  { family: 'Manrope', category: 'sans-serif', weights: [400, 500, 600, 700, 800], stack: "'Manrope', ui-sans-serif, system-ui, sans-serif" },
-  { family: 'Public Sans', category: 'sans-serif', weights: [300, 400, 500, 600, 700], stack: "'Public Sans', ui-sans-serif, system-ui, sans-serif" },
-  { family: 'Open Sans', category: 'sans-serif', weights: [300, 400, 500, 600, 700, 800], stack: "'Open Sans', ui-sans-serif, system-ui, sans-serif" },
-  { family: 'Montserrat', category: 'sans-serif', weights: [300, 400, 500, 600, 700, 800], stack: "'Montserrat', ui-sans-serif, system-ui, sans-serif" },
-  { family: 'Poppins', category: 'sans-serif', weights: [300, 400, 500, 600, 700], stack: "'Poppins', ui-sans-serif, system-ui, sans-serif" },
-  { family: 'Work Sans', category: 'sans-serif', weights: [300, 400, 500, 600, 700], stack: "'Work Sans', ui-sans-serif, system-ui, sans-serif" },
-  { family: 'Plus Jakarta Sans', category: 'sans-serif', weights: [300, 400, 500, 600, 700, 800], stack: "'Plus Jakarta Sans', ui-sans-serif, system-ui, sans-serif" },
-  { family: 'Space Grotesk', category: 'sans-serif', weights: [300, 400, 500, 600, 700], stack: "'Space Grotesk', ui-sans-serif, system-ui, sans-serif" },
-  { family: 'IBM Plex Sans', category: 'sans-serif', weights: [300, 400, 500, 600, 700], stack: "'IBM Plex Sans', ui-sans-serif, system-ui, sans-serif" },
-  { family: 'Roboto', category: 'sans-serif', weights: [300, 400, 500, 700], stack: "'Roboto', ui-sans-serif, system-ui, sans-serif" },
-  { family: 'Lora', category: 'serif', weights: [400, 500, 600, 700], stack: "'Lora', ui-serif, Georgia, serif" },
-  { family: 'Playfair Display', category: 'display', weights: [400, 500, 600, 700, 800], stack: "'Playfair Display', ui-serif, Georgia, serif" },
-  { family: 'Fraunces', category: 'display', weights: [400, 500, 600, 700], stack: "'Fraunces', ui-serif, Georgia, serif" },
-  { family: 'Cormorant Garamond', category: 'serif', weights: [400, 500, 600, 700], stack: "'Cormorant Garamond', ui-serif, Georgia, serif" },
-  { family: 'Libre Baskerville', category: 'serif', weights: [400, 700], stack: "'Libre Baskerville', ui-serif, Georgia, serif" },
-  { family: 'Source Serif 4', category: 'serif', weights: [400, 500, 600, 700], stack: "'Source Serif 4', ui-serif, Georgia, serif" },
-] as const;
-
-export const FONT_BY_FAMILY: ReadonlyMap<string, FontOption> = new Map(
-  FONT_CATALOG.map((font) => [font.family, font])
-);
 
 export interface FontCombination {
   id: string;
@@ -118,93 +185,10 @@ export const FONT_COMBINATIONS: readonly FontCombination[] = [
   { id: 'manrope-dm-sans', label: 'Manrope + DM Sans', headingFont: 'Manrope', bodyFont: 'DM Sans' },
   { id: 'public-sans-inter', label: 'Public Sans + Inter', headingFont: 'Public Sans', bodyFont: 'Inter' },
   { id: 'dm-sans-dm-sans', label: 'DM Sans + DM Sans', headingFont: 'DM Sans', bodyFont: 'DM Sans' },
-] as const;
-
-export function fontStack(family: string): string {
-  return FONT_BY_FAMILY.get(family)?.stack ?? `'${family.replace(/[^A-Za-z0-9 -]/g, '')}', ui-sans-serif, system-ui, sans-serif`;
-}
-
-export function loadGoogleFontsStylesheet(fonts: Array<{ family: string; weights?: number[] }>): string | null {
-  const unique = new Map<string, Set<number>>();
-  for (const item of fonts) {
-    const info = FONT_BY_FAMILY.get(item.family);
-    if (!info) continue;
-    const set = unique.get(info.family) ?? new Set<number>();
-    for (const w of item.weights ?? [400, 600, 700]) {
-      if (info.weights.includes(w)) set.add(w);
-    }
-    if (set.size === 0) set.add(400);
-    unique.set(info.family, set);
-  }
-  if (unique.size === 0) return null;
-  const parts = [...unique.entries()].map(([family, weights]) => {
-    const name = family.trim().replace(/\s+/g, '+');
-    const list = [...weights].sort((a, b) => a - b).join(';');
-    return `family=${name}:wght@${list}`;
-  });
-  return `https://fonts.googleapis.com/css2?${parts.join('&')}&display=swap`;
-}
-
-function hexToRgb(hex: string): [number, number, number] {
-  const value = hex.replace('#', '');
-  return [
-    parseInt(value.slice(0, 2), 16),
-    parseInt(value.slice(2, 4), 16),
-    parseInt(value.slice(4, 6), 16),
-  ];
-}
-
-function rgbToHex(r: number, g: number, b: number): string {
-  return `#${[r, g, b]
-    .map((channel) => Math.max(0, Math.min(255, Math.round(channel))).toString(16).padStart(2, '0'))
-    .join('')
-    .toUpperCase()}`;
-}
-
-export function shadeHex(hex: string, amount: number): string {
-  const [r, g, b] = hexToRgb(hex);
-  const target = amount < 0 ? 0 : 255;
-  const ratio = Math.abs(amount);
-  return rgbToHex(
-    r + (target - r) * ratio,
-    g + (target - g) * ratio,
-    b + (target - b) * ratio
-  );
-}
-
-function makePalette(input: {
-  background: string;
-  surface: string;
-  softSurface: string;
-  accent: string;
-  accentContrast: string;
-  text: string;
-  muted: string;
-  border: string;
-}): DesignColors {
-  return {
-    pageBackground: input.background,
-    surfacePrimary: input.surface,
-    surfaceSecondary: input.softSurface,
-    sectionBackground: input.background,
-    textPrimary: input.text,
-    textSecondary: input.muted,
-    textMuted: input.muted,
-    accentPrimary: input.accent,
-    accentSecondary: shadeHex(input.accent, -0.16),
-    accentHover: shadeHex(input.accent, -0.22),
-    accentTint: input.softSurface,
-    borderPrimary: input.border,
-    borderSecondary: shadeHex(input.border, -0.12),
-    inputBackground: input.surface,
-    focusRing: input.accent,
-    headingColor: input.text,
-    linkColor: input.accent,
-  };
-}
+];
 
 export interface PalettePresetConfig {
-  id: Exclude<PalettePresetId, 'custom'>;
+  id: string;
   name: string;
   description: string;
   accentContrast: string;
@@ -212,81 +196,8 @@ export interface PalettePresetConfig {
   swatches: readonly { label: string; token: keyof DesignColors }[];
 }
 
-export const PALETTE_PRESETS: readonly PalettePresetConfig[] = [
-  {
-    id: 'verdant-sage',
-    name: 'Verdant Sage',
-    description: 'Porcelain canvas balanced with restrained forest tones',
-    accentContrast: '#FFFFFF',
-    colors: makePalette({ background: '#FAFAF8', surface: '#FFFFFF', softSurface: '#DEE5DD', accent: '#576A5A', accentContrast: '#FFFFFF', text: '#181C19', muted: '#6E776F', border: '#E1E1E0' }),
-    swatches: [
-      { label: 'Canvas', token: 'pageBackground' },
-      { label: 'Surface', token: 'surfacePrimary' },
-      { label: 'Accent', token: 'accentPrimary' },
-      { label: 'Ink', token: 'textPrimary' },
-      { label: 'Tint', token: 'accentTint' },
-    ],
-  },
-  {
-    id: 'nordic-slate',
-    name: 'Nordic Slate',
-    description: 'Architectural mist with deep coastal slate highlights',
-    accentContrast: '#FFFFFF',
-    colors: makePalette({ background: '#F6F8F9', surface: '#FFFFFF', softSurface: '#DCE5E9', accent: '#344E5C', accentContrast: '#FFFFFF', text: '#162026', muted: '#64727A', border: '#E2E5E6' }),
-    swatches: [
-      { label: 'Canvas', token: 'pageBackground' },
-      { label: 'Surface', token: 'surfacePrimary' },
-      { label: 'Accent', token: 'accentPrimary' },
-      { label: 'Ink', token: 'textPrimary' },
-      { label: 'Tint', token: 'accentTint' },
-    ],
-  },
-  {
-    id: 'terracotta-linen',
-    name: 'Terracotta Linen',
-    description: 'Warm gallery linen paired with kiln-fired clay',
-    accentContrast: '#FFFFFF',
-    colors: makePalette({ background: '#FAF7F3', surface: '#FFFFFF', softSurface: '#EFE2DA', accent: '#8D4F3E', accentContrast: '#FFFFFF', text: '#231A17', muted: '#7B6B65', border: '#E3E3E0' }),
-    swatches: [
-      { label: 'Canvas', token: 'pageBackground' },
-      { label: 'Surface', token: 'surfacePrimary' },
-      { label: 'Accent', token: 'accentPrimary' },
-      { label: 'Ink', token: 'textPrimary' },
-      { label: 'Tint', token: 'accentTint' },
-    ],
-  },
-  {
-    id: 'espresso-stone',
-    name: 'Espresso Stone',
-    description: 'Editorial parchment anchored by warm umber contrast',
-    accentContrast: '#FFFFFF',
-    colors: makePalette({ background: '#F8F6F2', surface: '#FFFFFF', softSurface: '#E8E1D8', accent: '#594838', accentContrast: '#FFFFFF', text: '#1D1814', muted: '#736A61', border: '#E0DEDA' }),
-    swatches: [
-      { label: 'Canvas', token: 'pageBackground' },
-      { label: 'Surface', token: 'surfacePrimary' },
-      { label: 'Accent', token: 'accentPrimary' },
-      { label: 'Ink', token: 'textPrimary' },
-      { label: 'Tint', token: 'accentTint' },
-    ],
-  },
-  {
-    id: 'midnight-indigo',
-    name: 'Midnight Indigo',
-    description: 'Crisp studio paper with measured Prussian indigo',
-    accentContrast: '#FFFFFF',
-    colors: makePalette({ background: '#F7F8FA', surface: '#FFFFFF', softSurface: '#DFE3EE', accent: '#3B456B', accentContrast: '#FFFFFF', text: '#141724', muted: '#666B7D', border: '#DEDFE2' }),
-    swatches: [
-      { label: 'Canvas', token: 'pageBackground' },
-      { label: 'Surface', token: 'surfacePrimary' },
-      { label: 'Accent', token: 'accentPrimary' },
-      { label: 'Ink', token: 'textPrimary' },
-      { label: 'Tint', token: 'accentTint' },
-    ],
-  },
-] as const;
-
 export interface ThemePresetConfig {
-  id: ThemePresetId;
+  id: string;
   name: string;
   subtitle: string;
   description: string;
@@ -302,194 +213,600 @@ export interface ThemePresetConfig {
   bodyLineHeight: number;
 }
 
-export const THEME_PRESETS_CONFIG: readonly ThemePresetConfig[] = [
-  {
-    id: 'architectural-porcelain',
-    name: 'Architectural Porcelain',
-    subtitle: 'Measured 1px borders and balanced editorial radii',
-    description: 'Balanced editorial surfaces, restrained radii, subtle borders and even whitespace.',
-    radiusClass: 'rounded-xl',
-    buttonRadiusClass: 'rounded-lg',
-    headingTracking: '-0.028em',
-    borderWidthClass: 'border',
-    surfaceTint: 'default',
+const SWATCH_TOKENS: Array<{ label: string; token: keyof DesignColors }> = [
+  { label: 'Canvas', token: 'pageBackground' },
+  { label: 'Surface', token: 'surfacePrimary' },
+  { label: 'Accent', token: 'accentPrimary' },
+  { label: 'Ink', token: 'textPrimary' },
+  { label: 'Tint', token: 'accentTint' },
+];
+
+/* -------------------------------------------------------------------------- */
+/* Token/legacy color conversions                                             */
+/* -------------------------------------------------------------------------- */
+
+export function legacyColorsFromTokens(tokens: ColorTokens): DesignColors {
+  return {
+    pageBackground: tokens.background,
+    surfacePrimary: tokens.surface,
+    surfaceSecondary: tokens.surfaceMuted,
+    sectionBackground: tokens.backgroundSecondary,
+    textPrimary: tokens.textPrimary,
+    textSecondary: tokens.textSecondary,
+    textMuted: tokens.textMuted,
+    accentPrimary: tokens.primary,
+    accentSecondary: tokens.secondary,
+    accentHover: tokens.primaryHover,
+    accentTint: tokens.surfaceMuted,
+    borderPrimary: tokens.border,
+    borderSecondary: tokens.borderSubtle,
+    inputBackground: tokens.surfaceElevated,
+    focusRing: tokens.focusRing,
+    headingColor: tokens.textPrimary,
+    linkColor: tokens.primary,
+  };
+}
+
+export function tokensFromLegacyColors(colors: DesignColors): ColorTokens {
+  const fallbackDark = resolvePalette('verdant-sage', 'dark').tokens;
+  return {
+    background: colors.pageBackground,
+    backgroundSecondary: colors.sectionBackground,
+    backgroundTertiary: colors.surfaceSecondary,
+    surface: colors.surfacePrimary,
+    surfaceElevated: colors.inputBackground,
+    surfaceMuted: colors.surfaceSecondary,
+    textPrimary: colors.textPrimary,
+    textSecondary: colors.textSecondary,
+    textMuted: colors.textMuted,
+    textInverse: contrastRatio('#FFFFFF', colors.textPrimary) >= 4.5 ? '#FFFFFF' : '#0B0D10',
+    primary: colors.accentPrimary,
+    primaryHover: colors.accentHover,
+    primaryActive: shadeHex(colors.accentHover, -0.08),
+    primaryForeground:
+      contrastRatio('#FFFFFF', colors.accentPrimary) >=
+      contrastRatio('#0B0D10', colors.accentPrimary)
+        ? '#FFFFFF'
+        : '#0B0D10',
+    secondary: colors.accentSecondary,
+    secondaryHover: colors.accentHover,
+    accent: colors.accentPrimary,
+    accentForeground:
+      contrastRatio('#FFFFFF', colors.accentPrimary) >=
+      contrastRatio('#0B0D10', colors.accentPrimary)
+        ? '#FFFFFF'
+        : '#0B0D10',
+    border: colors.borderPrimary,
+    borderSubtle: colors.borderSecondary,
+    borderStrong: colors.borderSecondary,
+    inputBorder: colors.borderSecondary,
+    inputFocus: colors.focusRing,
+    success: fallbackDark.success,
+    successBackground: colors.accentTint,
+    warning: fallbackDark.warning,
+    warningBackground: colors.accentTint,
+    error: '#B42318',
+    errorBackground: '#FEE4E2',
+    info: fallbackDark.info,
+    infoBackground: colors.accentTint,
+    selection: colors.accentTint,
+    focusRing: colors.focusRing,
+    overlay: '#0B0D10',
+    shadowColor: '#0B0D10',
+  };
+}
+
+const LEGACY_COLOR_TO_TOKEN: Partial<Record<keyof DesignColors, ColorTokenKey>> = {
+  pageBackground: 'background',
+  surfacePrimary: 'surface',
+  surfaceSecondary: 'surfaceMuted',
+  sectionBackground: 'backgroundSecondary',
+  textPrimary: 'textPrimary',
+  textSecondary: 'textSecondary',
+  textMuted: 'textMuted',
+  accentPrimary: 'primary',
+  accentSecondary: 'secondary',
+  accentHover: 'primaryHover',
+  accentTint: 'surfaceMuted',
+  borderPrimary: 'border',
+  borderSecondary: 'borderSubtle',
+  inputBackground: 'surfaceElevated',
+  focusRing: 'focusRing',
+  headingColor: 'textPrimary',
+  linkColor: 'primary',
+};
+
+/* -------------------------------------------------------------------------- */
+/* Visual style helpers                                                       */
+/* -------------------------------------------------------------------------- */
+
+function layoutFromVisualStyle(style: VisualStyleDefinition): DesignLayout {
+  return {
+    layoutPreset: style.layoutPreset,
+    containerWidth: style.containerWidth,
+    sectionSpacing: style.sectionSpacing,
+    contentSpacing: style.contentSpacing,
+    gridColumns: 12,
+    gridGap: style.gridGap,
+    cardRadius: style.cardRadius,
+    buttonRadius: style.buttonRadius,
+    inputRadius: style.inputRadius,
+    borderWidth: style.borderWidth,
+    shadowPreset: style.shadowPreset,
+    cardStyle: style.cardStyle,
+    buttonStyle: style.buttonStyle,
+  };
+}
+
+function themePresetFromStyle(style: VisualStyleState): ThemePresetConfig {
+  const definition = getVisualStyle(style.id);
+  const layout = layoutFromVisualStyle(definition);
+  return {
+    id: definition.id,
+    name: definition.name,
+    subtitle: definition.description,
+    description: definition.description,
+    radiusClass: radiusClassFor(definition.cardRadius),
+    buttonRadiusClass: radiusClassFor(definition.buttonRadius),
+    headingTracking: '-0.026em',
+    borderWidthClass: definition.borderWidth === '0px' ? 'border-0' : 'border',
+    surfaceTint:
+      definition.surfaceTreatment === 'soft' || definition.surfaceTreatment === 'clay'
+        ? 'tinted'
+        : definition.surfaceTreatment === 'grid'
+          ? 'grid'
+          : 'default',
+    layout,
     headingWeight: 600,
     bodyWeight: 400,
     headingLineHeight: 1.16,
     bodyLineHeight: 1.62,
-    layout: {
-      layoutPreset: 'balanced-editorial',
-      containerWidth: '1120px',
-      sectionSpacing: '96px',
-      contentSpacing: '24px',
-      gridColumns: 12,
-      gridGap: '24px',
-      cardRadius: '14px',
-      buttonRadius: '10px',
-      inputRadius: '10px',
-      borderWidth: '1px',
-      shadowPreset: 'soft',
-      cardStyle: 'elevated',
-      buttonStyle: 'solid',
-    },
-  },
-  {
-    id: 'editorial-sharp',
-    name: 'Editorial Sharp',
-    subtitle: 'Crisp geometric framing with minimal corner rounding',
-    description: 'Crisp framing, minimal rounding, defined type hierarchy and stronger grid boundaries.',
-    radiusClass: 'rounded-sm',
-    buttonRadiusClass: 'rounded-sm',
-    headingTracking: '-0.034em',
-    borderWidthClass: 'border',
-    surfaceTint: 'contrast',
-    headingWeight: 700,
-    bodyWeight: 400,
-    headingLineHeight: 1.08,
-    bodyLineHeight: 1.56,
-    layout: {
-      layoutPreset: 'sharp-editorial',
-      containerWidth: '1200px',
-      sectionSpacing: '88px',
-      contentSpacing: '20px',
-      gridColumns: 12,
-      gridGap: '16px',
-      cardRadius: '2px',
-      buttonRadius: '2px',
-      inputRadius: '2px',
-      borderWidth: '1px',
-      shadowPreset: 'none',
-      cardStyle: 'outlined',
-      buttonStyle: 'square',
-    },
-  },
-  {
-    id: 'soft-atelier',
-    name: 'Soft Atelier',
-    subtitle: 'Generous corner softness and gentle surface warmth',
-    description: 'Generous rounding, gentle surfaces, soft separation and comfortable spacing.',
-    radiusClass: 'rounded-2xl',
-    buttonRadiusClass: 'rounded-xl',
-    headingTracking: '-0.02em',
-    borderWidthClass: 'border',
-    surfaceTint: 'tinted',
-    headingWeight: 600,
-    bodyWeight: 400,
-    headingLineHeight: 1.2,
-    bodyLineHeight: 1.68,
-    layout: {
-      layoutPreset: 'soft-atelier',
-      containerWidth: '1080px',
-      sectionSpacing: '104px',
-      contentSpacing: '28px',
-      gridColumns: 12,
-      gridGap: '28px',
-      cardRadius: '24px',
-      buttonRadius: '16px',
-      inputRadius: '14px',
-      borderWidth: '1px',
-      shadowPreset: 'soft',
-      cardStyle: 'soft',
-      buttonStyle: 'pill',
-    },
-  },
-  {
-    id: 'structured-grid',
-    name: 'Structured Grid',
-    subtitle: 'Clean modular blocks with pronounced hairline grid lines',
-    description: 'Modular grid alignment, consistent containers, hairline grid lines and coordinated boundaries.',
-    radiusClass: 'rounded-md',
-    buttonRadiusClass: 'rounded-md',
-    headingTracking: '-0.024em',
-    borderWidthClass: 'border-[1.5px]',
-    surfaceTint: 'grid',
-    headingWeight: 700,
-    bodyWeight: 400,
-    headingLineHeight: 1.14,
-    bodyLineHeight: 1.6,
-    layout: {
-      layoutPreset: 'modular-grid',
-      containerWidth: '1280px',
-      sectionSpacing: '104px',
-      contentSpacing: '24px',
-      gridColumns: 12,
-      gridGap: '20px',
-      cardRadius: '6px',
-      buttonRadius: '6px',
-      inputRadius: '6px',
-      borderWidth: '1.5px',
-      shadowPreset: 'none',
-      cardStyle: 'grid',
-      buttonStyle: 'outlined',
-    },
-  },
-] as const;
-
-export function getThemePresetConfig(id: string): ThemePresetConfig {
-  return THEME_PRESETS_CONFIG.find((p) => p.id === id) ?? THEME_PRESETS_CONFIG[0]!;
+  };
 }
 
+export function radiusClassFor(radius: string): string {
+  const value = parseFloat(radius);
+  if (!Number.isFinite(value) || value <= 0) return 'rounded-none';
+  if (value <= 3) return 'rounded-sm';
+  if (value <= 7) return 'rounded-md';
+  if (value <= 11) return 'rounded-lg';
+  if (value <= 16) return 'rounded-xl';
+  if (value <= 24) return 'rounded-2xl';
+  if (value >= 500) return 'rounded-full';
+  return 'rounded-3xl';
+}
+
+const LEGACY_THEME_IDS = ['architectural-porcelain', 'editorial-sharp', 'soft-atelier', 'structured-grid', 'structured-mono'];
+const ALLOWED_THEME_PRESET_IDS = new Set<string>([...VISUAL_STYLE_IDS, ...LEGACY_THEME_IDS, ...Object.keys(LEGACY_THEME_ALIASES)]);
+
+export const THEME_PRESETS_CONFIG: readonly ThemePresetConfig[] = [
+  ...LEGACY_THEME_IDS.filter((id) => id !== 'structured-mono').map((legacyId) => {
+    const style = getVisualStyle(legacyId);
+    const config = themePresetFromStyle(visualStyleStateFrom(style));
+    const legacyTypography: Record<string, { weight: number; lh: number; tracking: string }> = {
+      'architectural-porcelain': { weight: 600, lh: 1.16, tracking: '-0.028em' },
+      'editorial-sharp': { weight: 700, lh: 1.08, tracking: '-0.034em' },
+      'soft-atelier': { weight: 600, lh: 1.2, tracking: '-0.02em' },
+      'structured-grid': { weight: 700, lh: 1.14, tracking: '-0.024em' },
+    };
+    const typo = legacyTypography[legacyId]!;
+    return {
+      ...config,
+      id: legacyId,
+      headingWeight: typo.weight,
+      headingLineHeight: typo.lh,
+      headingTracking: typo.tracking,
+      layout: {
+        ...config.layout,
+        layoutPreset:
+          legacyId === 'architectural-porcelain'
+            ? 'balanced-editorial'
+            : legacyId === 'editorial-sharp'
+              ? 'sharp-editorial'
+              : legacyId === 'soft-atelier'
+                ? 'soft-atelier'
+                : 'modular-grid',
+        cardRadius:
+          legacyId === 'architectural-porcelain'
+            ? '14px'
+            : legacyId === 'editorial-sharp'
+              ? '2px'
+              : legacyId === 'soft-atelier'
+                ? '24px'
+                : '6px',
+        buttonRadius:
+          legacyId === 'architectural-porcelain'
+            ? '10px'
+            : legacyId === 'editorial-sharp'
+              ? '2px'
+              : legacyId === 'soft-atelier'
+                ? '16px'
+                : '6px',
+        inputRadius:
+          legacyId === 'architectural-porcelain'
+            ? '10px'
+            : legacyId === 'editorial-sharp'
+              ? '2px'
+              : legacyId === 'soft-atelier'
+                ? '14px'
+                : '6px',
+        borderWidth: legacyId === 'structured-grid' ? '1.5px' : '1px',
+        shadowPreset:
+          legacyId === 'architectural-porcelain' || legacyId === 'soft-atelier' ? 'soft' : 'none',
+        cardStyle:
+          legacyId === 'architectural-porcelain'
+            ? 'elevated'
+            : legacyId === 'editorial-sharp'
+              ? 'outlined'
+              : legacyId === 'soft-atelier'
+                ? 'soft'
+                : 'grid',
+        buttonStyle:
+          legacyId === 'architectural-porcelain'
+            ? 'solid'
+            : legacyId === 'editorial-sharp'
+              ? 'square'
+              : legacyId === 'soft-atelier'
+                ? 'pill'
+                : 'outlined',
+      },
+    };
+  }),
+  ...VISUAL_STYLES.map((style) => themePresetFromStyle(visualStyleStateFrom(style))),
+];
+
+export function getThemePresetConfig(id: string): ThemePresetConfig {
+  const resolved = resolveVisualStyleId(id) ?? VISUAL_STYLES[0]!.id;
+  const legacy = THEME_PRESETS_CONFIG.find((preset) => preset.id === id);
+  if (legacy) return legacy;
+  const match = THEME_PRESETS_CONFIG.find((preset) => preset.id === resolved);
+  return match ?? THEME_PRESETS_CONFIG[0]!;
+}
+
+export const PALETTE_PRESETS: readonly PalettePresetConfig[] = CURATED_PALETTE_IDS.map((id) => {
+  const def = resolvePalette(id, 'light');
+  return {
+    id,
+    name: def.name,
+    description: def.description,
+    accentContrast: def.tokens.primaryForeground,
+    colors: legacyColorsFromTokens(def.tokens),
+    swatches: SWATCH_TOKENS,
+  };
+});
+
 export function getPalettePreset(id: string): PalettePresetConfig | null {
-  return PALETTE_PRESETS.find((p) => p.id === id) ?? null;
+  if (!isSupportedPaletteId(id)) return null;
+  const def = resolvePalette(id, 'light');
+  return {
+    id,
+    name: def.name,
+    description: def.description,
+    accentContrast: def.tokens.primaryForeground,
+    colors: legacyColorsFromTokens(def.tokens),
+    swatches: SWATCH_TOKENS,
+  };
+}
+
+/* -------------------------------------------------------------------------- */
+/* Resolving active tokens                                                    */
+/* -------------------------------------------------------------------------- */
+
+export function resolveDesignTokens(
+  design: Pick<ProjectDesignSystem, 'palette' | 'customPalette' | 'mode'>,
+  modeOverride?: DesignMode
+): ColorTokens {
+  const mode = modeOverride ?? design.mode;
+  if (design.customPalette) {
+    return design.customPalette[mode];
+  }
+  const paletteId = isSupportedPaletteId(design.palette.id)
+    ? design.palette.id
+    : CURATED_PALETTE_IDS[0];
+  return resolvePalette(paletteId, mode).tokens;
+}
+
+export function resolveDesignPalette(
+  design: Pick<ProjectDesignSystem, 'palette' | 'customPalette' | 'mode'>,
+  modeOverride?: DesignMode
+): PaletteDefinition {
+  const mode = modeOverride ?? design.mode;
+  const tokens = resolveDesignTokens(design, mode);
+  const base =
+    design.palette.id === 'custom'
+      ? null
+      : resolvePalette(
+          isSupportedPaletteId(design.palette.id) ? design.palette.id : CURATED_PALETTE_IDS[0],
+          mode
+        );
+  return {
+    id: design.palette.id,
+    name: design.palette.name,
+    description: design.palette.description,
+    family: base?.family ?? 'Custom',
+    harmony: base?.harmony ?? 'monochromatic',
+    mode,
+    tokens,
+    swatches: [
+      { label: 'Background', hex: tokens.background, token: 'background' },
+      { label: 'Surface', hex: tokens.surface, token: 'surface' },
+      { label: 'Primary', hex: tokens.primary, token: 'primary' },
+      { label: 'Dark', hex: tokens.textPrimary, token: 'textPrimary' },
+      { label: 'Accent', hex: tokens.accent, token: 'accent' },
+    ],
+  };
+}
+
+export function contrastWarnings(colors: DesignColors): string[] {
+  return tokenContrastWarnings(tokensFromLegacyColors(colors));
+}
+
+export function tokenContrastWarnings(tokens: ColorTokens): string[] {
+  const issues = validatePaletteContrast(tokens);
+  const warnings = issues.map(
+    (issue) =>
+      `${issue.pair} contrast is ${issue.ratio.toFixed(2)}:1 (recommended ${issue.minimum}:1).`
+  );
+  const warningAgainstBackground = contrastRatio(tokens.warning, tokens.warningBackground);
+  if (warningAgainstBackground < 3) {
+    warnings.push(
+      `Warning text contrast is ${warningAgainstBackground.toFixed(2)}:1 (recommended 3:1).`
+    );
+  }
+  return warnings;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Defaults and mutation helpers                                              */
+/* -------------------------------------------------------------------------- */
+
+function defaultPaletteMeta(id: string): DesignPaletteMeta {
+  const resolved = isSupportedPaletteId(id) ? resolvePalette(id, 'light') : resolvePalette(CURATED_PALETTE_IDS[0], 'light');
+  return { id, name: resolved.name, description: resolved.description };
 }
 
 export function createDefaultDesignSystem(projectId = ''): ProjectDesignSystem {
-  const theme = THEME_PRESETS_CONFIG[0]!;
-  const palette = PALETTE_PRESETS[0]!;
-  const combo = FONT_COMBINATIONS[0]!;
+  const paletteId = INITIAL_PALETTE_IDS[0] ?? CURATED_PALETTE_IDS[0];
+  const palette = resolvePalette(paletteId, 'light');
+  const styleDef = getVisualStyle('architectural-minimal');
+  const visualStyle = visualStyleStateFrom(styleDef);
+  const layout = {
+    ...layoutFromVisualStyle(styleDef),
+    // Preserve the established default layout for existing projects.
+    containerWidth: '1120px',
+    sectionSpacing: '96px',
+    contentSpacing: '24px',
+    gridColumns: 12,
+    gridGap: '24px',
+    cardRadius: '14px',
+    buttonRadius: '10px',
+    inputRadius: '10px',
+    borderWidth: '1px',
+    shadowPreset: 'soft',
+    cardStyle: 'elevated',
+    buttonStyle: 'solid',
+  };
   return {
     version: DESIGN_SYSTEM_VERSION,
     projectId,
-    themePreset: theme.id,
-    colorPalette: palette.id,
-    colors: { ...palette.colors },
-    typography: {
-      headingFontFamily: combo.headingFont,
-      bodyFontFamily: combo.bodyFont,
-      headingFontWeight: theme.headingWeight,
-      bodyFontWeight: theme.bodyWeight,
-      headingLineHeight: theme.headingLineHeight,
-      bodyLineHeight: theme.bodyLineHeight,
-      headingLetterSpacing: theme.headingTracking,
-      bodyLetterSpacing: '0em',
+    mode: 'light',
+    palette: {
+      id: palette.id,
+      name: palette.name,
+      description: palette.description,
     },
-    layout: { ...theme.layout },
+    customPalette: null,
+    typography: {
+      ...DEFAULT_TYPOGRAPHY,
+      headingFontFamily: 'DM Sans',
+      bodyFontFamily: 'Inter',
+      pairing: 'recommended',
+      button: { ...DEFAULT_TYPOGRAPHY.button },
+      nav: { ...DEFAULT_TYPOGRAPHY.nav },
+      caption: { ...DEFAULT_TYPOGRAPHY.caption },
+      label: { ...DEFAULT_TYPOGRAPHY.label },
+    },
+    visualStyle: {
+      ...visualStyle,
+      cardRadius: '14px',
+      buttonRadius: '10px',
+      inputRadius: '10px',
+      shadowIntensity: 'soft',
+      surfaceTreatment: 'elevated',
+      cardAppearance: 'elevated',
+    },
+    components: defaultComponentsForStyle({
+      ...visualStyle,
+      cardRadius: '14px',
+      buttonRadius: '10px',
+      inputRadius: '10px',
+    }),
+    themePreset: 'architectural-porcelain',
+    colorPalette: palette.id,
+    colors: legacyColorsFromTokens(palette.tokens),
+    layout,
     updatedAt: new Date(0).toISOString(),
     revision: 0,
   };
 }
 
-export function applyThemePresetToDesign(
-  design: ProjectDesignSystem,
-  themeId: ThemePresetId
-): ProjectDesignSystem {
-  const theme = getThemePresetConfig(themeId);
+function withSyncedColors(design: ProjectDesignSystem): ProjectDesignSystem {
+  const tokens = resolveDesignTokens(design);
   return {
     ...design,
-    themePreset: theme.id,
-    layout: { ...theme.layout },
-    typography: {
-      ...design.typography,
-      headingFontWeight: theme.headingWeight,
-      bodyFontWeight: theme.bodyWeight,
-      headingLineHeight: theme.headingLineHeight,
-      bodyLineHeight: theme.bodyLineHeight,
-      headingLetterSpacing: theme.headingTracking,
+    colors: legacyColorsFromTokens(tokens),
+    colorPalette: design.palette.id,
+    typography: { ...design.typography },
+    visualStyle: { ...design.visualStyle },
+    components: {
+      buttons: { ...design.components.buttons },
+      cards: { ...design.components.cards },
+      inputs: { ...design.components.inputs },
+      navigation: { ...design.components.navigation },
+      badges: { ...design.components.badges },
     },
+    layout: { ...design.layout },
   };
+}
+
+export function applyGeneratedPaletteToDesign(
+  design: ProjectDesignSystem,
+  paletteId: string
+): ProjectDesignSystem {
+  if (!isSupportedPaletteId(paletteId)) return design;
+  const def = resolvePalette(paletteId, design.mode);
+  return withSyncedColors({
+    ...design,
+    palette: { id: def.id, name: def.name, description: def.description },
+    customPalette: null,
+    colorPalette: def.id,
+  });
 }
 
 export function applyPalettePresetToDesign(
   design: ProjectDesignSystem,
   paletteId: string
 ): ProjectDesignSystem {
-  const palette = getPalettePreset(paletteId);
-  if (!palette) return design;
-  return {
+  return applyGeneratedPaletteToDesign(design, paletteId);
+}
+
+export function applyThemePresetToDesign(
+  design: ProjectDesignSystem,
+  themeId: string
+): ProjectDesignSystem {
+  const style = getVisualStyle(themeId);
+  const config = getThemePresetConfig(themeId);
+  const isLegacy = LEGACY_THEME_ALIASES[themeId] !== undefined;
+  let state = visualStyleStateFrom(style);
+  if (isLegacy) {
+    state = {
+      ...state,
+      cardRadius: config.layout.cardRadius,
+      buttonRadius: config.layout.buttonRadius,
+      inputRadius: config.layout.inputRadius,
+      imageRadius: config.layout.cardRadius,
+      borderWidth: config.layout.borderWidth,
+      cardAppearance:
+        config.layout.cardStyle === 'grid'
+          ? 'grid'
+          : config.layout.cardStyle === 'outlined'
+            ? 'outlined'
+            : config.layout.cardStyle === 'soft'
+              ? 'soft'
+              : 'elevated',
+    };
+  }
+  const typo = isLegacy
+    ? {
+        headingFontWeight: config.headingWeight,
+        headingLineHeight: config.headingLineHeight,
+        bodyLineHeight: config.bodyLineHeight,
+        headingLetterSpacing: config.headingTracking,
+      }
+    : null;
+  return withSyncedColors({
     ...design,
-    colorPalette: palette.id,
-    colors: { ...palette.colors },
+    themePreset: themeId,
+    visualStyle: state,
+    components: defaultComponentsForStyle(state),
+    layout: isLegacy ? { ...config.layout, gridColumns: design.layout.gridColumns } : layoutFromVisualStyle(style),
+    typography: typo
+      ? { ...design.typography, ...typo }
+      : design.typography,
+  });
+}
+
+export function applyVisualStyleToDesign(
+  design: ProjectDesignSystem,
+  styleId: string
+): ProjectDesignSystem {
+  const style = getVisualStyle(styleId);
+  const state = visualStyleStateFrom(style);
+  return withSyncedColors({
+    ...design,
+    themePreset: style.id,
+    visualStyle: state,
+    components: defaultComponentsForStyle(state),
+    layout: { ...layoutFromVisualStyle(style), gridColumns: design.layout.gridColumns },
+  });
+}
+
+export function applyVisualStylePatch(
+  design: ProjectDesignSystem,
+  patch: Partial<VisualStyleState>
+): ProjectDesignSystem {
+  const visualStyle: VisualStyleState = { ...design.visualStyle, ...patch };
+  const components: ComponentThemeConfig = {
+    ...design.components,
+    buttons: {
+      ...design.components.buttons,
+      ...(patch.buttonRadius !== undefined ? { radius: patch.buttonRadius } : {}),
+      ...(patch.borderWidth !== undefined ? { borderWidth: patch.borderWidth } : {}),
+      ...(patch.buttonAppearance !== undefined
+        ? {
+            variant:
+              patch.buttonAppearance === 'outlined' || patch.buttonAppearance === 'square'
+                ? 'outlined'
+                : patch.buttonAppearance === 'soft'
+                  ? 'soft'
+                  : 'solid',
+          }
+        : {}),
+    },
+    cards: {
+      ...design.components.cards,
+      ...(patch.cardRadius !== undefined ? { radius: patch.cardRadius } : {}),
+      ...(patch.borderWidth !== undefined ? { borderWidth: patch.borderWidth } : {}),
+    },
+    inputs: {
+      ...design.components.inputs,
+      ...(patch.inputRadius !== undefined ? { radius: patch.inputRadius } : {}),
+      ...(patch.borderWidth !== undefined ? { borderWidth: patch.borderWidth } : {}),
+    },
   };
+  const layout: DesignLayout = {
+    ...design.layout,
+    ...(patch.containerWidth !== undefined ? { containerWidth: patch.containerWidth } : {}),
+    ...(patch.sectionSpacing !== undefined ? { sectionSpacing: patch.sectionSpacing } : {}),
+    ...(patch.gridGap !== undefined ? { gridGap: patch.gridGap } : {}),
+    ...(patch.cardRadius !== undefined ? { cardRadius: patch.cardRadius } : {}),
+    ...(patch.buttonRadius !== undefined ? { buttonRadius: patch.buttonRadius } : {}),
+    ...(patch.inputRadius !== undefined ? { inputRadius: patch.inputRadius } : {}),
+    ...(patch.borderWidth !== undefined ? { borderWidth: patch.borderWidth } : {}),
+  };
+  return withSyncedColors({
+    ...design,
+    visualStyle,
+    components,
+    layout,
+    themePreset: visualStyle.id,
+  });
+}
+
+export function applyComponentsPatch(
+  design: ProjectDesignSystem,
+  patch: Partial<{
+    buttons: Partial<ComponentThemeConfig['buttons']>;
+    cards: Partial<ComponentThemeConfig['cards']>;
+    inputs: Partial<ComponentThemeConfig['inputs']>;
+    navigation: Partial<ComponentThemeConfig['navigation']>;
+    badges: Partial<ComponentThemeConfig['badges']>;
+  }>
+): ProjectDesignSystem {
+  const components: ComponentThemeConfig = {
+    buttons: { ...design.components.buttons, ...(patch.buttons ?? {}) },
+    cards: { ...design.components.cards, ...(patch.cards ?? {}) },
+    inputs: { ...design.components.inputs, ...(patch.inputs ?? {}) },
+    navigation: { ...design.components.navigation, ...(patch.navigation ?? {}) },
+    badges: { ...design.components.badges, ...(patch.badges ?? {}) },
+  };
+  const layout: DesignLayout = {
+    ...design.layout,
+    cardRadius: components.cards.radius,
+    buttonRadius: components.buttons.radius,
+    inputRadius: components.inputs.radius,
+  };
+  return withSyncedColors({ ...design, components, layout });
 }
 
 export function applyFontCombinationToDesign(
@@ -499,82 +816,106 @@ export function applyFontCombinationToDesign(
 ): ProjectDesignSystem {
   const heading = FONT_BY_FAMILY.has(headingFont) ? headingFont : 'DM Sans';
   const body = FONT_BY_FAMILY.has(bodyFont) ? bodyFont : 'Inter';
-  return {
+  const pairing = FONT_PAIRINGS.find(
+    (item) => item.headingFont === heading && item.bodyFont === body
+  );
+  return withSyncedColors({
     ...design,
     typography: {
       ...design.typography,
       headingFontFamily: heading,
       bodyFontFamily: body,
+      pairing: pairing?.id ?? 'custom',
     },
-  };
+  });
 }
 
-export function normalizeHexColor(value: unknown): string | null {
-  if (typeof value !== 'string') return null;
-  const trimmed = value.trim();
-  if (/^#[0-9a-fA-F]{6}$/.test(trimmed)) return trimmed.toUpperCase();
-  if (/^#[0-9a-fA-F]{3}$/.test(trimmed)) {
-    return `#${trimmed
-      .slice(1)
-      .split('')
-      .map((c) => c + c)
-      .join('')
-      .toUpperCase()}`;
+export function applyTypographyPairingToDesign(
+  design: ProjectDesignSystem,
+  pairingId: string
+): ProjectDesignSystem {
+  const pairing = getFontPairing(pairingId);
+  if (!pairing) return design;
+  return withSyncedColors({
+    ...design,
+    typography: {
+      ...design.typography,
+      headingFontFamily: pairing.headingFont,
+      bodyFontFamily: pairing.bodyFont,
+      headingFontWeight: pairing.headingWeight,
+      bodyFontWeight: pairing.bodyWeight,
+      headingLetterSpacing: pairing.headingLetterSpacing,
+      bodyLetterSpacing: design.typography.bodyLetterSpacing,
+      headingLineHeight: pairing.headingLineHeight,
+      bodyLineHeight: pairing.bodyLineHeight,
+      headingSizeScale: pairing.headingSizeScale,
+      bodySize: pairing.bodySize,
+      pairing: pairing.id,
+    },
+  });
+}
+
+export function setDesignMode(
+  design: ProjectDesignSystem,
+  mode: DesignMode
+): ProjectDesignSystem {
+  return withSyncedColors({ ...design, mode });
+}
+
+export function withCustomColorToken(
+  design: ProjectDesignSystem,
+  tokenKey: ColorTokenKey,
+  value: string,
+  mode: DesignMode = design.mode
+): ProjectDesignSystem {
+  const normalized = normalizeHexColor(value);
+  if (!normalized) return design;
+  const lightBase = design.customPalette?.light ?? resolveDesignTokens(design, 'light');
+  const darkBase = design.customPalette?.dark ?? resolveDesignTokens(design, 'dark');
+  const nextLight = { ...lightBase };
+  const nextDark = { ...darkBase };
+  if (mode === 'light') nextLight[tokenKey] = normalized;
+  else nextDark[tokenKey] = normalized;
+  return withSyncedColors({
+    ...design,
+    palette: {
+      id: 'custom',
+      name: 'Custom Palette',
+      description: 'Custom semantic colors applied across the website',
+    },
+    customPalette: { light: nextLight, dark: nextDark },
+    colorPalette: 'custom',
+  });
+}
+
+export function withCustomLegacyColor(
+  design: ProjectDesignSystem,
+  legacyKey: keyof DesignColors,
+  value: string
+): ProjectDesignSystem {
+  const normalized = normalizeHexColor(value);
+  if (!normalized) return design;
+  const tokenKey = LEGACY_COLOR_TO_TOKEN[legacyKey];
+  if (!tokenKey) return design;
+  let next = withCustomColorToken(design, tokenKey, normalized, design.mode);
+  // Keep a few legacy aliases in sync.
+  if (legacyKey === 'headingColor' && tokenKey !== 'textPrimary') {
+    next = withCustomColorToken(next, 'textPrimary', normalized, design.mode);
   }
-  return null;
-}
-
-export function isHexColor(value: unknown): value is string {
-  return normalizeHexColor(value) !== null;
-}
-
-function relativeLuminance(hex: string): number {
-  const [r, g, b] = hexToRgb(hex).map((channel) => {
-    const s = channel / 255;
-    return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
-  }) as [number, number, number];
-  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
-}
-
-export function contrastRatio(foreground: string, background: string): number {
-  const fg = normalizeHexColor(foreground);
-  const bg = normalizeHexColor(background);
-  if (!fg || !bg) return 1;
-  const l1 = relativeLuminance(fg);
-  const l2 = relativeLuminance(bg);
-  const lighter = Math.max(l1, l2);
-  const darker = Math.min(l1, l2);
-  return (lighter + 0.05) / (darker + 0.05);
-}
-
-export function contrastWarnings(colors: DesignColors): string[] {
-  const pairs: Array<[keyof DesignColors, keyof DesignColors, string, number]> = [
-    ['textPrimary', 'pageBackground', 'Primary text on page background', 4.5],
-    ['textPrimary', 'surfacePrimary', 'Primary text on surface', 4.5],
-    ['textMuted', 'pageBackground', 'Muted text on page background', 3],
-    ['accentPrimary', 'surfacePrimary', 'Accent on surface', 3],
-    ['headingColor', 'pageBackground', 'Headings on page background', 3],
-  ];
-  const warnings: string[] = [];
-  for (const [fg, bg, label, minimum] of pairs) {
-    const ratio = contrastRatio(colors[fg], colors[bg]);
-    if (ratio < minimum) {
-      warnings.push(`${label} contrast is ${ratio.toFixed(2)}:1 (recommended ${minimum}:1).`);
-    }
+  if (legacyKey === 'linkColor' && tokenKey !== 'primary') {
+    next = withCustomColorToken(next, 'primary', normalized, design.mode);
   }
-  return warnings;
+  return next;
 }
 
-const COLOR_KEYS: Array<keyof DesignColors> = [
-  'pageBackground', 'surfacePrimary', 'surfaceSecondary', 'sectionBackground',
-  'textPrimary', 'textSecondary', 'textMuted', 'accentPrimary', 'accentSecondary',
-  'accentHover', 'accentTint', 'borderPrimary', 'borderSecondary', 'inputBackground',
-  'focusRing', 'headingColor', 'linkColor',
-];
+/* -------------------------------------------------------------------------- */
+/* Font collection and CSS                                                    */
+/* -------------------------------------------------------------------------- */
 
-const ALLOWED_WEIGHTS = new Set([300, 400, 500, 600, 650, 700, 800]);
+const ALLOWED_WEIGHTS = new Set([300, 400, 500, 600, 700, 800]);
 const SAFE_CSS_VALUE = /^(?:0|[0-9]+(?:\.[0-9]+)?)(?:px|rem|em|%|vw|vh)?$/;
 const SAFE_LETTER_SPACING = /^-?(?:0|[0-9]+(?:\.[0-9]+)?)(?:em|px|rem)$/;
+const TEXT_TRANSFORMS: readonly TextTransformOption[] = ['none', 'uppercase', 'lowercase', 'capitalize'];
 
 function asString(value: unknown): string | null {
   return typeof value === 'string' && value.trim() ? value.trim() : null;
@@ -583,154 +924,104 @@ function asNumber(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) ? value : null;
 }
 
-export function parseDesignSystemInput(
-  raw: unknown,
-  options: { projectId: string; revision?: number; fallback?: ProjectDesignSystem }
-): { ok: true; value: ProjectDesignSystem } | { ok: false; errors: string[] } {
-  const fallback = options.fallback ?? createDefaultDesignSystem(options.projectId);
-  const record = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : null;
-  if (!record) return { ok: false, errors: ['Design system must be an object.'] };
-  const errors: string[] = [];
-
-  const themeId = asString(record.themePreset) ?? fallback.themePreset;
-  const theme = getThemePresetConfig(themeId);
-  if (!THEME_PRESETS_CONFIG.some((p) => p.id === themeId)) errors.push('Unknown theme preset.');
-
-  const paletteInput = asString(record.colorPalette) ?? fallback.colorPalette;
-  const palette = getPalettePreset(paletteInput);
-
-  const rawColors = record.colors && typeof record.colors === 'object' ? (record.colors as Record<string, unknown>) : {};
-  const colors = {} as DesignColors;
-  for (const key of COLOR_KEYS) {
-    const normalized = normalizeHexColor(rawColors[key]);
-    if (!normalized) {
-      errors.push(`colors.${key} must be a valid HEX color.`);
-      colors[key] = fallback.colors[key];
-    } else {
-      colors[key] = normalized;
+export function collectDesignFonts(design: ProjectDesignSystem): Array<{ family: string; weights: number[] }> {
+  const t = design.typography;
+  const specs: Array<{ family: string; weights: number[] }> = [
+    { family: t.headingFontFamily, weights: [t.headingFontWeight, 600, 700] },
+    { family: t.bodyFontFamily, weights: [t.bodyFontWeight, 400, 500, 600] },
+  ];
+  for (const role of [t.button, t.nav, t.caption, t.label]) {
+    if (role && role.fontFamily !== 'inherit' && FONT_BY_FAMILY.has(role.fontFamily)) {
+      specs.push({ family: role.fontFamily, weights: [role.fontWeight] });
     }
   }
+  return specs;
+}
 
-  const rawTypography = record.typography && typeof record.typography === 'object' ? (record.typography as Record<string, unknown>) : {};
-  const headingFont = asString(rawTypography.headingFontFamily) ?? fallback.typography.headingFontFamily;
-  const bodyFont = asString(rawTypography.bodyFontFamily) ?? fallback.typography.bodyFontFamily;
-  if (!FONT_BY_FAMILY.has(headingFont)) errors.push('Unsupported heading font.');
-  if (!FONT_BY_FAMILY.has(bodyFont)) errors.push('Unsupported body font.');
-  const headingInfo = FONT_BY_FAMILY.get(headingFont) ?? FONT_BY_FAMILY.get(fallback.typography.headingFontFamily)!;
-  const bodyInfo = FONT_BY_FAMILY.get(bodyFont) ?? FONT_BY_FAMILY.get(fallback.typography.bodyFontFamily)!;
+export function buildGoogleFontsLinkTag(design: ProjectDesignSystem): string {
+  const url = loadGoogleFontsStylesheet(collectDesignFonts(design));
+  if (!url) return '';
+  return `<link rel="stylesheet" href="${url}" data-mavly-fonts="true">`;
+}
 
-  const readWeight = (value: unknown, allowed: number[], fieldName: string): number => {
-    const num = asNumber(value);
-    if (num === null || !ALLOWED_WEIGHTS.has(num) || !allowed.includes(num)) {
-      if (value !== undefined) errors.push(`typography.${fieldName} is not supported by the selected font.`);
-      return allowed.includes(fallback.typography[fieldName as 'headingFontWeight' | 'bodyFontWeight'])
-        ? fallback.typography[fieldName as 'headingFontWeight' | 'bodyFontWeight']
-        : allowed[0]!;
-    }
-    return num;
-  };
-  const readLineHeight = (value: unknown, fieldName: string): number => {
-    const num = asNumber(value);
-    if (num === null || num < 0.9 || num > 2.4) {
-      if (value !== undefined) errors.push(`typography.${fieldName} must be between 0.9 and 2.4.`);
-      return fallback.typography[fieldName as 'headingLineHeight' | 'bodyLineHeight'];
-    }
-    return num;
-  };
-  const readSpacing = (value: unknown, fieldName: string): string => {
-    const str = asString(value);
-    if (!str || !SAFE_LETTER_SPACING.test(str) || str.length > 16) {
-      if (value !== undefined) errors.push(`typography.${fieldName} must be a valid letter spacing.`);
-      return fallback.typography[fieldName as 'headingLetterSpacing' | 'bodyLetterSpacing'];
-    }
-    return str;
-  };
+function kebab(value: string): string {
+  return value.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`);
+}
 
-  const typography: DesignTypography = {
-    headingFontFamily: headingInfo.family,
-    bodyFontFamily: bodyInfo.family,
-    headingFontWeight: readWeight(rawTypography.headingFontWeight, headingInfo.weights, 'headingFontWeight'),
-    bodyFontWeight: readWeight(rawTypography.bodyFontWeight, bodyInfo.weights, 'bodyFontWeight'),
-    headingLineHeight: readLineHeight(rawTypography.headingLineHeight, 'headingLineHeight'),
-    bodyLineHeight: readLineHeight(rawTypography.bodyLineHeight, 'bodyLineHeight'),
-    headingLetterSpacing: readSpacing(rawTypography.headingLetterSpacing, 'headingLetterSpacing'),
-    bodyLetterSpacing: readSpacing(rawTypography.bodyLetterSpacing, 'bodyLetterSpacing'),
-  };
-
-  const rawLayout = record.layout && typeof record.layout === 'object' ? (record.layout as Record<string, unknown>) : {};
-  const readCssValue = (value: unknown, fieldName: string, fallbackValue: string, maxLength = 100): string => {
-    const str = asString(value);
-    if (!str || !SAFE_CSS_VALUE.test(str) || str.length > maxLength) {
-      if (value !== undefined) errors.push(`layout.${fieldName} must be a safe CSS size value.`);
-      return fallbackValue;
-    }
-    return str;
-  };
-  const readEnum = (value: unknown, allowed: readonly string[], fallbackValue: string, fieldName: string): string => {
-    const str = asString(value);
-    if (!str || !allowed.includes(str)) {
-      if (value !== undefined) errors.push(`layout.${fieldName} is not supported.`);
-      return fallbackValue;
-    }
-    return str;
-  };
-  const gridColumns = asNumber(rawLayout.gridColumns);
-  const layout: DesignLayout = {
-    layoutPreset: readEnum(rawLayout.layoutPreset, ['balanced-editorial', 'sharp-editorial', 'soft-atelier', 'modular-grid'], theme.layout.layoutPreset, 'layoutPreset'),
-    containerWidth: readCssValue(rawLayout.containerWidth, 'containerWidth', theme.layout.containerWidth),
-    sectionSpacing: readCssValue(rawLayout.sectionSpacing, 'sectionSpacing', theme.layout.sectionSpacing),
-    contentSpacing: readCssValue(rawLayout.contentSpacing, 'contentSpacing', theme.layout.contentSpacing),
-    gridColumns: gridColumns !== null && Number.isInteger(gridColumns) && gridColumns >= 1 && gridColumns <= 12 ? gridColumns : theme.layout.gridColumns,
-    gridGap: readCssValue(rawLayout.gridGap, 'gridGap', theme.layout.gridGap),
-    cardRadius: readCssValue(rawLayout.cardRadius, 'cardRadius', theme.layout.cardRadius),
-    buttonRadius: readCssValue(rawLayout.buttonRadius, 'buttonRadius', theme.layout.buttonRadius),
-    inputRadius: readCssValue(rawLayout.inputRadius, 'inputRadius', theme.layout.inputRadius),
-    borderWidth: readCssValue(rawLayout.borderWidth, 'borderWidth', theme.layout.borderWidth),
-    shadowPreset: readEnum(rawLayout.shadowPreset, ['none', 'soft', 'medium', 'strong'], theme.layout.shadowPreset, 'shadowPreset'),
-    cardStyle: readEnum(rawLayout.cardStyle, ['elevated', 'outlined', 'soft', 'grid', 'flat'], theme.layout.cardStyle, 'cardStyle'),
-    buttonStyle: readEnum(rawLayout.buttonStyle, ['solid', 'outlined', 'square', 'pill', 'rounded'], theme.layout.buttonStyle, 'buttonStyle'),
-  };
-
-  if (errors.length > 0) return { ok: false, errors };
-  return {
-    ok: true,
-    value: {
-      version: DESIGN_SYSTEM_VERSION,
-      projectId: options.projectId,
-      themePreset: theme.id,
-      colorPalette: palette ? palette.id : 'custom',
-      colors,
-      typography,
-      layout,
-      updatedAt: new Date().toISOString(),
-      revision: options.revision ?? fallback.revision,
-    },
-  };
+function shadowFor(intensity: string, rgb: string): string {
+  switch (intensity) {
+    case 'none':
+      return 'none';
+    case 'strong':
+      return `0 24px 60px rgba(${rgb}, 0.18)`;
+    case 'medium':
+      return `0 16px 40px rgba(${rgb}, 0.12)`;
+    case 'subtle':
+      return `0 2px 10px rgba(${rgb}, 0.06)`;
+    case 'soft':
+    default:
+      return `0 10px 30px rgba(${rgb}, 0.08)`;
+  }
 }
 
 export function buildDesignSystemCss(design: ProjectDesignSystem): string {
+  const tokens = resolveDesignTokens(design);
   const c = design.colors;
   const t = design.typography;
   const l = design.layout;
+  const vs = design.visualStyle;
+  const comp = design.components;
   const headingFont = fontStack(t.headingFontFamily);
   const bodyFont = fontStack(t.bodyFontFamily);
-  const fontUrl = loadGoogleFontsStylesheet([
-    { family: t.headingFontFamily, weights: [t.headingFontWeight, 600, 700] },
-    { family: t.bodyFontFamily, weights: [t.bodyFontWeight, 400, 500, 600] },
-  ]);
-  const shadow =
-    l.shadowPreset === 'none'
-      ? 'none'
-      : l.shadowPreset === 'strong'
-        ? '0 24px 64px rgba(0,0,0,0.16)'
-        : l.shadowPreset === 'medium'
-          ? '0 16px 40px rgba(0,0,0,0.10)'
-          : '0 10px 30px rgba(0,0,0,0.06)';
-  const gridLines = l.cardStyle === 'grid';
+  const roleFont = (role: TypographyRoleConfig) =>
+    role.fontFamily === 'inherit' ? bodyFont : fontStack(role.fontFamily);
+  const fontUrl = loadGoogleFontsStylesheet(collectDesignFonts(design));
+  const shadowRgb = hexToRgbString(tokens.shadowColor);
+  const surfaceRgb = hexToRgbString(tokens.surface);
+  const shadow = shadowFor(vs.shadowIntensity, shadowRgb);
+  const cardShadow =
+    vs.cardAppearance === 'brutal'
+      ? `4px 4px 0 ${tokens.borderStrong}`
+      : vs.cardAppearance === 'clay'
+        ? `0 10px 24px rgba(${shadowRgb}, 0.16), inset 0 -4px 10px rgba(${shadowRgb}, 0.08), inset 0 4px 10px rgba(255,255,255,0.5)`
+        : vs.cardAppearance === 'glass'
+          ? `0 12px 40px rgba(${shadowRgb}, 0.12)`
+          : comp.cards.shadow
+            ? shadow
+            : 'none';
+  const glassSurface = `rgba(${surfaceRgb}, 0.72)`;
+  const overlayColor = `rgba(${hexToRgbString(tokens.overlay)}, 0.56)`;
+  const transitionMs =
+    vs.transitionBehavior === 'none'
+      ? '0ms'
+      : vs.transitionBehavior === 'fast'
+        ? '120ms'
+        : vs.transitionBehavior === 'smooth'
+          ? '320ms'
+          : '200ms';
+  const hoverTransform =
+    vs.hoverBehavior === 'lift'
+      ? 'translateY(-2px)'
+      : vs.hoverBehavior === 'scale'
+        ? 'scale(1.02)'
+        : 'none';
+  const focusStyle =
+    vs.focusBehavior === 'outline'
+      ? `outline: 2px solid ${tokens.focusRing} !important; outline-offset: 2px !important;`
+      : vs.focusBehavior === 'underline'
+        ? `outline: none !important; text-decoration: underline !important; text-underline-offset: 3px;`
+        : vs.focusBehavior === 'offset-ring'
+          ? `outline: 3px solid ${tokens.focusRing} !important; outline-offset: 4px !important;`
+          : `outline: 2px solid ${tokens.focusRing} !important; outline-offset: 2px !important;`;
   const importLine = fontUrl ? `@import url('${fontUrl}');\n` : '';
+
+  const tokenVariables = COLOR_TOKEN_KEYS.map(
+    (key) => `  --mavly-color-${kebab(key)}: ${tokens[key]};`
+  ).join('\n');
 
   return `${importLine}/* mavly-design-system:${design.revision}:${design.projectId} */
 :root {
+${tokenVariables}
   --mavly-color-page-background: ${c.pageBackground};
   --mavly-color-surface-primary: ${c.surfacePrimary};
   --mavly-color-surface-secondary: ${c.surfaceSecondary};
@@ -748,56 +1039,106 @@ export function buildDesignSystemCss(design: ProjectDesignSystem): string {
   --mavly-color-focus-ring: ${c.focusRing};
   --mavly-color-heading: ${c.headingColor};
   --mavly-color-link: ${c.linkColor};
+
+  --mavly-surface-glass: ${glassSurface};
+  --mavly-overlay-color: ${overlayColor};
+  --mavly-shadow-rgb: ${shadowRgb};
+  --mavly-mode: ${design.mode};
+
   --mavly-font-heading: ${headingFont};
   --mavly-font-body: ${bodyFont};
+  --mavly-font-button: ${roleFont(t.button)};
+  --mavly-font-nav: ${roleFont(t.nav)};
+  --mavly-font-caption: ${roleFont(t.caption)};
+  --mavly-font-label: ${roleFont(t.label)};
   --mavly-heading-weight: ${t.headingFontWeight};
   --mavly-body-weight: ${t.bodyFontWeight};
   --mavly-heading-line-height: ${t.headingLineHeight};
   --mavly-body-line-height: ${t.bodyLineHeight};
   --mavly-heading-letter-spacing: ${t.headingLetterSpacing};
   --mavly-body-letter-spacing: ${t.bodyLetterSpacing};
-  --mavly-container-width: ${l.containerWidth};
-  --mavly-section-spacing: ${l.sectionSpacing};
+  --mavly-heading-scale: ${t.headingSizeScale};
+  --mavly-body-size: ${t.bodySize}px;
+  --mavly-button-weight: ${t.button.fontWeight};
+  --mavly-button-size: ${t.button.fontSize};
+  --mavly-button-tracking: ${t.button.letterSpacing};
+  --mavly-button-transform: ${t.button.textTransform};
+  --mavly-nav-weight: ${t.nav.fontWeight};
+  --mavly-nav-size: ${t.nav.fontSize};
+  --mavly-nav-tracking: ${t.nav.letterSpacing};
+  --mavly-nav-transform: ${t.nav.textTransform};
+  --mavly-caption-weight: ${t.caption.fontWeight};
+  --mavly-caption-size: ${t.caption.fontSize};
+  --mavly-caption-tracking: ${t.caption.letterSpacing};
+  --mavly-caption-transform: ${t.caption.textTransform};
+  --mavly-label-weight: ${t.label.fontWeight};
+  --mavly-label-size: ${t.label.fontSize};
+  --mavly-label-tracking: ${t.label.letterSpacing};
+  --mavly-label-transform: ${t.label.textTransform};
+
+  --mavly-container-width: ${vs.containerWidth || l.containerWidth};
+  --mavly-section-spacing: ${vs.sectionSpacing || l.sectionSpacing};
   --mavly-content-spacing: ${l.contentSpacing};
-  --mavly-grid-gap: ${l.gridGap};
-  --mavly-card-radius: ${l.cardRadius};
-  --mavly-button-radius: ${l.buttonRadius};
-  --mavly-input-radius: ${l.inputRadius};
-  --mavly-border-width: ${l.borderWidth};
+  --mavly-grid-gap: ${vs.gridGap || l.gridGap};
+  --mavly-card-radius: ${comp.cards.radius || vs.cardRadius || l.cardRadius};
+  --mavly-button-radius: ${comp.buttons.radius || vs.buttonRadius || l.buttonRadius};
+  --mavly-input-radius: ${comp.inputs.radius || vs.inputRadius || l.inputRadius};
+  --mavly-image-radius: ${vs.imageRadius};
+  --mavly-border-width: ${vs.borderWidth || l.borderWidth};
+  --mavly-card-border-width: ${comp.cards.borderWidth || vs.borderWidth};
+  --mavly-button-border-width: ${comp.buttons.borderWidth || vs.borderWidth};
+  --mavly-input-border-width: ${comp.inputs.borderWidth || vs.borderWidth};
   --mavly-shadow: ${shadow};
+  --mavly-card-shadow: ${cardShadow};
+  --mavly-overlay-shadow: ${vs.modalAppearance === 'flat' ? 'none' : shadow};
+  --mavly-transition: ${transitionMs};
+  --mavly-hover-transform: ${hoverTransform};
   --mavly-card-style: ${l.cardStyle};
   --mavly-button-style: ${l.buttonStyle};
+  --mavly-surface-treatment: ${vs.surfaceTreatment};
+  --mavly-card-padding: ${comp.cards.padding};
+  --mavly-button-padding-x: ${comp.buttons.paddingX};
+  --mavly-button-padding-y: ${comp.buttons.paddingY};
+  --mavly-button-font-weight: ${comp.buttons.fontWeight};
+  --mavly-input-padding-x: ${comp.inputs.paddingX};
+  --mavly-input-padding-y: ${comp.inputs.paddingY};
+  --mavly-nav-height: ${comp.navigation.height};
+  --mavly-badge-radius: ${comp.badges.radius};
+  --mavly-badge-weight: ${comp.badges.fontWeight};
+  --mavly-badge-transform: ${comp.badges.textTransform};
 
   /* Common framework aliases */
-  --background: ${c.pageBackground};
-  --foreground: ${c.textPrimary};
-  --card: ${c.surfacePrimary};
-  --card-foreground: ${c.textPrimary};
-  --popover: ${c.surfacePrimary};
-  --popover-foreground: ${c.textPrimary};
-  --primary: ${c.accentPrimary};
-  --primary-foreground: #FFFFFF;
-  --secondary: ${c.surfaceSecondary};
-  --secondary-foreground: ${c.textPrimary};
-  --muted: ${c.surfaceSecondary};
-  --muted-foreground: ${c.textMuted};
-  --accent: ${c.accentTint};
-  --accent-foreground: ${c.textPrimary};
-  --destructive: #B42318;
-  --border: ${c.borderPrimary};
-  --input: ${c.inputBackground};
-  --ring: ${c.focusRing};
-  --radius: ${l.cardRadius};
-  color-scheme: light;
+  --background: ${tokens.background};
+  --foreground: ${tokens.textPrimary};
+  --card: ${tokens.surface};
+  --card-foreground: ${tokens.textPrimary};
+  --popover: ${tokens.surfaceElevated};
+  --popover-foreground: ${tokens.textPrimary};
+  --primary: ${tokens.primary};
+  --primary-foreground: ${tokens.primaryForeground};
+  --secondary: ${tokens.secondary};
+  --secondary-foreground: ${tokens.textInverse};
+  --muted: ${tokens.surfaceMuted};
+  --muted-foreground: ${tokens.textMuted};
+  --accent: ${tokens.accent};
+  --accent-foreground: ${tokens.accentForeground};
+  --destructive: ${tokens.error};
+  --border: ${tokens.border};
+  --input: ${tokens.inputBorder};
+  --ring: ${tokens.focusRing};
+  --radius: var(--mavly-card-radius);
+  color-scheme: ${design.mode};
 }
 
 html, body {
-  background-color: var(--mavly-color-page-background) !important;
+  background-color: var(--mavly-color-background) !important;
   color: var(--mavly-color-text-primary) !important;
   font-family: var(--mavly-font-body) !important;
   font-weight: var(--mavly-body-weight) !important;
+  font-size: var(--mavly-body-size) !important;
   line-height: var(--mavly-body-line-height) !important;
   letter-spacing: var(--mavly-body-letter-spacing) !important;
+  transition: background-color var(--mavly-transition), color var(--mavly-transition);
 }
 
 body :where(p, li, a, button, input, textarea, select, label, table, th, td, blockquote, figcaption, small, strong, em) {
@@ -812,65 +1153,188 @@ h1, h2, h3, h4, h5, h6,
   letter-spacing: var(--mavly-heading-letter-spacing) !important;
   color: var(--mavly-color-heading) !important;
 }
+h1 { font-size: calc(2.5rem * var(--mavly-heading-scale)) !important; }
+h2 { font-size: calc(1.9rem * var(--mavly-heading-scale)) !important; }
+h3 { font-size: calc(1.4rem * var(--mavly-heading-scale)) !important; }
+h4 { font-size: calc(1.15rem * var(--mavly-heading-scale)) !important; }
 
-a { color: var(--mavly-color-link); }
-a:hover { color: var(--mavly-color-accent-hover); }
+a { color: var(--mavly-color-link); transition: color var(--mavly-transition); }
+a:hover { color: var(--mavly-color-primary-hover); }
 p, li, td, th, label, blockquote, figcaption { color: var(--mavly-color-text-primary); }
 small, .muted, [class*="muted"], [class*="secondary-text"], [class*="text-gray"], [class*="text-slate"] { color: var(--mavly-color-text-muted) !important; }
 
 header, nav, [role="navigation"] {
-  background-color: var(--mavly-color-surface-primary) !important;
-  border-color: var(--mavly-color-border-primary) !important;
+  background-color: var(--mavly-color-surface) !important;
+  border-color: var(--mavly-color-border) !important;
+  min-height: var(--mavly-nav-height);
+  transition: background-color var(--mavly-transition), border-color var(--mavly-transition);
 }
-footer { background-color: var(--mavly-color-surface-secondary) !important; border-color: var(--mavly-color-border-primary) !important; }
-section { background-color: var(--mavly-color-section-background) !important; }
+${vs.navAppearance === 'glass' ? `header, nav, [role="navigation"] { background-color: var(--mavly-surface-glass) !important; backdrop-filter: blur(18px); }` : ''}
+${vs.navAppearance === 'minimal' ? `header, nav, [role="navigation"] { background-color: transparent !important; box-shadow: none; }` : ''}
+footer { background-color: var(--mavly-color-background-secondary) !important; border-color: var(--mavly-color-border) !important; color: var(--mavly-color-text-primary) !important; }
+section { background-color: var(--mavly-color-background) !important; }
+section:nth-of-type(even) { background-color: var(--mavly-color-background-secondary) !important; }
+section[class*="hero"], [class*="hero-section"], [class*="hero-banner"] {
+  background-color: var(--mavly-color-section-background) !important;
+  color: var(--mavly-color-text-primary) !important;
+}
 section:not(.hero):not([class*="hero"]) {
   padding-top: var(--mavly-section-spacing) !important;
   padding-bottom: var(--mavly-section-spacing) !important;
 }
 article, [class*="card"], [class*="panel"], [class*="box"], [class*="tile"] {
   border-radius: var(--mavly-card-radius) !important;
-  border-color: var(--mavly-color-border-primary) !important;
-  box-shadow: var(--mavly-shadow);
+  border-color: var(--mavly-color-border) !important;
+  border-width: var(--mavly-card-border-width) !important;
+  box-shadow: var(--mavly-card-shadow);
+  transition: transform var(--mavly-transition), box-shadow var(--mavly-transition), border-color var(--mavly-transition);
 }
-[class*="card"]:not([class*="accent"]):not([class*="primary"]) { background-color: var(--mavly-color-surface-primary) !important; }
-
-button, [role="button"], input[type="submit"], input[type="button"], .btn, [class*="button"] {
-  border-radius: var(--mavly-button-radius) !important;
-  border-width: var(--mavly-border-width) !important;
-  border-color: var(--mavly-color-border-primary) !important;
+article:hover, [class*="card"]:hover, [class*="panel"]:hover, [class*="box"]:hover, [class*="tile"]:hover {
+  transform: var(--mavly-hover-transform);
+}
+[class*="card"]:not([class*="accent"]):not([class*="primary"]) { background-color: ${vs.cardAppearance === 'glass' ? 'var(--mavly-surface-glass)' : 'var(--mavly-color-surface)'} !important; backdrop-filter: ${vs.cardAppearance === 'glass' ? 'blur(18px)' : 'none'}; }
+${vs.cardAppearance === 'brutal' ? `article, [class*="card"], [class*="panel"], [class*="box"], [class*="tile"] { border-style: solid; border-width: max(2px, var(--mavly-card-border-width)) !important; }` : ''}
+${vs.surfaceTreatment === 'neumorphic' ? `article, [class*="card"], [class*="panel"], [class*="box"], [class*="tile"] { box-shadow: 8px 8px 20px rgba(var(--mavly-shadow-rgb), 0.12), -8px -8px 20px rgba(255, 255, 255, 0.55); }` : ''}
+[class*="pricing"], [class*="price-card"], [class*="plan-card"] {
+  color: var(--mavly-color-text-primary) !important;
   font-family: var(--mavly-font-body) !important;
-  transition: background-color 150ms ease, color 150ms ease, border-color 150ms ease;
 }
-button:hover, [role="button"]:hover, .btn:hover, [class*="button"]:hover {
-  border-color: var(--mavly-color-accent-primary) !important;
+[class*="price"] [class*="amount"], [class*="pricing"] [class*="price"], [class*="plan-price"] {
+  color: var(--mavly-color-heading) !important;
+  font-family: var(--mavly-font-heading) !important;
+}
+[class*="pricing"] [class*="featured"], [class*="plan-card"][class*="featured"], [class*="price-card"][class*="popular"] {
+  border-color: var(--mavly-color-primary) !important;
+}
+
+button, [role="button"], input[type="submit"], input[type="button"], .btn, [class*="button"], [class*="btn"] {
+  border-radius: var(--mavly-button-radius) !important;
+  border-width: var(--mavly-button-border-width) !important;
+  border-color: var(--mavly-color-border) !important;
+  font-family: var(--mavly-font-button) !important;
+  font-weight: var(--mavly-button-font-weight) !important;
+  font-size: var(--mavly-button-size) !important;
+  letter-spacing: var(--mavly-button-tracking) !important;
+  text-transform: var(--mavly-button-transform) !important;
+  transition: background-color var(--mavly-transition), color var(--mavly-transition), border-color var(--mavly-transition), transform var(--mavly-transition), box-shadow var(--mavly-transition);
+}
+button:hover, [role="button"]:hover, .btn:hover, [class*="button"]:hover, [class*="btn"]:hover {
+  border-color: var(--mavly-color-primary) !important;
+  transform: var(--mavly-hover-transform);
 }
 a[class*="bg-"], button[class*="bg-"], [class*="btn-primary"], [class*="button-primary"] {
-  background-color: var(--mavly-color-accent-primary) !important;
-  color: #FFFFFF !important;
-  border-color: var(--mavly-color-accent-primary) !important;
+  background-color: var(--mavly-color-primary) !important;
+  color: var(--mavly-color-primary-foreground) !important;
+  border-color: var(--mavly-color-primary) !important;
 }
 a[class*="bg-"]:hover, button[class*="bg-"]:hover, [class*="btn-primary"]:hover, [class*="button-primary"]:hover {
-  background-color: var(--mavly-color-accent-hover) !important;
+  background-color: var(--mavly-color-primary-hover) !important;
 }
+${comp.buttons.variant === 'outlined' ? `[class*="btn-primary"], [class*="button-primary"] { background-color: transparent !important; color: var(--mavly-color-primary) !important; }` : ''}
+${comp.buttons.variant === 'soft' ? `[class*="btn-primary"], [class*="button-primary"] { background-color: var(--mavly-color-surface-muted) !important; color: var(--mavly-color-primary) !important; }` : ''}
+${comp.buttons.uppercase ? `button, [role="button"], .btn, [class*="button"] { text-transform: uppercase !important; }` : ''}
 
 input, textarea, select, [role="textbox"], [role="combobox"] {
-  background-color: var(--mavly-color-input-background) !important;
+  background-color: ${comp.inputs.variant === 'filled' ? 'var(--mavly-color-surface-muted)' : comp.inputs.variant === 'soft' ? 'var(--mavly-color-surface-muted)' : 'var(--mavly-color-surface-elevated)'} !important;
   color: var(--mavly-color-text-primary) !important;
-  border-color: var(--mavly-color-border-primary) !important;
+  border-color: ${comp.inputs.variant === 'underline' ? 'transparent' : 'var(--mavly-color-input-border)'} !important;
   border-radius: var(--mavly-input-radius) !important;
-  border-width: var(--mavly-border-width) !important;
+  border-width: var(--mavly-input-border-width) !important;
+  padding-left: var(--mavly-input-padding-x) !important;
+  padding-top: var(--mavly-input-padding-y) !important;
+  padding-bottom: var(--mavly-input-padding-y) !important;
+  font-family: var(--mavly-font-body) !important;
+  transition: border-color var(--mavly-transition), box-shadow var(--mavly-transition), background-color var(--mavly-transition);
+}
+${comp.inputs.variant === 'underline' ? `input, textarea, select { border-bottom-width: max(1px, var(--mavly-input-border-width)) !important; border-bottom-color: var(--mavly-color-input-border) !important; }` : ''}
+input:focus, textarea:focus, select:focus, button:focus-visible, a:focus-visible, [tabindex]:focus-visible {
+  ${focusStyle}
+}
+form, [class*="form-"], [class*="form_"], [class*="contact-form"] {
+  color: var(--mavly-color-text-primary) !important;
   font-family: var(--mavly-font-body) !important;
 }
-input:focus, textarea:focus, select:focus, button:focus-visible, a:focus-visible {
-  outline: 2px solid var(--mavly-color-focus-ring) !important;
-  outline-offset: 2px !important;
+form label, [class*="form-group"] label, [class*="form-field"] label {
+  color: var(--mavly-color-text-secondary) !important;
+  font-family: var(--mavly-font-label) !important;
+  font-size: var(--mavly-label-size) !important;
+  font-weight: var(--mavly-label-weight) !important;
+  letter-spacing: var(--mavly-label-tracking) !important;
+  text-transform: var(--mavly-label-transform) !important;
+}
+form [role="alert"], [class*="form-"] [role="alert"], [class*="form-error"] {
+  color: var(--mavly-color-error) !important;
+  font-family: var(--mavly-font-caption) !important;
+  font-size: var(--mavly-caption-size) !important;
+}
+select option { background-color: var(--mavly-color-surface-elevated) !important; color: var(--mavly-color-text-primary) !important; }
+input::placeholder, textarea::placeholder { color: var(--mavly-color-text-muted) !important; }
+input:disabled, textarea:disabled, select:disabled, button:disabled { opacity: 0.55; cursor: not-allowed; }
+
+::backdrop, [class*="backdrop"], [class*="overlay"] {
+  background-color: var(--mavly-overlay-color) !important;
+}
+[role="dialog"], dialog, [class*="modal"], [class*="dialog"] {
+  background-color: ${vs.modalAppearance === 'glass' ? 'var(--mavly-surface-glass)' : 'var(--mavly-color-surface-elevated)'} !important;
+  color: var(--mavly-color-text-primary) !important;
+  border-radius: var(--mavly-card-radius) !important;
+  border-color: var(--mavly-color-border) !important;
+  box-shadow: var(--mavly-overlay-shadow);
+  backdrop-filter: ${vs.modalAppearance === 'glass' ? 'blur(22px)' : 'none'};
+}
+[role="menu"], [role="listbox"], [class*="dropdown"], [class*="popover"] {
+  background-color: ${vs.dropdownAppearance === 'glass' ? 'var(--mavly-surface-glass)' : 'var(--mavly-color-surface-elevated)'} !important;
+  color: var(--mavly-color-text-primary) !important;
+  border-radius: var(--mavly-card-radius) !important;
+  border-color: var(--mavly-color-border) !important;
+  box-shadow: var(--mavly-overlay-shadow);
+}
+[role="tooltip"] { background-color: var(--mavly-color-text-primary) !important; color: var(--mavly-color-text-inverse) !important; border-radius: var(--mavly-button-radius) !important; }
+
+[class*="badge"], [class*="tag"], [class*="chip"], [class*="pill"] {
+  border-radius: var(--mavly-badge-radius) !important;
+  font-weight: var(--mavly-badge-weight) !important;
+  text-transform: var(--mavly-badge-transform) !important;
+  border-color: var(--mavly-color-border-subtle) !important;
+}
+[class*="badge"], [class*="tag"], [class*="chip"], [class*="pill"] {
+  background-color: var(--mavly-color-surface-muted) !important;
+  color: var(--mavly-color-text-secondary) !important;
+}
+[role="alert"], [class*="alert"], [class*="error"] {
+  background-color: var(--mavly-color-error-background) !important;
+  color: var(--mavly-color-error) !important;
+  border-color: var(--mavly-color-error) !important;
+  border-radius: var(--mavly-card-radius) !important;
+}
+[class*="success"] { color: var(--mavly-color-success) !important; }
+[class*="warning"] { color: var(--mavly-color-warning) !important; }
+[role="status"], [class*="toast"], [class*="notification"], [class*="snackbar"] {
+  background-color: var(--mavly-color-surface-elevated) !important;
+  color: var(--mavly-color-text-primary) !important;
+  border-color: var(--mavly-color-border) !important;
+  border-radius: var(--mavly-card-radius) !important;
+  box-shadow: var(--mavly-overlay-shadow);
+  font-family: var(--mavly-font-body) !important;
+}
+[class*="toast"][class*="success"], [class*="notification"][class*="success"], [class*="alert"][class*="success"] {
+  background-color: var(--mavly-color-success-background) !important;
+  color: var(--mavly-color-success) !important;
+  border-color: var(--mavly-color-success) !important;
+}
+[class*="toast"][class*="warning"], [class*="notification"][class*="warning"], [class*="alert"][class*="warning"] {
+  background-color: var(--mavly-color-warning-background) !important;
+  color: var(--mavly-color-warning) !important;
+  border-color: var(--mavly-color-warning) !important;
 }
 
-hr, [role="separator"] { border-color: var(--mavly-color-border-primary) !important; }
-table, th, td { border-color: var(--mavly-color-border-primary) !important; }
-th { color: var(--mavly-color-heading) !important; }
-::selection { background: var(--mavly-color-accent-tint); color: var(--mavly-color-text-primary); }
+hr, [role="separator"] { border-color: var(--mavly-color-border) !important; }
+table { background-color: var(--mavly-color-surface) !important; color: var(--mavly-color-text-primary) !important; border-color: var(--mavly-color-border) !important; border-radius: var(--mavly-card-radius); }
+thead, th { background-color: var(--mavly-color-surface-muted) !important; color: var(--mavly-color-heading) !important; font-family: var(--mavly-font-label) !important; }
+td, th { border-color: var(--mavly-color-border) !important; color: var(--mavly-color-text-primary) !important; }
+tbody tr:nth-child(even) { background-color: var(--mavly-color-background-secondary) !important; }
+::selection { background: var(--mavly-color-selection); color: var(--mavly-color-text-primary); }
+img, video, [class*="image"], [class*="gallery"] img { border-radius: var(--mavly-image-radius); }
 
 section, main > div, [class*="container"] {
   --section-gap: var(--mavly-section-spacing);
@@ -879,20 +1343,514 @@ section, main > div, [class*="container"] {
 [class*="grid"] { gap: var(--mavly-grid-gap) !important; }
 
 html { scroll-behavior: smooth; }
-${gridLines ? `
-section, article, [class*="card"] { border-style: solid; border-width: var(--mavly-border-width) !important; }
-` : ''}
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; scroll-behavior: auto !important; }
 }
 `;
 }
 
-export function buildGoogleFontsLinkTag(design: ProjectDesignSystem): string {
-  const url = loadGoogleFontsStylesheet([
-    { family: design.typography.headingFontFamily, weights: [design.typography.headingFontWeight, 600, 700] },
-    { family: design.typography.bodyFontFamily, weights: [design.typography.bodyFontWeight, 400, 500, 600] },
-  ]);
-  if (!url) return '';
-  return `<link rel="stylesheet" href="${url}" data-mavly-fonts="true">`;
+/* -------------------------------------------------------------------------- */
+/* Validation                                                                 */
+/* -------------------------------------------------------------------------- */
+
+interface ParseOptions {
+  projectId: string;
+  revision?: number;
+  fallback?: ProjectDesignSystem;
+}
+
+type ParseResult =
+  | { ok: true; value: ProjectDesignSystem }
+  | { ok: false; errors: string[] };
+
+function parseLegacyColors(
+  rawColors: Record<string, unknown>,
+  fallback: DesignColors,
+  errors: string[],
+  requireAll: boolean
+): DesignColors {
+  const colors = {} as DesignColors;
+  for (const key of Object.keys(fallback) as Array<keyof DesignColors>) {
+    if (rawColors[key] === undefined) {
+      if (requireAll) errors.push(`colors.${key} must be a valid HEX color.`);
+      colors[key] = fallback[key];
+      continue;
+    }
+    const normalized = normalizeHexColor(rawColors[key]);
+    if (!normalized) {
+      errors.push(`colors.${key} must be a valid HEX color.`);
+      colors[key] = fallback[key];
+    } else {
+      colors[key] = normalized;
+    }
+  }
+  return colors;
+}
+
+function parseTypography(
+  raw: unknown,
+  fallback: DesignTypography,
+  errors: string[]
+): DesignTypography {
+  const record = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  const headingFont = asString(record.headingFontFamily) ?? fallback.headingFontFamily;
+  const bodyFont = asString(record.bodyFontFamily) ?? fallback.bodyFontFamily;
+  if (!FONT_BY_FAMILY.has(headingFont)) errors.push('Unsupported heading font.');
+  if (!FONT_BY_FAMILY.has(bodyFont)) errors.push('Unsupported body font.');
+  const headingInfo = FONT_BY_FAMILY.get(headingFont) ?? FONT_BY_FAMILY.get(fallback.headingFontFamily)!;
+  const bodyInfo = FONT_BY_FAMILY.get(bodyFont) ?? FONT_BY_FAMILY.get(fallback.bodyFontFamily)!;
+
+  const readWeight = (value: unknown, allowed: number[], fieldName: string): number => {
+    const num = asNumber(value);
+    if (num === null || !ALLOWED_WEIGHTS.has(num) || !allowed.includes(num)) {
+      if (value !== undefined) errors.push(`typography.${fieldName} is not supported by the selected font.`);
+      const fallbackValue = fallback[fieldName as 'headingFontWeight' | 'bodyFontWeight'];
+      return allowed.includes(fallbackValue) ? fallbackValue : allowed[0]!;
+    }
+    return num;
+  };
+  const readLineHeight = (value: unknown, fieldName: string): number => {
+    const num = asNumber(value);
+    if (num === null || num < 0.9 || num > 2.4) {
+      if (value !== undefined) errors.push(`typography.${fieldName} must be between 0.9 and 2.4.`);
+      return fallback[fieldName as 'headingLineHeight' | 'bodyLineHeight'];
+    }
+    return num;
+  };
+  const readSpacing = (value: unknown, fieldName: string): string => {
+    const str = asString(value);
+    if (!str || !SAFE_LETTER_SPACING.test(str) || str.length > 16) {
+      if (value !== undefined) errors.push(`typography.${fieldName} must be a valid letter spacing.`);
+      return fallback[fieldName as 'headingLetterSpacing' | 'bodyLetterSpacing'];
+    }
+    return str;
+  };
+
+  const pairingRaw = asString(record.pairing);
+  let pairing = fallback.pairing;
+  if (pairingRaw) {
+    if (pairingRaw === 'custom' || getFontPairing(pairingRaw)) pairing = pairingRaw;
+    else errors.push('Unknown typography pairing.');
+  } else {
+    const matched = FONT_PAIRINGS.find(
+      (item) => item.headingFont === headingInfo.family && item.bodyFont === bodyInfo.family
+    );
+    pairing = matched?.id ?? 'custom';
+  }
+
+  const readScale = (value: unknown, field: string, fallbackValue: number, min: number, max: number): number => {
+    const num = asNumber(value);
+    if (num === null || num < min || num > max) {
+      if (value !== undefined) errors.push(`typography.${field} is out of range.`);
+      return fallbackValue;
+    }
+    return num;
+  };
+
+  const readRole = (rawRole: unknown, fallbackRole: TypographyRoleConfig, field: string): TypographyRoleConfig => {
+    const role = rawRole && typeof rawRole === 'object' ? (rawRole as Record<string, unknown>) : {};
+    let fontFamily = fallbackRole.fontFamily;
+    if (role.fontFamily !== undefined) {
+      const value = asString(role.fontFamily);
+      if (value === 'inherit' || (value && FONT_BY_FAMILY.has(value))) fontFamily = value!;
+      else errors.push(`typography.${field}.fontFamily is not supported.`);
+    }
+    let fontWeight = fallbackRole.fontWeight;
+    if (role.fontWeight !== undefined) {
+      const num = asNumber(role.fontWeight);
+      if (num !== null && ALLOWED_WEIGHTS.has(num)) fontWeight = num;
+      else errors.push(`typography.${field}.fontWeight is not supported.`);
+    }
+    let fontSize = fallbackRole.fontSize;
+    if (role.fontSize !== undefined) {
+      const value = asString(role.fontSize);
+      if (value && SAFE_CSS_VALUE.test(value) && value.length <= 12) fontSize = value;
+      else errors.push(`typography.${field}.fontSize must be a safe CSS size.`);
+    }
+    let letterSpacing = fallbackRole.letterSpacing;
+    if (role.letterSpacing !== undefined) {
+      const value = asString(role.letterSpacing);
+      if (value && SAFE_LETTER_SPACING.test(value)) letterSpacing = value;
+      else errors.push(`typography.${field}.letterSpacing must be a valid letter spacing.`);
+    }
+    let textTransform = fallbackRole.textTransform;
+    if (role.textTransform !== undefined) {
+      const value = asString(role.textTransform) as TextTransformOption | null;
+      if (value && TEXT_TRANSFORMS.includes(value)) textTransform = value;
+      else errors.push(`typography.${field}.textTransform is not supported.`);
+    }
+    return { fontFamily, fontWeight, fontSize, letterSpacing, textTransform };
+  };
+
+  return {
+    headingFontFamily: headingInfo.family,
+    bodyFontFamily: bodyInfo.family,
+    headingFontWeight: readWeight(record.headingFontWeight, headingInfo.weights, 'headingFontWeight'),
+    bodyFontWeight: readWeight(record.bodyFontWeight, bodyInfo.weights, 'bodyFontWeight'),
+    headingLineHeight: readLineHeight(record.headingLineHeight, 'headingLineHeight'),
+    bodyLineHeight: readLineHeight(record.bodyLineHeight, 'bodyLineHeight'),
+    headingLetterSpacing: readSpacing(record.headingLetterSpacing, 'headingLetterSpacing'),
+    bodyLetterSpacing: readSpacing(record.bodyLetterSpacing, 'bodyLetterSpacing'),
+    pairing,
+    headingSizeScale: readScale(record.headingSizeScale, 'headingSizeScale', fallback.headingSizeScale, 0.8, 1.4),
+    bodySize: readScale(record.bodySize, 'bodySize', fallback.bodySize, 12, 24),
+    button: readRole(record.button, fallback.button, 'button'),
+    nav: readRole(record.nav, fallback.nav, 'nav'),
+    caption: readRole(record.caption, fallback.caption, 'caption'),
+    label: readRole(record.label, fallback.label, 'label'),
+  };
+}
+
+const SHADOW_INTENSITIES: ReadonlyArray<VisualStyleState['shadowIntensity']> = ['none', 'subtle', 'soft', 'medium', 'strong'];
+const SURFACE_TREATMENTS: ReadonlyArray<SurfaceTreatment> = ['flat', 'outlined', 'elevated', 'soft', 'grid', 'glass', 'neumorphic', 'clay', 'brutal'];
+const CARD_APPEARANCES: ReadonlyArray<CardAppearance> = ['elevated', 'outlined', 'soft', 'grid', 'flat', 'glass', 'clay', 'brutal'];
+const BUTTON_APPEARANCES: ReadonlyArray<VisualStyleState['buttonAppearance']> = ['solid', 'outlined', 'square', 'pill', 'rounded', 'soft'];
+const INPUT_APPEARANCES: ReadonlyArray<InputAppearance> = ['outlined', 'filled', 'soft', 'underline', 'brutal'];
+const OVERLAY_APPEARANCES: ReadonlyArray<OverlayAppearance> = ['elevated', 'flat', 'glass', 'brutal', 'outlined'];
+const NAV_APPEARANCES: ReadonlyArray<NavAppearance> = ['minimal', 'solid', 'floating', 'glass', 'bordered'];
+const HOVER_BEHAVIORS: ReadonlyArray<HoverBehavior> = ['subtle', 'lift', 'scale', 'underline', 'none', 'glow'];
+const FOCUS_BEHAVIORS: ReadonlyArray<VisualStyleState['focusBehavior']> = ['ring', 'outline', 'underline', 'offset-ring'];
+const TRANSITION_BEHAVIORS: ReadonlyArray<TransitionBehavior> = ['none', 'fast', 'balanced', 'smooth'];
+
+function parseVisualStyle(
+  raw: unknown,
+  fallback: VisualStyleState,
+  errors: string[]
+): VisualStyleState {
+  const record = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  let base = fallback;
+  const rawId = asString(record.id);
+  if (rawId) {
+    const resolved = resolveVisualStyleId(rawId);
+    if (!resolved) {
+      errors.push('Unknown visual style.');
+    } else {
+      base = visualStyleStateFrom(getVisualStyle(resolved));
+    }
+  }
+  const readEnum = <T extends string>(value: unknown, allowed: ReadonlyArray<T>, fallbackValue: T, field: string): T => {
+    if (value === undefined) return fallbackValue;
+    const str = asString(value) as T | null;
+    if (!str || !allowed.includes(str)) {
+      errors.push(`visualStyle.${field} is not supported.`);
+      return fallbackValue;
+    }
+    return str;
+  };
+  const readSize = (value: unknown, fallbackValue: string, field: string): string => {
+    if (value === undefined) return fallbackValue;
+    const str = asString(value);
+    if (!str || !SAFE_CSS_VALUE.test(str) || str.length > 12) {
+      errors.push(`visualStyle.${field} must be a safe CSS size.`);
+      return fallbackValue;
+    }
+    return str;
+  };
+  return {
+    id: base.id,
+    name: base.name,
+    cardRadius: readSize(record.cardRadius, base.cardRadius, 'cardRadius'),
+    buttonRadius: readSize(record.buttonRadius, base.buttonRadius, 'buttonRadius'),
+    inputRadius: readSize(record.inputRadius, base.inputRadius, 'inputRadius'),
+    imageRadius: readSize(record.imageRadius, base.imageRadius, 'imageRadius'),
+    borderWidth: readSize(record.borderWidth, base.borderWidth, 'borderWidth'),
+    shadowIntensity: readEnum(record.shadowIntensity, SHADOW_INTENSITIES, base.shadowIntensity, 'shadowIntensity'),
+    surfaceTreatment: readEnum(record.surfaceTreatment, SURFACE_TREATMENTS, base.surfaceTreatment, 'surfaceTreatment'),
+    cardAppearance: readEnum(record.cardAppearance, CARD_APPEARANCES, base.cardAppearance, 'cardAppearance'),
+    buttonAppearance: readEnum(record.buttonAppearance, BUTTON_APPEARANCES, base.buttonAppearance, 'buttonAppearance'),
+    inputAppearance: readEnum(record.inputAppearance, INPUT_APPEARANCES, base.inputAppearance, 'inputAppearance'),
+    sectionSpacing: readSize(record.sectionSpacing, base.sectionSpacing, 'sectionSpacing'),
+    containerWidth: readSize(record.containerWidth, base.containerWidth, 'containerWidth'),
+    gridGap: readSize(record.gridGap, base.gridGap, 'gridGap'),
+    navAppearance: readEnum(record.navAppearance, NAV_APPEARANCES, base.navAppearance, 'navAppearance'),
+    modalAppearance: readEnum(record.modalAppearance, OVERLAY_APPEARANCES, base.modalAppearance, 'modalAppearance'),
+    dropdownAppearance: readEnum(record.dropdownAppearance, OVERLAY_APPEARANCES, base.dropdownAppearance, 'dropdownAppearance'),
+    hoverBehavior: readEnum(record.hoverBehavior, HOVER_BEHAVIORS, base.hoverBehavior, 'hoverBehavior'),
+    focusBehavior: readEnum(record.focusBehavior, FOCUS_BEHAVIORS, base.focusBehavior, 'focusBehavior'),
+    transitionBehavior: readEnum(record.transitionBehavior, TRANSITION_BEHAVIORS, base.transitionBehavior, 'transitionBehavior'),
+  };
+}
+
+function parseComponents(
+  raw: unknown,
+  defaults: ComponentThemeConfig,
+  errors: string[]
+): ComponentThemeConfig {
+  const record = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  const section = (key: keyof ComponentThemeConfig) => {
+    const value = record[key];
+    return value && typeof value === 'object' ? (value as Record<string, unknown>) : {};
+  };
+  const readStringEnum = <T extends string>(value: unknown, allowed: readonly T[], fallback: T, field: string): T => {
+    if (value === undefined) return fallback;
+    const str = asString(value) as T | null;
+    if (!str || !allowed.includes(str)) {
+      errors.push(`components.${field} is not supported.`);
+      return fallback;
+    }
+    return str;
+  };
+  const readSize = (value: unknown, fallback: string, field: string): string => {
+    if (value === undefined) return fallback;
+    const str = asString(value);
+    if (!str || !SAFE_CSS_VALUE.test(str) || str.length > 12) {
+      errors.push(`components.${field} must be a safe CSS size.`);
+      return fallback;
+    }
+    return str;
+  };
+  const readNumber = (value: unknown, fallback: number, field: string): number => {
+    if (value === undefined) return fallback;
+    const num = asNumber(value);
+    if (num === null || !ALLOWED_WEIGHTS.has(num)) {
+      errors.push(`components.${field} is not supported.`);
+      return fallback;
+    }
+    return num;
+  };
+  const readBoolean = (value: unknown, fallback: boolean, field: string): boolean => {
+    if (value === undefined) return fallback;
+    if (typeof value !== 'boolean') {
+      errors.push(`components.${field} must be a boolean.`);
+      return fallback;
+    }
+    return value;
+  };
+  const buttons = section('buttons');
+  const cards = section('cards');
+  const inputs = section('inputs');
+  const navigation = section('navigation');
+  const badges = section('badges');
+  return {
+    buttons: {
+      variant: readStringEnum(buttons.variant, ['solid', 'outlined', 'soft', 'ghost'], defaults.buttons.variant, 'buttons.variant'),
+      radius: readSize(buttons.radius, defaults.buttons.radius, 'buttons.radius'),
+      borderWidth: readSize(buttons.borderWidth, defaults.buttons.borderWidth, 'buttons.borderWidth'),
+      fontWeight: readNumber(buttons.fontWeight, defaults.buttons.fontWeight, 'buttons.fontWeight'),
+      paddingX: readSize(buttons.paddingX, defaults.buttons.paddingX, 'buttons.paddingX'),
+      paddingY: readSize(buttons.paddingY, defaults.buttons.paddingY, 'buttons.paddingY'),
+      shadow: readBoolean(buttons.shadow, defaults.buttons.shadow, 'buttons.shadow'),
+      uppercase: readBoolean(buttons.uppercase, defaults.buttons.uppercase, 'buttons.uppercase'),
+    },
+    cards: {
+      variant: readStringEnum(cards.variant, ['elevated', 'outlined', 'soft', 'flat', 'glass'], defaults.cards.variant, 'cards.variant'),
+      radius: readSize(cards.radius, defaults.cards.radius, 'cards.radius'),
+      borderWidth: readSize(cards.borderWidth, defaults.cards.borderWidth, 'cards.borderWidth'),
+      padding: readSize(cards.padding, defaults.cards.padding, 'cards.padding'),
+      shadow: readBoolean(cards.shadow, defaults.cards.shadow, 'cards.shadow'),
+    },
+    inputs: {
+      variant: readStringEnum(inputs.variant, ['outlined', 'filled', 'soft', 'underline'], defaults.inputs.variant, 'inputs.variant'),
+      radius: readSize(inputs.radius, defaults.inputs.radius, 'inputs.radius'),
+      borderWidth: readSize(inputs.borderWidth, defaults.inputs.borderWidth, 'inputs.borderWidth'),
+      paddingX: readSize(inputs.paddingX, defaults.inputs.paddingX, 'inputs.paddingX'),
+      paddingY: readSize(inputs.paddingY, defaults.inputs.paddingY, 'inputs.paddingY'),
+    },
+    navigation: {
+      variant: readStringEnum(navigation.variant, NAV_APPEARANCES, defaults.navigation.variant, 'navigation.variant'),
+      height: readSize(navigation.height, defaults.navigation.height, 'navigation.height'),
+      sticky: readBoolean(navigation.sticky, defaults.navigation.sticky, 'navigation.sticky'),
+    },
+    badges: {
+      radius: readSize(badges.radius, defaults.badges.radius, 'badges.radius'),
+      fontWeight: readNumber(badges.fontWeight, defaults.badges.fontWeight, 'badges.fontWeight'),
+      textTransform: readStringEnum(badges.textTransform, ['none', 'uppercase'], defaults.badges.textTransform, 'badges.textTransform'),
+    },
+  };
+}
+
+function parseLayout(
+  raw: unknown,
+  fallbackLayout: DesignLayout,
+  errors: string[]
+): DesignLayout {
+  const rawLayout = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  const readCssValue = (value: unknown, fieldName: string, fallbackValue: string, maxLength = 100): string => {
+    const str = asString(value);
+    if (!str || !SAFE_CSS_VALUE.test(str) || str.length > maxLength) {
+      if (value !== undefined) errors.push(`layout.${fieldName} must be a safe CSS size value.`);
+      return fallbackValue;
+    }
+    return str;
+  };
+  const readEnum = (value: unknown, allowed: readonly string[], fallbackValue: string, fieldName: string): string => {
+    const str = asString(value);
+    if (!str || !allowed.includes(str)) {
+      if (value !== undefined) errors.push(`layout.${fieldName} is not supported.`);
+      return fallbackValue;
+    }
+    return str;
+  };
+  const gridColumns = asNumber(rawLayout.gridColumns);
+  return {
+    layoutPreset: readEnum(rawLayout.layoutPreset, ['balanced-editorial', 'sharp-editorial', 'soft-atelier', 'modular-grid'], fallbackLayout.layoutPreset, 'layoutPreset'),
+    containerWidth: readCssValue(rawLayout.containerWidth, 'containerWidth', fallbackLayout.containerWidth),
+    sectionSpacing: readCssValue(rawLayout.sectionSpacing, 'sectionSpacing', fallbackLayout.sectionSpacing),
+    contentSpacing: readCssValue(rawLayout.contentSpacing, 'contentSpacing', fallbackLayout.contentSpacing),
+    gridColumns: gridColumns !== null && Number.isInteger(gridColumns) && gridColumns >= 1 && gridColumns <= 12 ? gridColumns : fallbackLayout.gridColumns,
+    gridGap: readCssValue(rawLayout.gridGap, 'gridGap', fallbackLayout.gridGap),
+    cardRadius: readCssValue(rawLayout.cardRadius, 'cardRadius', fallbackLayout.cardRadius),
+    buttonRadius: readCssValue(rawLayout.buttonRadius, 'buttonRadius', fallbackLayout.buttonRadius),
+    inputRadius: readCssValue(rawLayout.inputRadius, 'inputRadius', fallbackLayout.inputRadius),
+    borderWidth: readCssValue(rawLayout.borderWidth, 'borderWidth', fallbackLayout.borderWidth),
+    shadowPreset: readEnum(rawLayout.shadowPreset, ['none', 'soft', 'medium', 'strong'], fallbackLayout.shadowPreset, 'shadowPreset'),
+    cardStyle: readEnum(rawLayout.cardStyle, ['elevated', 'outlined', 'soft', 'grid', 'flat'], fallbackLayout.cardStyle, 'cardStyle'),
+    buttonStyle: readEnum(rawLayout.buttonStyle, ['solid', 'outlined', 'square', 'pill', 'rounded'], fallbackLayout.buttonStyle, 'buttonStyle'),
+  };
+}
+
+function paletteMetaFromId(id: string): DesignPaletteMeta {
+  if (id === 'custom') {
+    return {
+      id: 'custom',
+      name: 'Custom Palette',
+      description: 'Custom semantic colors applied across the website',
+    };
+  }
+  const resolved = resolvePalette(isSupportedPaletteId(id) ? id : CURATED_PALETTE_IDS[0], 'light');
+  return { id, name: resolved.name, description: resolved.description };
+}
+
+export function parseDesignSystemInput(
+  raw: unknown,
+  options: ParseOptions
+): ParseResult {
+  const fallback = options.fallback ?? createDefaultDesignSystem(options.projectId);
+  const record = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : null;
+  if (!record) return { ok: false, errors: ['Design system must be an object.'] };
+  const errors: string[] = [];
+
+  // Legacy theme preset validation remains compatible with v1 projects.
+  const rawThemeId = asString(record.themePreset);
+  if (rawThemeId !== null && !ALLOWED_THEME_PRESET_IDS.has(rawThemeId)) {
+    errors.push('Unknown theme preset.');
+  }
+  const fallbackStyleId = resolveVisualStyleId(rawThemeId ?? fallback.themePreset) ?? 'architectural-minimal';
+  const visualStyleDefaults = visualStyleStateFrom(getVisualStyle(fallbackStyleId));
+
+  const rawVisualStyle = record.visualStyle;
+  const hasV2 = Boolean(rawVisualStyle && typeof rawVisualStyle === 'object');
+  const visualStyle = parseVisualStyle(
+    rawVisualStyle,
+    hasV2 ? visualStyleDefaults : visualStyleDefaults,
+    errors
+  );
+  if (!hasV2 && rawVisualStyle !== undefined) {
+    errors.push('visualStyle must be an object.');
+  }
+  const componentDefaults = defaultComponentsForStyle(visualStyle);
+  const components = parseComponents(record.components, componentDefaults, errors);
+  const layoutFallback = layoutFromVisualStyle(getVisualStyle(visualStyle.id));
+  const layout = parseLayout(record.layout, layoutFallback, errors);
+
+  const typography = parseTypography(record.typography, fallback.typography, errors);
+
+  const modeRaw = asString(record.mode);
+  let mode: DesignMode = fallback.mode;
+  if (modeRaw !== undefined) {
+    if (modeRaw === 'light' || modeRaw === 'dark') mode = modeRaw;
+    else errors.push('mode must be light or dark.');
+  }
+
+  const rawPalette = record.palette && typeof record.palette === 'object'
+    ? (record.palette as Record<string, unknown>)
+    : null;
+  const rawPaletteId = rawPalette ? asString(rawPalette.id) : asString(record.colorPalette);
+  const wantsCustom = rawPaletteId === 'custom' || asString(record.colorPalette) === 'custom';
+
+  // Legacy colors are validated even in v2 payloads when provided.
+  const rawColors =
+    record.colors && typeof record.colors === 'object'
+      ? (record.colors as Record<string, unknown>)
+      : null;
+  const legacyColors = rawColors
+    ? parseLegacyColors(rawColors, fallback.colors, errors, false)
+    : null;
+
+  let paletteId: string = fallback.palette.id;
+  if (rawPaletteId !== null) {
+    if (rawPaletteId === 'custom') paletteId = 'custom';
+    else if (isSupportedPaletteId(rawPaletteId)) paletteId = rawPaletteId;
+    else if (!rawPalette) {
+      // v1 unknown palette ids gracefully become custom, like the old client.
+      paletteId = 'custom';
+    } else {
+      errors.push('Unknown palette id.');
+      paletteId = fallback.palette.id;
+    }
+  }
+
+  let customPalette: CustomPaletteTokens | null = null;
+  const rawCustom = record.customPalette;
+  if (rawCustom && typeof rawCustom === 'object') {
+    const custom = rawCustom as Record<string, unknown>;
+    const lightParsed = validateTokenStructure(custom.light);
+    const darkParsed = validateTokenStructure(custom.dark);
+    if (!lightParsed.ok) errors.push(...lightParsed.errors);
+    if (!darkParsed.ok) errors.push(...darkParsed.errors);
+    if (lightParsed.ok && darkParsed.ok) {
+      customPalette = { light: lightParsed.tokens, dark: darkParsed.tokens };
+    }
+  }
+
+  // Migrate v1 or explicit custom legacy colors into full semantic token sets.
+  const shouldMigrateCustomColors =
+    customPalette === null &&
+    (wantsCustom || (!hasV2 && legacyColors !== null));
+  if (shouldMigrateCustomColors) {
+    const sourceColors = legacyColors ?? fallback.colors;
+    const lightTokens = tokensFromLegacyColors(sourceColors);
+    const darkBase = isSupportedPaletteId(paletteId)
+      ? resolvePalette(paletteId, 'dark').tokens
+      : resolvePalette(CURATED_PALETTE_IDS[0], 'dark').tokens;
+    customPalette = { light: lightTokens, dark: darkBase };
+    paletteId = 'custom';
+  }
+
+  if (paletteId === 'custom' && !customPalette) {
+    // Custom palette requires explicit tokens. Fall back to palette tokens if
+    // the raw design only had an unsupported palette id.
+    errors.push('customPalette tokens are required for a custom palette.');
+  }
+
+  if (errors.length > 0) return { ok: false, errors };
+
+  let palette = paletteMetaFromId(paletteId);
+  if (rawPalette && paletteId !== 'custom' && isSupportedPaletteId(paletteId)) {
+    const resolved = resolvePalette(paletteId, mode);
+    palette = {
+      id: paletteId,
+      name: asString(rawPalette.name) ?? resolved.name,
+      description: asString(rawPalette.description) ?? resolved.description,
+    };
+  } else if (paletteId === 'custom') {
+    palette = paletteMetaFromId('custom');
+  }
+
+  const resolvedTokens = customPalette
+    ? customPalette[mode]
+    : resolvePalette(isSupportedPaletteId(paletteId) ? paletteId : CURATED_PALETTE_IDS[0], mode).tokens;
+
+  const themePreset =
+    rawThemeId !== null && ALLOWED_THEME_PRESET_IDS.has(rawThemeId)
+      ? rawThemeId
+      : visualStyle.id;
+
+  const baseValue: ProjectDesignSystem = {
+    version: DESIGN_SYSTEM_VERSION,
+    projectId: options.projectId,
+    mode,
+    palette,
+    customPalette,
+    typography,
+    visualStyle,
+    components,
+    themePreset,
+    colorPalette: palette.id,
+    colors: legacyColorsFromTokens(resolvedTokens),
+    layout,
+    updatedAt: new Date().toISOString(),
+    revision: options.revision ?? fallback.revision,
+  };
+  return { ok: true, value: baseValue };
 }

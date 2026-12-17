@@ -27,6 +27,10 @@ interface DashboardWebsitesPageProps {
   liveProjectsLoading?: boolean;
   liveProjectsError?: string | null;
   isSignedIn?: boolean;
+  /** Server-side configured project limit for the user's plan, when any. */
+  projectLimit?: number | null;
+  planName?: string | null;
+  onUpgradePlans?: () => void;
   onRefreshLiveProjects?: () => void;
   onRenameLiveProject?: (projectId: string, nextName: string) => Promise<void>;
   onOpenLiveProject?: (projectId: string) => void;
@@ -47,6 +51,9 @@ export const DashboardWebsitesPage: React.FC<DashboardWebsitesPageProps> = ({
   liveProjectsLoading = false,
   liveProjectsError = null,
   isSignedIn = false,
+  projectLimit = null,
+  planName = null,
+  onUpgradePlans,
   onRefreshLiveProjects,
   onRenameLiveProject,
   onOpenLiveProject,
@@ -208,6 +215,11 @@ export const DashboardWebsitesPage: React.FC<DashboardWebsitesPageProps> = ({
               className="text-[16px] font-semibold tracking-[-0.015em] text-[var(--color-text-primary)]"
             >
               Your Live Websites
+              {isSignedIn && projectLimit !== null && !liveProjectsLoading && (
+                <span className="ml-2 rounded-full border border-[var(--color-border)] bg-[var(--color-surface)] px-2.5 py-0.5 text-[12px] font-medium text-[var(--color-text-secondary)]">
+                  {liveProjects.length} / {projectLimit} Projects
+                </span>
+              )}
             </h2>
             <p className="mt-0.5 text-[13px] text-[var(--color-text-muted)]">
               {isSignedIn
@@ -247,6 +259,34 @@ export const DashboardWebsitesPage: React.FC<DashboardWebsitesPageProps> = ({
             {liveProjectsError}
           </div>
         )}
+
+        {/* Over-limit notice: grandfathered projects stay fully accessible;
+            only new project creation is blocked server-side. */}
+        {isSignedIn &&
+          projectLimit !== null &&
+          !liveProjectsLoading &&
+          liveProjects.length > projectLimit && (
+            <div
+              role="status"
+              className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--color-warning-border)] bg-[var(--color-warning-bg)] px-4 py-3 text-[13px] text-[var(--color-text-primary)]"
+            >
+              <span>
+                You have {liveProjects.length} projects, above your{' '}
+                {planName ?? 'current'} plan limit of {projectLimit}. Existing
+                projects remain available; creating new ones is paused until
+                usage is below the limit or you change plans.
+              </span>
+              {onUpgradePlans && (
+                <button
+                  type="button"
+                  onClick={onUpgradePlans}
+                  className="cursor-pointer font-medium text-[var(--color-accent)] transition-colors hover:text-[var(--color-text-primary)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)]"
+                >
+                  View plans
+                </button>
+              )}
+            </div>
+          )}
 
         {isSignedIn && liveProjectsLoading && liveProjects.length === 0 && (
           <div className="mt-4 flex items-center gap-2 rounded-xl border border-[var(--color-border)] bg-[var(--color-surface)] px-4 py-6 text-[13.5px] text-[var(--color-text-muted)]">

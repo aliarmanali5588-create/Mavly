@@ -29,7 +29,6 @@ import {
 } from '../../services/totalumApi';
 import {
   createDesignPreviewSession,
-  generateAiDesignSystem,
   getProjectDesignSystem,
   getProjectDomain,
   saveProjectDesignSystem,
@@ -37,14 +36,9 @@ import {
 } from '../../services/totalumWorkspaceApi';
 import {
   DESIGN_SYSTEM_VERSION,
-  applyFontCombinationToDesign,
   applyPalettePresetToDesign,
-  applyThemePresetToDesign,
   createDefaultDesignSystem,
-  normalizeHexColor,
-  type DesignColors,
   type ProjectDesignSystem,
-  type ThemePresetId,
 } from '../../../shared/designSystem';
 import {
   fontViewFromDesign,
@@ -81,12 +75,10 @@ import {
   PROJECT_WORKSPACE_PREVIEW_ROUTE,
   WORKSPACE_PREVIEW_STORAGE_KEY,
   type ColorPalettePreset,
-  type FontPreset,
   type LeftPanelView,
   type PreviewDevice,
   type PreviewPageId,
   type StyleSubScreen,
-  type ThemePreset,
   type WorkspaceDashboardTab,
   type WorkspaceMessage,
   type WorkspaceMode,
@@ -212,10 +204,8 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
     'idle' | 'applying' | 'saving' | 'saved' | 'error'
   >('idle');
   const [designSaveError, setDesignSaveError] = useState<string | null>(null);
+  const [designHasUnsavedChanges, setDesignHasUnsavedChanges] = useState(false);
   const [designPreviewUrl, setDesignPreviewUrl] = useState<string | null>(null);
-  const [designPreviewLoading, setDesignPreviewLoading] = useState(false);
-  const [aiThemeState, setAiThemeState] = useState<'idle' | 'generating'>('idle');
-  const [aiThemeError, setAiThemeError] = useState<string | null>(null);
   const [designHistory, setDesignHistory] = useState<{
     past: ProjectDesignSystem[];
     future: ProjectDesignSystem[];
@@ -304,6 +294,7 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
   const designSavingRef = useRef(false);
   const designSaveTimerRef = useRef<number | null>(null);
   const designPreviewTimerRef = useRef<number | null>(null);
+  const designPreviewRequestIdRef = useRef(0);
   const designLatestRef = useRef(designSystem);
   const lastSavedDesignRef = useRef(designSystem);
   const lastDesignHistoryRef = useRef<{ key: string; at: number }>({
@@ -374,22 +365,24 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
   const refreshDesignPreview = useCallback(
     async (token: string, projectId: string, design: ProjectDesignSystem) => {
       if (liveProjectIdRef.current !== projectId) return;
-      setDesignPreviewLoading(true);
+      const requestId = ++designPreviewRequestIdRef.current;
+      const isLatest = () =>
+        liveProjectIdRef.current === projectId &&
+        designPreviewRequestIdRef.current === requestId;
       try {
         const session = await createDesignPreviewSession(
           token,
           projectId,
           design
         );
-        if (liveProjectIdRef.current !== projectId) return;
+        // Rapid consecutive edits can start overlapping preview-session
+        // requests. Only the newest response may replace the rendered URL so
+        // an older response can never roll the preview back to a stale theme.
+        if (!isLatest()) return;
         setDesignPreviewUrl(session.url);
       } catch {
-        if (liveProjectIdRef.current === projectId) {
+        if (isLatest()) {
           setDesignPreviewUrl(null);
-        }
-      } finally {
-        if (liveProjectIdRef.current === projectId) {
-          setDesignPreviewLoading(false);
         }
       }
     },
@@ -408,6 +401,23 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
     },
     [refreshDesignPreview]
   );
+
+  // Signed preview tokens expire after 30 minutes. Refresh the preview
+  // session before expiry so a workspace left open keeps rendering the live
+  // site instead of showing an expired-token error inside the iframe.
+  useEffect(() => {
+    if (!accessToken || !liveProjectId || !designPreviewUrl) return;
+    const projectId = liveProjectId;
+    const timer = window.setInterval(() => {
+      if (liveProjectIdRef.current !== projectId) return;
+      void refreshDesignPreview(
+        accessToken,
+        projectId,
+        designLatestRef.current
+      );
+    }, 25 * 60 * 1000);
+    return () => window.clearInterval(timer);
+  }, [accessToken, liveProjectId, designPreviewUrl, refreshDesignPreview]);
 
   const flushDesignSave = useCallback(
     async (token: string, projectId: string) => {
@@ -433,8 +443,10 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
             if (designLatestRef.current === snapshot) {
               designLatestRef.current = saved.designSystem;
               setDesignSystem(saved.designSystem);
+              setDesignHasUnsavedChanges(false);
               setDesignSaveState('saved');
             } else {
+              setDesignHasUnsavedChanges(true);
               // Newer local edits arrived during the save. Keep them and save
               // again with the revision the server just assigned.
               const nextLocal: ProjectDesignSystem = {
@@ -460,6 +472,7 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
               }
             }
             designDirtyRef.current = true;
+            setDesignHasUnsavedChanges(true);
             setDesignSaveState('error');
             setDesignSaveError(
               err instanceof Error
@@ -488,6 +501,7 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
       }
       setDesignSaveState('applying');
       setDesignSaveError(null);
+      setDesignHasUnsavedChanges(true);
       scheduleDesignPreview(accessToken, liveProjectId, next);
       designDirtyRef.current = true;
       if (designSaveTimerRef.current !== null) {
@@ -557,6 +571,7 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
         setDesignReady(true);
         setDesignSaveState('idle');
         setDesignSaveError(null);
+        setDesignHasUnsavedChanges(false);
         setDesignPreviewUrl(null);
         setDesignHistory({ past: [], future: [], projectId: '' });
       }
@@ -564,6 +579,7 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
     }
 
     let cancelled = false;
+    designPreviewRequestIdRef.current += 1;
     if (designSaveTimerRef.current !== null) {
       window.clearTimeout(designSaveTimerRef.current);
       designSaveTimerRef.current = null;
@@ -578,8 +594,7 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
     setDesignReady(false);
     setDesignSaveState('idle');
     setDesignSaveError(null);
-    setAiThemeError(null);
-    setAiThemeState('idle');
+    setDesignHasUnsavedChanges(false);
     setDesignPreviewUrl(null);
     setDesignHistory({ past: [], future: [], projectId: liveProjectId });
     const def = createDefaultDesignSystem(liveProjectId);
@@ -594,6 +609,7 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
         lastSavedDesignRef.current = res.designSystem;
         setDesignSystem(res.designSystem);
         setDesignReady(true);
+        setDesignHasUnsavedChanges(false);
         setDesignSaveState(res.ready ? 'idle' : 'error');
         if (!res.ready) {
           setDesignSaveError(
@@ -609,6 +625,7 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
         lastSavedDesignRef.current = fallback;
         setDesignSystem(fallback);
         setDesignReady(true);
+        setDesignHasUnsavedChanges(false);
         setDesignSaveState('error');
         setDesignSaveError(
           err instanceof Error ? err.message : 'Unable to load saved design.'
@@ -1122,6 +1139,7 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
       if (designPreviewTimerRef.current !== null) {
         window.clearTimeout(designPreviewTimerRef.current);
       }
+      designPreviewRequestIdRef.current += 1;
     };
   }, []);
 
@@ -1134,135 +1152,12 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
   const canUndoDesign = designHistory.past.length > 0;
   const canRedoDesign = designHistory.future.length > 0;
 
-  const handleSelectThemePreset = useCallback(
-    (theme: ThemePreset) => {
-      const themeId: ThemePresetId =
-        theme.id === 'structured-mono' || theme.name === 'Structured Grid'
-          ? 'structured-grid'
-          : (theme.id as ThemePresetId);
-      lastDesignHistoryRef.current = { key: '', at: 0 };
-      applyDesignSystem((current) => applyThemePresetToDesign(current, themeId));
-    },
-    [applyDesignSystem]
-  );
-
   const handleSelectPalettePreset = useCallback(
     (palette: ColorPalettePreset) => {
       if (!palette || palette.id === 'custom') return;
       lastDesignHistoryRef.current = { key: '', at: 0 };
       applyDesignSystem((current) =>
         applyPalettePresetToDesign(current, palette.id)
-      );
-    },
-    [applyDesignSystem]
-  );
-
-  const handleSelectFontPreset = useCallback(
-    (font: FontPreset) => {
-      lastDesignHistoryRef.current = { key: '', at: 0 };
-      applyDesignSystem((current) =>
-        applyFontCombinationToDesign(
-          current,
-          font.headingFont,
-          font.bodyFont
-        )
-      );
-    },
-    [applyDesignSystem]
-  );
-
-  const canRestorePreviousPalette = useMemo(() => {
-    const current = designSystem;
-    return designHistory.past.some(
-      (item) =>
-        item.colorPalette !== current.colorPalette ||
-        JSON.stringify(item.colors) !== JSON.stringify(current.colors)
-    );
-  }, [designHistory, designSystem]);
-
-  const handleRestorePreviousPalette = useCallback(() => {
-    const current = designLatestRef.current;
-    const previous = [...designHistory.past]
-      .reverse()
-      .find(
-        (item) =>
-          item.colorPalette !== current.colorPalette ||
-          JSON.stringify(item.colors) !== JSON.stringify(current.colors)
-      );
-    if (!previous) return;
-    lastDesignHistoryRef.current = { key: '', at: 0 };
-    applyDesignSystem((currentDesign) => ({
-      ...currentDesign,
-      colorPalette: previous.colorPalette,
-      colors: { ...previous.colors },
-    }));
-  }, [designHistory, applyDesignSystem]);
-
-  const handleChangeDesignColor = useCallback(
-    (key: keyof DesignColors, value: string) => {
-      const normalized = normalizeHexColor(value);
-      if (!normalized) return;
-      applyDesignSystem(
-        (current) => ({
-          ...current,
-          colorPalette: 'custom',
-          colors: { ...current.colors, [key]: normalized },
-        }),
-        { historyGroup: `color:${String(key)}` }
-      );
-    },
-    [applyDesignSystem]
-  );
-
-  const handleChangeHeadingFont = useCallback(
-    (family: string) => {
-      lastDesignHistoryRef.current = { key: '', at: 0 };
-      applyDesignSystem((current) =>
-        applyFontCombinationToDesign(
-          current,
-          family,
-          current.typography.bodyFontFamily
-        )
-      );
-    },
-    [applyDesignSystem]
-  );
-
-  const handleChangeBodyFont = useCallback(
-    (family: string) => {
-      lastDesignHistoryRef.current = { key: '', at: 0 };
-      applyDesignSystem((current) =>
-        applyFontCombinationToDesign(
-          current,
-          current.typography.headingFontFamily,
-          family
-        )
-      );
-    },
-    [applyDesignSystem]
-  );
-
-  const handleChangeTypography = useCallback(
-    (patch: Partial<ProjectDesignSystem['typography']>) => {
-      applyDesignSystem(
-        (current) => ({
-          ...current,
-          typography: { ...current.typography, ...patch },
-        }),
-        { historyGroup: `typography:${Object.keys(patch).join(',')}` }
-      );
-    },
-    [applyDesignSystem]
-  );
-
-  const handleChangeLayout = useCallback(
-    (patch: Partial<ProjectDesignSystem['layout']>) => {
-      applyDesignSystem(
-        (current) => ({
-          ...current,
-          layout: { ...current.layout, ...patch },
-        }),
-        { historyGroup: `layout:${Object.keys(patch).join(',')}` }
       );
     },
     [applyDesignSystem]
@@ -1329,6 +1224,7 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
     }));
     designLatestRef.current = next;
     setDesignSystem(next);
+    setDesignHasUnsavedChanges(false);
     setDesignSaveError(null);
     if (isLiveProject && liveProjectId && accessToken) {
       setDesignSaveState('saved');
@@ -1355,48 +1251,17 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
     void flushDesignSave(accessToken, liveProjectId);
   }, [isLiveProject, liveProjectId, accessToken, flushDesignSave]);
 
-  const handleGenerateAiTheme = useCallback(
-    async (prompt: string) => {
-      if (isLiveProject && !designReadyRef.current) return;
-      if (!isLiveProject || !liveProjectId || !accessToken) {
-        setAiThemeError('AI theme generation is available for live projects.');
-        return;
-      }
-      const projectId = liveProjectId;
-      setAiThemeState('generating');
-      setAiThemeError(null);
-      try {
-        const result = await generateAiDesignSystem(accessToken, projectId, prompt);
-        if (liveProjectIdRef.current !== projectId) return;
-        if (designSaveTimerRef.current !== null) {
-          window.clearTimeout(designSaveTimerRef.current);
-          designSaveTimerRef.current = null;
-        }
-        const prev = designLatestRef.current;
-        setDesignHistory((h) => ({
-          past: [...h.past.slice(-29), prev],
-          future: [],
-          projectId: h.projectId || projectId,
-        }));
-        lastDesignHistoryRef.current = { key: '', at: 0 };
-        designDirtyRef.current = false;
-        designServerRevisionRef.current = result.designSystem.revision;
-        lastSavedDesignRef.current = result.designSystem;
-        designLatestRef.current = result.designSystem;
-        setDesignSystem(result.designSystem);
-        setDesignSaveState('saved');
-        setDesignSaveError(null);
-        scheduleDesignPreview(accessToken, projectId, result.designSystem);
-      } catch (err) {
-        setAiThemeError(
-          err instanceof Error ? err.message : 'Unable to generate the theme.'
-        );
-      } finally {
-        if (liveProjectIdRef.current === projectId) setAiThemeState('idle');
-      }
-    },
-    [isLiveProject, liveProjectId, accessToken, scheduleDesignPreview]
-  );
+  const handleSaveDesignNow = useCallback(() => {
+    if (!isLiveProject || !liveProjectId || !accessToken) return;
+    if (designSaveTimerRef.current !== null) {
+      window.clearTimeout(designSaveTimerRef.current);
+      designSaveTimerRef.current = null;
+    }
+    designDirtyRef.current = true;
+    setDesignHasUnsavedChanges(true);
+    setDesignSaveError(null);
+    void flushDesignSave(accessToken, liveProjectId);
+  }, [isLiveProject, liveProjectId, accessToken, flushDesignSave]);
 
   const persistPreviewSnapshot = useCallback(() => {
     if (isLiveProject) return;
@@ -1887,7 +1752,7 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
     setDesignSystem(def);
     setDesignSaveState('idle');
     setDesignSaveError(null);
-    setAiThemeError(null);
+    setDesignHasUnsavedChanges(false);
     setActivePreviewPage('home');
     setPreviewDevice('desktop');
     setRefreshCount((prev) => prev + 1);
@@ -2106,35 +1971,21 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
                 subScreen={styleSubScreen}
                 onChangeSubScreen={setStyleSubScreen}
                 onCloseStylePanel={handleCloseStylePanel}
-                selectedTheme={themeView}
-                onSelectTheme={handleSelectThemePreset}
-                selectedPalette={paletteView}
-                onSelectPalette={handleSelectPalettePreset}
-                selectedFont={fontView}
-                onSelectFont={handleSelectFontPreset}
                 designSystem={designSystem}
                 designReady={designReady}
-                onChangeColor={handleChangeDesignColor}
-                onChangeHeadingFont={handleChangeHeadingFont}
-                onChangeBodyFont={handleChangeBodyFont}
-                onChangeTypography={handleChangeTypography}
-                onChangeLayout={handleChangeLayout}
+                onChangeDesign={applyDesignSystem}
                 saveState={designSaveState}
                 saveError={designSaveError}
                 onRetrySave={handleRetryDesignSave}
+                onSaveNow={handleSaveDesignNow}
+                hasUnsavedChanges={designHasUnsavedChanges}
                 canUndo={canUndoDesign}
                 canRedo={canRedoDesign}
                 onUndo={handleUndoDesign}
                 onRedo={handleRedoDesign}
                 onResetSaved={handleResetToSavedDesign}
                 onResetInitial={handleResetToInitialDesign}
-                onRestorePreviousPalette={handleRestorePreviousPalette}
-                canRestorePreviousPalette={canRestorePreviousPalette}
                 isLiveProject={isLiveProject}
-                aiThemeState={aiThemeState}
-                aiThemeError={aiThemeError}
-                onGenerateAiTheme={handleGenerateAiTheme}
-                onDismissAiError={() => setAiThemeError(null)}
               />
             )}
 

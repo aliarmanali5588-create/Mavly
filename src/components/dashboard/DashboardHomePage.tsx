@@ -41,6 +41,7 @@ interface DashboardHomePageProps {
   onProjectLaunched?: (projectId: string) => void;
   onNavigateLogin?: () => void;
   onNavigateToTemplates?: () => void;
+  onNavigateToPricing?: () => void;
   onSelectTemplate?: (templateId: string) => void;
 }
 
@@ -48,6 +49,7 @@ export const DashboardHomePage: React.FC<DashboardHomePageProps> = ({
   onProjectLaunched,
   onNavigateLogin,
   onNavigateToTemplates,
+  onNavigateToPricing,
   onSelectTemplate,
 }) => {
   const { accessToken, user } = useAuth();
@@ -72,6 +74,7 @@ export const DashboardHomePage: React.FC<DashboardHomePageProps> = ({
     message: string;
     isError?: boolean;
     needsAuth?: boolean;
+    projectLimitReached?: boolean;
     attachmentNames?: string[];
   } | null>(null);
 
@@ -209,6 +212,9 @@ export const DashboardHomePage: React.FC<DashboardHomePageProps> = ({
         needsAuth:
           err instanceof TotalumApiClientError &&
           (err.status === 401 || err.status === 403),
+        projectLimitReached:
+          err instanceof TotalumApiClientError &&
+          err.errorCode === 'PROJECT_LIMIT_REACHED',
       });
     } finally {
       setIsLaunching(false);
@@ -407,6 +413,19 @@ export const DashboardHomePage: React.FC<DashboardHomePageProps> = ({
                         className="inline-flex cursor-pointer items-center gap-1.5 text-[12.5px] font-medium text-[var(--color-accent)] transition-colors hover:text-[var(--color-text-primary)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)]"
                       >
                         <span>Sign in to launch</span>
+                        <ArrowRight className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  )}
+
+                  {submissionNotice.projectLimitReached && onNavigateToPricing && (
+                    <div className="flex flex-wrap items-center justify-end gap-4 border-t border-[var(--color-divider)] pt-2">
+                      <button
+                        type="button"
+                        onClick={onNavigateToPricing}
+                        className="inline-flex cursor-pointer items-center gap-1.5 text-[12.5px] font-medium text-[var(--color-accent)] transition-colors hover:text-[var(--color-text-primary)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)]"
+                      >
+                        <span>View plans</span>
                         <ArrowRight className="h-3.5 w-3.5" />
                       </button>
                     </div>

@@ -30,6 +30,7 @@ interface IdeaComposerProps {
   onPromptChange: (value: string) => void;
   focusTrigger: number;
   onNavigateToLogin: () => void;
+  onNavigateToPricing?: () => void;
   onNavigateToWorkspace: (projectId: string) => void;
 }
 
@@ -194,6 +195,7 @@ export const IdeaComposer: React.FC<IdeaComposerProps> = ({
   onPromptChange,
   focusTrigger,
   onNavigateToLogin,
+  onNavigateToPricing,
   onNavigateToWorkspace,
 }) => {
   const { user, accessToken } = useAuth();
@@ -205,6 +207,7 @@ export const IdeaComposer: React.FC<IdeaComposerProps> = ({
   const [isFocused, setIsFocused] = useState(false);
   const [isBlurCooldown, setIsBlurCooldown] = useState(false);
   const [validationError, setValidationError] = useState<string | null>(null);
+  const [limitReached, setLimitReached] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
 
   const {
@@ -293,6 +296,16 @@ export const IdeaComposer: React.FC<IdeaComposerProps> = ({
         clearGenerationOperationId();
       }
 
+      if (
+        err instanceof TotalumApiClientError &&
+        err.errorCode === 'PROJECT_LIMIT_REACHED'
+      ) {
+        setValidationError(err.message);
+        setLimitReached(true);
+        return;
+      }
+
+      setLimitReached(false);
       setValidationError(
         err instanceof Error
           ? err.message
@@ -382,6 +395,7 @@ export const IdeaComposer: React.FC<IdeaComposerProps> = ({
                 onPromptChange(e.target.value);
                 if (validationError && e.target.value.trim()) {
                   setValidationError(null);
+                  setLimitReached(false);
                 }
               }}
               onFocus={handleTextareaFocus}
@@ -454,6 +468,15 @@ export const IdeaComposer: React.FC<IdeaComposerProps> = ({
             className="px-1 pt-2.5 text-left text-[13px] font-medium text-[var(--color-accent)]"
           >
             {validationError}
+            {limitReached && onNavigateToPricing && (
+              <button
+                type="button"
+                onClick={onNavigateToPricing}
+                className="ml-2 cursor-pointer font-semibold underline underline-offset-2 transition-colors hover:text-[var(--color-text-primary)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)]"
+              >
+                View plans
+              </button>
+            )}
           </motion.p>
         )}
       </AnimatePresence>

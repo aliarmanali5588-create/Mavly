@@ -56,6 +56,7 @@ import {
   requireEntitlement,
   type EntitledRequest,
 } from '../entitlements/guards.ts';
+import { loadUserEntitlements } from '../entitlements/entitlementsService.ts';
 import {
   abortFixedAction,
   beginFixedAction,
@@ -88,7 +89,12 @@ import {
   isAssetRequest,
   rewritePreviewAssetResponse,
 } from '../designSystem/previewHtml.ts';
-import { generateAiTheme } from '../designSystem/aiTheme.ts';
+import {
+  buildPreviewTargetUrl,
+  isAllowedPreviewHost,
+  normalizeBasePath,
+  resolveProjectPreview,
+} from '../preview/previewResolver.ts';
 import type { SupabaseClient } from '@supabase/supabase-js';
 
 interface AuthedRequest extends Request {
@@ -128,6 +134,8 @@ interface PreviewTokenPayload {
   pid: string;
   base: string;
   exp: number;
+  /** Optional base path of the preview URL (for example /preview/demo). */
+  bp?: string;
 }
 
 function signPreviewToken(payload: PreviewTokenPayload, secret: string): string {
@@ -1374,10 +1382,11 @@ export function createTotalumRouter(config: ServerConfig): Router {
         res.status(403).type('text/plain').send('Invalid preview origin.');
         return;
       }
-      if (baseUrl.protocol !== 'https:') {
+      if (baseUrl.protocol !== 'https:' || !isAllowedPreviewHost(baseUrl.hostname)) {
         res.status(403).type('text/plain').send('Invalid preview origin.');
         return;
       }
+      const basePath = normalizeBasePath(payload.bp);
 
       const rawPath =
         typeof req.query.path === 'string' && req.query.path ? req.query.path : '/';
@@ -1390,8 +1399,8 @@ export function createTotalumRouter(config: ServerConfig): Router {
         res.status(400).type('text/plain').send('Invalid preview path.');
         return;
       }
-      const targetUrl = new URL(rawPath, baseUrl.origin);
-      if (targetUrl.origin !== baseUrl.origin) {
+      const targetUrl = buildPreviewTargetUrl(baseUrl.origin, basePath, rawPath);
+      if (!targetUrl || targetUrl.origin !== baseUrl.origin) {
         res.status(400).type('text/plain').send('Invalid preview path.');
         return;
       }
@@ -1422,15 +1431,57 @@ export function createTotalumRouter(config: ServerConfig): Router {
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 25_000);
       let upstream: globalThis.Response;
+      let finalUrl = targetUrl;
       try {
-        upstream = await fetch(targetUrl, {
-          method: 'GET',
-          headers: {
-            accept: isAssetRequest(rawPath) ? '*/*' : 'text/html,application/xhtml+xml,*/*;q=0.8',
-          },
-          redirect: 'follow',
-          signal: controller.signal,
-        });
+        // Follow at most 3 redirects and only within the approved preview
+        // origin, so an upstream redirect cannot make Mavly proxy another host.
+        let currentUrl = targetUrl;
+        for (let hop = 0; hop <= 3; hop += 1) {
+          upstream = await fetch(currentUrl, {
+            method: 'GET',
+            headers: {
+              accept: isAssetRequest(rawPath) ? '*/*' : 'text/html,application/xhtml+xml,*/*;q=0.8',
+            },
+            redirect: 'manual',
+            signal: controller.signal,
+          });
+          if (
+            upstream.status >= 300 &&
+            upstream.status < 400 &&
+            upstream.headers.get('location')
+          ) {
+            if (hop === 3) {
+              res.status(502).type('text/plain').send('Preview redirect limit reached.');
+              return;
+            }
+            let next: URL;
+            try {
+              next = new URL(upstream.headers.get('location')!, currentUrl);
+            } catch {
+              res.status(502).type('text/plain').send('Preview returned an invalid redirect.');
+              return;
+            }
+            if (
+              next.protocol !== 'https:' ||
+              next.origin !== baseUrl.origin ||
+              !isAllowedPreviewHost(next.hostname)
+            ) {
+              res
+                .status(502)
+                .type('text/plain')
+                .send('Preview redirected to an unapproved origin.');
+              return;
+            }
+            currentUrl = next;
+            continue;
+          }
+          finalUrl = currentUrl;
+          break;
+        }
+        if (!upstream!) {
+          res.status(502).type('text/plain').send('Preview unavailable.');
+          return;
+        }
       } catch {
         if (!isAssetRequest(rawPath)) {
           res.redirect(302, targetUrl.toString());
@@ -1456,13 +1507,6 @@ export function createTotalumRouter(config: ServerConfig): Router {
         }
         return;
       }
-
-      let finalUrl = targetUrl;
-      try {
-        if (upstream.url) finalUrl = new URL(upstream.url);
-      } catch {
-        finalUrl = targetUrl;
-      }
       if (!design) {
         res.redirect(302, finalUrl.toString());
         return;
@@ -1481,6 +1525,7 @@ export function createTotalumRouter(config: ServerConfig): Router {
           proxyBaseUrl,
           token,
           snapshotId,
+          basePath,
         });
         res.setHeader('Content-Type', contentType);
         res.setHeader('Cache-Control', 'no-store');
@@ -1502,6 +1547,7 @@ export function createTotalumRouter(config: ServerConfig): Router {
           proxyBaseUrl,
           token,
           snapshotId,
+          basePath,
         });
         res.send(body);
         return;
@@ -1646,6 +1692,13 @@ export function createTotalumRouter(config: ServerConfig): Router {
       // Enforce the configured project limit before credits are reserved.
       // An unconfigured limit is not enforced and is reported in the
       // entitlement endpoint; the server never invents a quota.
+      //
+      // The pre-check below is advisory only. The authoritative count runs
+      // inside the atomic enforce_project_limit RPC right before the project
+      // row is inserted, under a per-user advisory lock, so two simultaneous
+      // launches cannot both take the last slot. Nothing is billed when the
+      // RPC rejects, so a limit rejection never deducts credits.
+      let precheckLimit = 0;
       try {
         const limit = await checkLimit(
           req as EntitledRequest,
@@ -1657,32 +1710,7 @@ export function createTotalumRouter(config: ServerConfig): Router {
           return;
         }
         if (limit.limit !== null) {
-          // The database re-checks under an advisory lock so two simultaneous
-          // launches cannot both take the last slot.
-          const enforced = await client.rpc('enforce_project_limit', {
-            p_user_id: user.id,
-            p_limit: limit.limit,
-          });
-          if (enforced.error) {
-            throw new Error(enforced.error.message);
-          }
-          const outcome = enforced.data as {
-            ok?: boolean;
-            code?: string;
-            limit?: number;
-          } | null;
-          if (!outcome || outcome.ok !== true) {
-            sendError(
-              res,
-              403,
-              outcome?.code === 'LIMIT_REACHED'
-                ? 'LIMIT_REACHED'
-                : 'PROJECT_LIMIT_CHECK_FAILED',
-              'Your plan project limit has been reached.',
-              { limit: outcome?.limit ?? limit.limit }
-            );
-            return;
-          }
+          precheckLimit = limit.limit;
         }
       } catch (limitError) {
         console.error('[totalum] project limit check failed:', {
@@ -1901,36 +1929,107 @@ export function createTotalumRouter(config: ServerConfig): Router {
         projectSnapshot?.temporalDevelopmentProjectUrl
       );
 
+      // The project row is written by the same database call that enforces
+      // the plan project limit: enforce_project_limit counts and inserts
+      // under a per-user advisory lock in one transaction, so two
+      // simultaneous launches cannot both take the last free slot. When no
+      // limit is configured the RPC still performs the insert atomically
+      // (p_record with an unenforced limit), keeping one write path.
       // owner_id and owner_email come from the verified JWT, never from the
-      // request body, and the write runs with that user's Supabase context so
-      // RLS evaluates `auth.uid() = owner_id`.
+      // request body.
+      const projectRecord = {
+        project_id: authorativeProjectId,
+        requested_project_id:
+          requestedProjectId ??
+          (authorativeProjectId !== launchProjectId
+            ? launchProjectId
+            : null),
+        owner_email: user.email,
+        ownership_hmac: ownershipHmac,
+        label,
+        description,
+        default_tier: tier,
+        credit_limits: creditLimits,
+        agent_status: agentSnapshot.status ?? 'init',
+        preview_url: previewUrl,
+        production_url: null,
+        deployment_status: 'not_deployed',
+        last_build_error: null,
+      };
       let savedRow: TotalumProjectRecord;
       let projectAlreadyStored = false;
       try {
-        savedRow = await insertOwnedProjectToDb(client, {
-          project_id: authorativeProjectId,
-          requested_project_id:
-            requestedProjectId ??
-            (authorativeProjectId !== launchProjectId
-              ? launchProjectId
-              : null),
-          owner_id: user.id,
-          owner_email: user.email,
-          ownership_hmac: ownershipHmac,
-          label,
-          description,
-          default_tier: tier,
-          credit_limits: creditLimits,
-          agent_status: agentSnapshot.status ?? 'init',
-          preview_url: previewUrl,
-          production_url: null,
-          deployment_status: 'not_deployed',
-          last_build_error: null,
+        const enforced = await client.rpc('enforce_project_limit', {
+          p_user_id: user.id,
+          p_limit: precheckLimit > 0 ? precheckLimit : null,
+          p_record: projectRecord as unknown as Record<string, unknown>,
         });
+        if (enforced.error) {
+          throw new Error(enforced.error.message);
+        }
+        const outcome = enforced.data as {
+          ok?: boolean;
+          code?: string;
+          limit?: number;
+          current?: number;
+          already_stored?: boolean;
+        } | null;
+        if (!outcome || outcome.ok !== true) {
+          if (outcome?.code === 'LIMIT_REACHED') {
+            // Resolve the plan name for the user-facing message; fall back to
+            // the resolver's neutral label when that read fails.
+            let planLabel = 'your plan';
+            try {
+              const ent = await loadUserEntitlements(client, user.id);
+              if (ent.ok) planLabel = ent.entitlements.planName;
+            } catch {
+              // keep the neutral label
+            }
+            sendError(
+              res,
+              403,
+              'PROJECT_LIMIT_REACHED',
+              `You've reached your ${planLabel} plan limit of ${outcome.limit} projects. Upgrade your plan to create more projects.`,
+              {
+                current: outcome.current ?? null,
+                limit: outcome.limit ?? null,
+                plan: planLabel,
+              }
+            );
+            return;
+          }
+          sendError(
+            res,
+            503,
+            'PROJECT_LIMIT_CHECK_FAILED',
+            'Your project limit could not be verified. Please try again.'
+          );
+          return;
+        }
+        // The row is written by the RPC above under the per-user advisory
+        // lock, in the same transaction as the count check. Re-read it here
+        // so the response carries the stored record (and RLS-scoped reads
+        // stay in the user's context).
+        const storedRow = await getOwnedProjectFromDb(
+          client,
+          authorativeProjectId,
+          user.id,
+          config.hmacSecret
+        );
+        if (!storedRow) {
+          throw new Error(
+            `enforce_project_limit reported success but no owned row exists for ${authorativeProjectId}`
+          );
+        }
+        savedRow = storedRow;
+        projectAlreadyStored = outcome.already_stored === true;
       } catch (insertErr) {
         // A duplicate submission (or a retried launch whose row already
         // exists) is safe to resolve to the caller's existing row — but only
-        // if that row is owned by this user and its HMAC verifies.
+        // if that row is owned by this user and its HMAC verifies. The
+        // atomic RPC treats a same-owner re-launch of an existing
+        // project_id as "already counted", so this path stays the backstop
+        // for genuine id conflicts owned by someone else.
         if (
           insertErr instanceof SupabaseProjectWriteError &&
           insertErr.dbCode === '23505'
@@ -2220,22 +2319,18 @@ export function createTotalumRouter(config: ServerConfig): Router {
       try {
         const projectId = req.ownedProject!.project_id;
         const user = req.verifiedUser!;
-        const previewUrl = sanitizeExternalHttpsUrl(req.ownedProject!.preview_url);
-        if (!previewUrl) {
-          sendError(res, 409, 'PREVIEW_UNAVAILABLE', 'This project has no preview URL yet.');
+        const resolved = await resolveProjectPreview({
+          config,
+          admin: req.supabaseAdmin ?? null,
+          projectId,
+          storedPreviewUrl: req.ownedProject!.preview_url,
+        });
+        if (!resolved.ok) {
+          sendError(res, 409, resolved.code, resolved.message, resolved.details);
           return;
         }
-        let baseUrl: URL;
-        try {
-          baseUrl = new URL(previewUrl);
-        } catch {
-          sendError(res, 409, 'PREVIEW_UNAVAILABLE', 'The project preview URL is invalid.');
-          return;
-        }
-        if (baseUrl.protocol !== 'https:') {
-          sendError(res, 409, 'PREVIEW_UNAVAILABLE', 'The project preview URL is not secure.');
-          return;
-        }
+        const baseUrl = new URL(resolved.origin);
+        const basePath = resolved.basePath;
         const body = (req.body ?? {}) as Record<string, unknown>;
         const rawDesign = body.designSystem !== undefined ? body.designSystem : body;
         const parsed = parseDesignSystemInput(rawDesign, {
@@ -2264,6 +2359,7 @@ export function createTotalumRouter(config: ServerConfig): Router {
           {
             pid: projectId,
             base: baseUrl.origin,
+            bp: basePath,
             exp: Date.now() + 30 * 60 * 1000,
           },
           config.hmacSecret
@@ -2281,64 +2377,6 @@ export function createTotalumRouter(config: ServerConfig): Router {
           error: err instanceof Error ? err.message : String(err),
         });
         sendError(res, 500, 'PREVIEW_SESSION_FAILED', 'Unable to prepare the live preview.');
-      }
-    }
-  );
-
-  router.post(
-    '/projects/:projectId/design-system/generate',
-    requireOwnedProject,
-    requireMutationAllowance,
-    async (req: AuthedRequest, res) => {
-      try {
-        const projectId = req.ownedProject!.project_id;
-        const user = req.verifiedUser!;
-        const body = (req.body ?? {}) as Record<string, unknown>;
-        const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
-        if (!prompt) {
-          sendError(res, 400, 'PROMPT_REQUIRED', 'Describe the theme you want to generate.');
-          return;
-        }
-        if (prompt.length > 2000) {
-          sendError(res, 400, 'PROMPT_TOO_LONG', 'Theme description must be 2,000 characters or fewer.');
-          return;
-        }
-        const repo = new DesignSystemRepository(req.supabaseAdmin!);
-        const loaded = await repo.load(projectId, user.id);
-        if (!loaded.ok) {
-          sendError(res, loaded.status, loaded.code, loaded.message);
-          return;
-        }
-        const generated = await generateAiTheme({
-          description: prompt,
-          current: loaded.design,
-        });
-        if (!generated.ok) {
-          sendError(res, generated.status, generated.code, generated.message);
-          return;
-        }
-        const saved = await repo.save({
-          projectId,
-          ownerId: user.id,
-          rawDesign: generated.design,
-          baseRevision: loaded.exists ? loaded.design.revision : undefined,
-        });
-        if (!saved.ok) {
-          sendError(
-            res,
-            saved.status,
-            saved.code,
-            saved.message,
-            saved.current ? { designSystem: saved.current } : undefined
-          );
-          return;
-        }
-        res.json({ errors: null, data: { designSystem: saved.design } });
-      } catch (err) {
-        console.error('[design-system] AI generation failed:', {
-          error: err instanceof Error ? err.message : String(err),
-        });
-        sendError(res, 500, 'AI_THEME_GENERATION_FAILED', 'Unable to generate the theme.');
       }
     }
   );

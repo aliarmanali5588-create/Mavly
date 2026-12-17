@@ -12,7 +12,13 @@ export type WorkspaceDashboardTab =
   | 'connectors'
   | 'settings';
 export type LeftPanelView = 'conversation' | 'style';
-export type StyleSubScreen = 'overview' | 'theme' | 'color' | 'fonts';
+export type StyleSubScreen =
+  | 'overview'
+  | 'colors'
+  | 'typography'
+  | 'visual'
+  | 'components'
+  | 'advanced';
 export type PreviewDevice = 'desktop' | 'tablet' | 'mobile';
 export type PreviewPageId = 'home' | 'about' | 'services' | 'contact';
 
@@ -55,6 +61,7 @@ export interface ThemePreset {
   headingTracking: string;
   borderWidthClass: string;
   surfaceTint: string;
+  cardShadowClass?: string;
 }
 
 export interface FontPreset {

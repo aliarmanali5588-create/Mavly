@@ -29,6 +29,7 @@ function rewriteUrl(
     token: string;
     snapshotId?: string | null;
     isAsset: boolean;
+    basePath?: string;
   }
 ): string {
   const trimmed = value.trim();
@@ -55,7 +56,19 @@ function rewriteUrl(
   // (or a path containing a literal "+"), the proxy's rawPath validation
   // would reject the request with "Invalid preview path." Keep the emitted
   // path strictly root-relative so validation and encoding can never diverge.
-  const rootRelative = `${resolved.pathname}${resolved.search}`;
+  let relativePathname = resolved.pathname;
+  const basePath = options.basePath ?? '';
+  if (basePath) {
+    if (relativePathname === basePath) {
+      relativePathname = '/';
+    } else if (relativePathname.startsWith(`${basePath}/`)) {
+      relativePathname = relativePathname.slice(basePath.length) || '/';
+    } else {
+      // A URL outside the preview base path is not proxied.
+      return value;
+    }
+  }
+  const rootRelative = `${relativePathname}${resolved.search}`;
   if (!rootRelative.startsWith('/') || rootRelative.startsWith('//')) {
     return value;
   }
@@ -77,6 +90,7 @@ function rewriteHtmlUrls(
     proxyBaseUrl: string;
     token: string;
     snapshotId?: string | null;
+    basePath?: string;
   }
 ): string {
   return html.replace(
@@ -109,6 +123,7 @@ function rewriteCssUrls(
     proxyBaseUrl: string;
     token: string;
     snapshotId?: string | null;
+    basePath?: string;
   }
 ): string {
   return css.replace(/url\(\s*(["']?)([^"')]+)\1\s*\)/gi, (match, quote: string, rawUrl: string) => {
@@ -125,6 +140,7 @@ function rewriteJsAssetPaths(
     proxyBaseUrl: string;
     token: string;
     snapshotId?: string | null;
+    basePath?: string;
   }
 ): string {
   // Built bundles often contain root-relative asset paths such as
@@ -145,6 +161,7 @@ export function injectDesignSystemIntoPreviewHtml(input: {
   proxyBaseUrl: string;
   token: string;
   snapshotId?: string | null;
+  basePath?: string;
   cspNonce?: string | null;
 }): string {
   let html = input.html;
@@ -152,6 +169,7 @@ export function injectDesignSystemIntoPreviewHtml(input: {
     proxyBaseUrl: input.proxyBaseUrl,
     token: input.token,
     snapshotId: input.snapshotId,
+    basePath: input.basePath ?? '',
   };
   html = rewriteHtmlUrls(html, input.targetUrl, options);
 
@@ -177,11 +195,13 @@ export function rewritePreviewAssetResponse(input: {
   proxyBaseUrl: string;
   token: string;
   snapshotId?: string | null;
+  basePath?: string;
 }): string {
   const options = {
     proxyBaseUrl: input.proxyBaseUrl,
     token: input.token,
     snapshotId: input.snapshotId,
+    basePath: input.basePath ?? '',
   };
   if (input.contentType.includes('text/css')) {
     return rewriteCssUrls(input.body, input.targetUrl, options);

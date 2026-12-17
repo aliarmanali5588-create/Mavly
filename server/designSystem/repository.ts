@@ -109,7 +109,7 @@ export class DesignSystemRepository {
     rawDesign: unknown;
     baseRevision?: number | null;
   }): Promise<DesignSystemSaveResult> {
-    const existing = await this.load(input.projectId);
+    const existing = await this.load(input.projectId, input.ownerId);
     if (!existing.ok) {
       return { ok: false, status: existing.status, code: existing.code, message: existing.message };
     }
@@ -184,7 +184,7 @@ export class DesignSystemRepository {
           };
         }
         if (!data) {
-          const latest = await this.load(input.projectId);
+          const latest = await this.load(input.projectId, input.ownerId);
           return {
             ok: false,
             status: 409,

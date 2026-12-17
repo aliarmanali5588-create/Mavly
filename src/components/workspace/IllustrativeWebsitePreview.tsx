@@ -60,6 +60,9 @@ export const IllustrativeWebsitePreview: React.FC<
 
   const cardBg =
     theme.surfaceTint === 'tinted' ? palette.softSurface : palette.surface;
+  const cardSurfaceClass = `${theme.radiusClass} ${theme.borderWidthClass} ${
+    theme.cardShadowClass ?? ''
+  }`.trim();
 
   const headingStyle: React.CSSProperties = {
     fontFamily: font.headingFamily,
@@ -277,7 +280,7 @@ export const IllustrativeWebsitePreview: React.FC<
               </div>
 
               <div
-                className={`overflow-hidden ${theme.radiusClass} ${theme.borderWidthClass}`}
+                className={`overflow-hidden ${cardSurfaceClass}`}
                 style={{
                   borderColor: palette.border,
                   backgroundColor: palette.surface,
@@ -302,7 +305,7 @@ export const IllustrativeWebsitePreview: React.FC<
 
             {/* About Summary Section */}
             <section
-              className={`${theme.radiusClass} ${theme.borderWidthClass} p-5`}
+              className={`${cardSurfaceClass} p-5`}
               style={{
                 backgroundColor: cardBg,
                 borderColor: palette.border,
@@ -352,7 +355,7 @@ export const IllustrativeWebsitePreview: React.FC<
               }`}
             >
               <div
-                className={`${theme.radiusClass} ${theme.borderWidthClass} p-5`}
+                className={`${cardSurfaceClass} p-5`}
                 style={{
                   backgroundColor: palette.surface,
                   borderColor: palette.border,
@@ -378,7 +381,7 @@ export const IllustrativeWebsitePreview: React.FC<
               </div>
 
               <div
-                className={`${theme.radiusClass} ${theme.borderWidthClass} flex flex-col justify-between p-5`}
+                className={`${cardSurfaceClass} flex flex-col justify-between p-5`}
                 style={{
                   backgroundColor: palette.softSurface,
                   borderColor: palette.border,
@@ -468,7 +471,7 @@ export const IllustrativeWebsitePreview: React.FC<
               ].map((p) => (
                 <div
                   key={p.label}
-                  className={`${theme.radiusClass} ${theme.borderWidthClass} p-4`}
+                  className={`${cardSurfaceClass} p-4`}
                   style={{
                     backgroundColor: palette.surface,
                     borderColor: palette.border,
@@ -547,7 +550,7 @@ export const IllustrativeWebsitePreview: React.FC<
               ].map((service) => (
                 <div
                   key={service.title}
-                  className={`${theme.radiusClass} ${theme.borderWidthClass} p-5`}
+                  className={`${cardSurfaceClass} p-5`}
                   style={{
                     backgroundColor: palette.surface,
                     borderColor: palette.border,
@@ -591,7 +594,7 @@ export const IllustrativeWebsitePreview: React.FC<
             }`}
           >
             <div
-              className={`${theme.radiusClass} ${theme.borderWidthClass} p-5`}
+              className={`${cardSurfaceClass} p-5`}
               style={{
                 backgroundColor: palette.surface,
                 borderColor: palette.border,
@@ -690,7 +693,7 @@ export const IllustrativeWebsitePreview: React.FC<
 
             <div className="space-y-3">
               <div
-                className={`${theme.radiusClass} ${theme.borderWidthClass} p-4`}
+                className={`${cardSurfaceClass} p-4`}
                 style={{
                   backgroundColor: palette.surface,
                   borderColor: palette.border,
@@ -711,7 +714,7 @@ export const IllustrativeWebsitePreview: React.FC<
               </div>
 
               <div
-                className={`${theme.radiusClass} ${theme.borderWidthClass} p-4`}
+                className={`${cardSurfaceClass} p-4`}
                 style={{
                   backgroundColor: palette.surface,
                   borderColor: palette.border,

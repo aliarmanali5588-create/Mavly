@@ -8,6 +8,7 @@ interface HeroProps {
   onPromptChange: (value: string) => void;
   focusTrigger: number;
   onNavigateToLogin: () => void;
+  onNavigateToPricing?: () => void;
   onNavigateToWorkspace: (projectId: string) => void;
 }
 
@@ -154,6 +155,7 @@ export const Hero: React.FC<HeroProps> = ({
   onPromptChange,
   focusTrigger,
   onNavigateToLogin,
+  onNavigateToPricing,
   onNavigateToWorkspace,
 }) => {
   return (
@@ -196,6 +198,7 @@ export const Hero: React.FC<HeroProps> = ({
             onPromptChange={onPromptChange}
             focusTrigger={focusTrigger}
             onNavigateToLogin={onNavigateToLogin}
+            onNavigateToPricing={onNavigateToPricing}
             onNavigateToWorkspace={onNavigateToWorkspace}
           />
         </motion.div>

@@ -54,6 +54,9 @@ export const WorkspacePreviewPane: React.FC<WorkspacePreviewPaneProps> = ({
   onRetryLivePreview,
 }) => {
   const shouldReduceMotion = useReducedMotion();
+  const isSignedDesignPreview =
+    Boolean(livePreviewUrl) &&
+    livePreviewUrl!.startsWith('/api/totalum/design-preview');
 
   const getContainerMaxWidth = (): string | number => {
     if (device === 'desktop') return '100%';
@@ -87,7 +90,8 @@ export const WorkspacePreviewPane: React.FC<WorkspacePreviewPaneProps> = ({
         }`}
       >
         {isLiveProject ? (
-          livePreviewUrl && livePreviewState === 'ready' ? (
+          livePreviewUrl &&
+          (livePreviewState === 'ready' || isSignedDesignPreview) ? (
             <iframe
               key={`${livePreviewUrl}-${refreshCount}`}
               src={livePreviewUrl}
