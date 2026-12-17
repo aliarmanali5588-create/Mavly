@@ -32,7 +32,9 @@
     "test:design-system": "tsx --test scripts/design-system.test.ts",
     "test:cloudflare-dns": "tsx --test scripts/cloudflare-dns.test.ts",
     "test:github-version-control": "tsx --test scripts/github-version-control.test.ts",
-    "test:migration-030": "tsx --test scripts/migration-030-removal.test.ts"
+    "test:migration-030": "tsx --test scripts/migration-030-removal.test.ts",
+    "smoke:deploy": "tsx scripts/deploy-smoke.ts",
+    "smoke:local": "MAVLY_SMOKE_BASE_URL=http://localhost:3000 tsx scripts/deploy-smoke.ts"
   },
   "dependencies": {
     "@base-ui/react": "^1.9.0",
