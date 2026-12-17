@@ -2,8 +2,6 @@ import crypto from 'node:crypto';
 import assert from 'node:assert/strict';
 import { createApiApp } from '../server/app.ts';
 import { resolveDodoConfig, type ServerConfig } from '../server/config.ts';
-import { resolveVercelConfig } from '../server/vercel/config.ts';
-import { resolveGitHubConfig } from '../server/github/config.ts';
 import { resolveCloudflareConfig } from '../server/cloudflare/config.ts';
 import { resolveCreditEngineSettings } from '../server/credits/config.ts';
 import { resolveCreditEngineV2Settings } from '../server/credits/v2/config.ts';
@@ -49,8 +47,6 @@ const config: ServerConfig = {
   supabaseServiceRoleKey: '',
   supabaseAuthHookSecret: '',
   dodo,
-  vercel: resolveVercelConfig({}),
-  github: resolveGitHubConfig({}),
   cloudflare: resolveCloudflareConfig({}),
   credits: resolveCreditEngineSettings({} as NodeJS.ProcessEnv),
   creditsV2: resolveCreditEngineV2Settings({} as NodeJS.ProcessEnv),

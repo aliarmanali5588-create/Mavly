@@ -1,8 +1,6 @@
 import assert from 'node:assert/strict';
 import { BillingService } from '../server/payments/billingService.ts';
 import { resolveDodoConfig, type ServerConfig } from '../server/config.ts';
-import { resolveVercelConfig } from '../server/vercel/config.ts';
-import { resolveGitHubConfig } from '../server/github/config.ts';
 import { resolveCloudflareConfig } from '../server/cloudflare/config.ts';
 import { resolveCreditEngineSettings } from '../server/credits/config.ts';
 import { resolveReferralConfig } from '../server/referrals/config.ts';
@@ -173,8 +171,6 @@ function makeConfig(): ServerConfig {
     supabaseAnonKey: 'stub-anon-key',
     supabaseServiceRoleKey: '',
     supabaseAuthHookSecret: '',
-    vercel: resolveVercelConfig({}),
-    github: resolveGitHubConfig({}),
     cloudflare: resolveCloudflareConfig({}),
     credits: resolveCreditEngineSettings({} as NodeJS.ProcessEnv),
     referrals: resolveReferralConfig(false),

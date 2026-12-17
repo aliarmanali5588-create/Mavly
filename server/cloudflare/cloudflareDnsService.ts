@@ -179,7 +179,7 @@ export async function reconcileCnameRecord(params: {
     return {
       ok: false,
       code: 'DNS_TARGET_MISSING',
-      message: 'Vercel did not return a DNS target for this domain.',
+      message: 'Totalum did not return a DNS target for this domain.',
       recordId: null,
     };
   }

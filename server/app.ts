@@ -15,9 +15,6 @@ import { createEntitlementsRouter } from './routes/entitlementsRouter.ts';
 import { createAdminEntitlementsRouter } from './routes/adminEntitlementsRouter.ts';
 import { createReferralsRouter } from './routes/referralsRouter.ts';
 import { createAdminReferralsRouter } from './routes/adminReferralsRouter.ts';
-import { createAdminVercelRouter } from './routes/adminVercelRouter.ts';
-import { createGitHubRouter } from './routes/githubRouter.ts';
-import { createGitHubWebhookRouter } from './routes/githubWebhookRouter.ts';
 import { createNotificationsRouter } from './routes/notificationsRouter.ts';
 import { createLifecycleCronRouter } from './routes/lifecycleCronRouter.ts';
 import type { ServerConfig } from './config.ts';
@@ -43,12 +40,9 @@ export function createApiApp(config: ServerConfig): Express {
       limit: '512kb',
       verify: (req, _res, body) => {
         const path = req.url?.split('?')[0] ?? '';
-        // The Dodo webhook is signed over the exact bytes received, so both
-        // signed routes need the unparsed body kept on the request.
-        if (
-          path === '/api/billing/webhook' ||
-          path === '/api/github/webhook'
-        ) {
+        // The Dodo webhook is signed over the exact bytes received, so the
+        // webhook route needs the unparsed body kept on the request.
+        if (path === '/api/billing/webhook') {
           (req as Request & { rawBody?: Buffer }).rawBody = Buffer.from(body);
         }
       },
@@ -62,8 +56,6 @@ export function createApiApp(config: ServerConfig): Express {
     });
   });
 
-  app.use('/api/github/webhook', createGitHubWebhookRouter(config));
-  app.use('/api/github', createGitHubRouter(config));
   app.use('/api/totalum', createTotalumRouter(config));
   app.use('/api/credits', createCreditsRouter(config));
   app.use('/api/notifications', createNotificationsRouter(config));
@@ -81,7 +73,6 @@ export function createApiApp(config: ServerConfig): Express {
   app.use('/api/admin/credits', createAdminCreditsRouter(config));
   app.use('/api/admin/entitlements', createAdminEntitlementsRouter(config));
   app.use('/api/admin/referrals', createAdminReferralsRouter(config));
-  app.use('/api/admin/vercel', createAdminVercelRouter(config));
   app.use('/api/admin/payments', createAdminPaymentsRouter(config));
   app.use(
     '/api/admin/platform-announcements',

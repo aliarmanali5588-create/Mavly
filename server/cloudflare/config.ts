@@ -1,6 +1,7 @@
 /**
- * Server-side configuration for automatic Cloudflare DNS on Vercel customer
- * websites. The token is scoped to the Mavly zone and never leaves the server.
+ * Server-side configuration for automatic Cloudflare DNS on Totalum-hosted
+ * Mavly customer subdomains. The token is scoped to the Mavly zone and never
+ * leaves the server.
  */
 
 export interface CloudflareConfig {

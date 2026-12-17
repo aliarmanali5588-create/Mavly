@@ -12,7 +12,6 @@ import {
   getTotalumDeploymentStatus,
   getTotalumPreviewStatus,
   getTotalumProject,
-  rollbackTotalumDeployment,
   startTotalumAgent,
   stopTotalumAgentJob,
   subscribeTotalumAgentEvents,
@@ -95,10 +94,15 @@ function isAgentStatusActive(status: string): boolean {
 
 function isPublishedDeployStatus(status: string): boolean {
   const norm = status.trim().toLowerCase();
-  return norm === 'published' || norm === 'deployment_ready';
+  return (
+    norm === 'published' ||
+    norm === 'deployment_ready' ||
+    norm === 'ready' ||
+    norm === 'success'
+  );
 }
 
-/** Only a verified domain with ready SSL/HTTPS can be shown as production. */
+/** Only a verified domain with ready SSL/HTTPS can be shown as primary custom production. */
 function isVerifiedProductionDomain(domain: ProjectDomain | null): boolean {
   if (!domain || !domain.hostname) return false;
   if (domain.status !== 'active' || domain.sslStatus !== 'active') return false;
@@ -141,7 +145,6 @@ function isDeployStatusActive(status: string): boolean {
     norm === 'upload' ||
     norm === 'uploading_files' ||
     norm === 'preparing_files' ||
-    norm === 'creating_vercel_project' ||
     norm === 'creating_deployment' ||
     norm === 'domain_verifying' ||
     norm === 'probe' ||
@@ -230,8 +233,6 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
     errorMessage: null,
     deploymentUrl: null,
     productionUrl: null,
-    canRollback: false,
-    lastSuccessfulDeploymentId: null,
   });
   const [productionDomain, setProductionDomain] =
     useState<ProjectDomain | null>(null);
@@ -451,8 +452,6 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
         errorMessage: null,
         deploymentUrl: null,
         productionUrl: null,
-        canRollback: false,
-        lastSuccessfulDeploymentId: null,
       });
     }
     if (!isLiveProject || !liveProjectId) {
@@ -505,8 +504,6 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
           errorMessage: dep.errorDetails?.message ?? dep.errorMessage ?? null,
           deploymentUrl: dep.deploymentUrl ?? null,
           productionUrl: dep.productionProjectUrl ?? null,
-          canRollback: Boolean(dep.canRollback),
-          lastSuccessfulDeploymentId: dep.lastSuccessfulDeploymentId ?? null,
         });
         if (isPublishedDeployStatus(st)) {
           void refreshProductionDomain(liveProjectId);
@@ -721,8 +718,6 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
             errorMessage: dep.errorDetails?.message ?? dep.errorMessage ?? null,
             deploymentUrl: dep.deploymentUrl ?? null,
             productionUrl: dep.productionProjectUrl ?? null,
-            canRollback: Boolean(dep.canRollback),
-            lastSuccessfulDeploymentId: dep.lastSuccessfulDeploymentId ?? null,
           });
           if (isPublishedDeployStatus(st)) {
             void refreshProductionDomain(liveProjectId);
@@ -1115,13 +1110,11 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
       setDeployState({
         status: started.status || 'building',
         step: started.step ?? null,
-        isDeploying: true,
+        isDeploying: isDeployStatusActive(started.status || 'building'),
         needsDestructiveConfirm: false,
         errorMessage: null,
         deploymentUrl: started.deploymentUrl ?? null,
         productionUrl: started.productionProjectUrl ?? null,
-        canRollback: false,
-        lastSuccessfulDeploymentId: null,
       });
       if (isPublishedDeployStatus(started.status || '')) {
         void refreshProductionDomain(liveProjectId);
@@ -1164,8 +1157,6 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
         errorMessage: dep.errorDetails?.message ?? dep.errorMessage ?? null,
         deploymentUrl: dep.deploymentUrl ?? null,
         productionUrl: dep.productionProjectUrl ?? null,
-        canRollback: Boolean(dep.canRollback),
-        lastSuccessfulDeploymentId: dep.lastSuccessfulDeploymentId ?? null,
       });
       if (isPublishedDeployStatus(st)) {
         await refreshProductionDomain(liveProjectId);
@@ -1187,59 +1178,6 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
         ...prev,
         errorMessage:
           err instanceof Error ? err.message : 'Unable to check deploy status.',
-      }));
-    }
-  };
-
-  const handleRollbackDeploy = async () => {
-    if (!isLiveProject || !liveProjectId || !accessToken) return;
-    const target = deployState.lastSuccessfulDeploymentId;
-    if (!target) {
-      setDeployState((prev) => ({
-        ...prev,
-        errorMessage: 'There is no previous successful deployment to restore.',
-      }));
-      return;
-    }
-    setDeployState((prev) => ({
-      ...prev,
-      isDeploying: true,
-      errorMessage: null,
-    }));
-    try {
-      const restored = await rollbackTotalumDeployment(
-        accessToken,
-        liveProjectId,
-        target
-      );
-      setDeployState((prev) => ({
-        ...prev,
-        status: restored.status || 'published',
-        step: restored.step ?? 'rollback',
-        isDeploying: false,
-        canRollback: false,
-        errorMessage: null,
-        productionUrl: restored.productionProjectUrl ?? prev.productionUrl ?? null,
-      }));
-      void refreshProductionDomain(liveProjectId);
-      if (restored.productionProjectUrl) {
-        setLiveProject((prev) =>
-          prev
-            ? {
-                ...prev,
-                productionUrl: restored.productionProjectUrl ?? prev.productionUrl,
-                productionProjectUrl:
-                  restored.productionProjectUrl ?? prev.productionProjectUrl,
-              }
-            : prev
-        );
-      }
-    } catch (err) {
-      setDeployState((prev) => ({
-        ...prev,
-        isDeploying: false,
-        errorMessage:
-          err instanceof Error ? err.message : 'Unable to restore the deployment.',
       }));
     }
   };
@@ -1279,31 +1217,31 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
 
   const livePreviewUrl =
     liveProject?.temporalDevelopmentProjectUrl ?? liveProject?.previewUrl ?? null;
-  // A production URL exists only when the backend confirms a published Vercel
-  // deployment, the assigned domain is verified and SSL/HTTPS is ready, and
-  // the backend returns that same verified host as the production URL.
+  // Prefer a verified custom/Mavly subdomain once DNS & SSL are active;
+  // otherwise surface Totalum's live production URL once published.
   const confirmedProductionUrl = (() => {
-    if (
-      !isLiveProject ||
-      !isPublishedDeployStatus(deployState.status) ||
-      !productionDomain ||
-      !isVerifiedProductionDomain(productionDomain)
-    ) {
-      return null;
+    if (!isLiveProject) return null;
+    const published = isPublishedDeployStatus(deployState.status);
+    if (productionDomain && isVerifiedProductionDomain(productionDomain)) {
+      const verifiedHost = productionDomain.hostname.trim().toLowerCase();
+      const backendUrl = deployState.productionUrl ?? null;
+      const backendHost = hostnameFromUrl(backendUrl);
+      if (backendUrl && backendHost === verifiedHost) {
+        return backendUrl;
+      }
+      if (published) {
+        return `https://${verifiedHost}`;
+      }
     }
-    const verifiedHost = productionDomain.hostname.trim().toLowerCase();
-    const backendUrl = deployState.productionUrl ?? null;
-    const backendHost = hostnameFromUrl(backendUrl);
-    if (!backendUrl || !backendHost || backendHost !== verifiedHost) {
-      return null;
+    if (published) {
+      return (
+        deployState.productionUrl ??
+        liveProject?.productionProjectUrl ??
+        liveProject?.productionUrl ??
+        null
+      );
     }
-    if (
-      backendHost === 'totalum-project.com' ||
-      backendHost.endsWith('.totalum-project.com')
-    ) {
-      return null;
-    }
-    return backendUrl;
+    return null;
   })();
   const liveProductionUrl = confirmedProductionUrl;
   const dashboardProject = useMemo(
@@ -1371,9 +1309,6 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
         onTriggerDeploy={isLiveProject ? handleTriggerDeploy : undefined}
         onRefreshDeployStatus={
           isLiveProject ? () => void handleRefreshDeployStatus() : undefined
-        }
-        onRollbackDeploy={
-          isLiveProject ? () => void handleRollbackDeploy() : undefined
         }
       />
 

@@ -10,21 +10,10 @@ import {
 } from '../server/config.ts';
 import { resolveCreditEngineSettings } from '../server/credits/config.ts';
 import { resolveCreditEngineV2Settings } from '../server/credits/v2/config.ts';
-import { resolveGitHubConfig } from '../server/github/config.ts';
 import { resolveReferralConfig } from '../server/referrals/config.ts';
 import { createTotalumRouter } from '../server/routes/totalumRouter.ts';
-import { resolveVercelConfig } from '../server/vercel/config.ts';
-import type { VercelResult } from '../server/vercel/vercelClient.ts';
-import {
-  VercelDeploymentService,
-  type DeploymentRepository,
-  type DeploymentVercelClient,
-} from '../server/vercel/vercelDeploymentService.ts';
-import type {
-  VercelDeploymentRecord,
-  VercelDomainRecord,
-  VercelProjectMapping,
-} from '../server/vercel/vercelRepository.ts';
+import { TotalumHostingRepository } from '../server/totalumHosting/totalumHostingRepository.ts';
+import { TotalumHostingService } from '../server/totalumHosting/totalumHostingService.ts';
 
 function rootPath(rel: string): string {
   return path.resolve(process.cwd(), rel);
@@ -101,8 +90,6 @@ test('style-removal: totalumRouter registers no design-system or design-preview 
     supabaseServiceRoleKey: 'sb_secret_test_service_role_key_stub',
     supabaseAuthHookSecret: '',
     dodo: resolveDodoConfig(false),
-    vercel: resolveVercelConfig({}),
-    github: resolveGitHubConfig({}),
     cloudflare: resolveCloudflareConfig({}),
     credits: resolveCreditEngineSettings({} as NodeJS.ProcessEnv),
     creditsV2: resolveCreditEngineV2Settings({} as NodeJS.ProcessEnv),
@@ -135,8 +122,6 @@ test('style-removal: decommissioned HTTP style endpoints return 404 NOT_FOUND', 
     supabaseServiceRoleKey: 'sb_secret_test_service_role_key_stub',
     supabaseAuthHookSecret: '',
     dodo: resolveDodoConfig(false),
-    vercel: resolveVercelConfig({}),
-    github: resolveGitHubConfig({}),
     cloudflare: resolveCloudflareConfig({}),
     credits: resolveCreditEngineSettings({} as NodeJS.ProcessEnv),
     creditsV2: resolveCreditEngineV2Settings({} as NodeJS.ProcessEnv),
@@ -223,288 +208,57 @@ test('style-removal: decommissioned HTTP style endpoints return 404 NOT_FOUND', 
   }
 });
 
-test('style-removal: VercelDeploymentService deploys native source files with no injected design tokens', async () => {
-  const uploadedContents = new Map<string, string>();
-  let deployedPaths: string[] = [];
+test('style-removal: TotalumHostingService publishes natively with no injected design tokens', async () => {
+  const sentBodies: unknown[] = [];
+  const config: ServerConfig = {
+    port: 0,
+    isProd: false,
+    hmacSecret: 'test-hmac-secret-that-is-long-enough-32',
+    totalumApiKey: 'tlm_test_key',
+    totalumBaseUrl: 'https://totalum.test/api/v1/vcaas',
+    supabaseUrl: 'https://stub.supabase.co',
+    supabaseAnonKey: 'stub-anon-key',
+    supabaseServiceRoleKey: 'sb_secret_test_service_role_key_stub',
+    supabaseAuthHookSecret: '',
+    dodo: resolveDodoConfig(false),
+    cloudflare: resolveCloudflareConfig({}),
+    credits: resolveCreditEngineSettings({} as NodeJS.ProcessEnv),
+    creditsV2: resolveCreditEngineV2Settings({} as NodeJS.ProcessEnv),
+    referrals: resolveReferralConfig(false),
+  };
 
-  const fakeVercel = {
-    async getProject(): Promise<VercelResult<{ id: string; name: string }>> {
-      return {
-        ok: false,
-        status: 404,
-        data: null,
-        error: { code: 'NOT_FOUND', message: 'not found' },
-        retryAfterSeconds: null,
-      };
-    },
-    async createProject(
-      body: Record<string, unknown>
-    ): Promise<VercelResult<{ id: string; name: string }>> {
-      return {
-        ok: true,
-        status: 200,
-        data: { id: 'prj_clean', name: String(body.name) },
-        error: null,
-        retryAfterSeconds: null,
-      };
-    },
-    async updateProject(): Promise<VercelResult<Record<string, unknown>>> {
-      return { ok: true, status: 200, data: {}, error: null, retryAfterSeconds: null };
-    },
-    async listProjects() {
-      return {
-        ok: true,
-        status: 200,
-        data: { projects: [] },
-        error: null,
-        retryAfterSeconds: null,
-      };
-    },
-    async uploadFile(file: { content: Buffer; sha: string }) {
-      uploadedContents.set(file.sha, file.content.toString('utf8'));
-      return { ok: true, status: 200, data: {}, error: null, retryAfterSeconds: null };
-    },
-    async createDeployment(body: Record<string, unknown>) {
-      const files = Array.isArray(body.files)
-        ? (body.files as Array<{ file: string }>)
-        : [];
-      deployedPaths = files.map((f) => f.file);
-      return {
-        ok: true,
-        status: 201,
-        data: {
-          id: 'dpl_clean',
-          url: 'clean-site.vercel.app',
-          readyState: 'READY',
-        },
-        error: null,
-        retryAfterSeconds: null,
-      };
-    },
-    async getDeployment() {
+  const repo = new TotalumHostingRepository(null);
+  const service = new TotalumHostingService({
+    config,
+    repo,
+    totalumCall: async (_cfg, endpointPath, options) => {
+      sentBodies.push({ endpointPath, body: options?.body ?? null });
       return {
         ok: true,
         status: 200,
         data: {
-          id: 'dpl_clean',
-          url: 'clean-site.vercel.app',
-          readyState: 'READY',
-        },
+          status: 'success',
+          deploymentId: 'dep_clean_1',
+          productionProjectUrl: 'https://native-site.totalum-project.com',
+        } as never,
         error: null,
+        rawText: '{}',
         retryAfterSeconds: null,
       };
     },
-    async getDeploymentEvents() {
-      return { ok: true, status: 200, data: [], error: null, retryAfterSeconds: null };
-    },
-    async listDeployments() {
-      return { ok: true, status: 200, data: { deployments: [] }, error: null, retryAfterSeconds: null };
-    },
-    async addProjectDomain(_projectId: string, body: Record<string, unknown>) {
-      return {
-        ok: true,
-        status: 200,
-        data: { name: String(body.name), verified: true, verification: [] },
-        error: null,
-        retryAfterSeconds: null,
-      };
-    },
-    async getProjectDomain(_projectId: string, domain: string) {
-      return {
-        ok: true,
-        status: 200,
-        data: { name: domain, verified: true, verification: [] },
-        error: null,
-        retryAfterSeconds: null,
-      };
-    },
-    async verifyProjectDomain(_projectId: string, domain: string) {
-      return {
-        ok: true,
-        status: 200,
-        data: { name: domain, verified: true, verification: [] },
-        error: null,
-        retryAfterSeconds: null,
-      };
-    },
-    async removeProjectDomain() {
-      return { ok: true, status: 200, data: {}, error: null, retryAfterSeconds: null };
-    },
-    async getDomainConfig() {
-      return {
-        ok: true,
-        status: 200,
-        data: { misconfigured: false },
-        error: null,
-        retryAfterSeconds: null,
-      };
-    },
-    async rollbackProject() {
-      return { ok: true, status: 200, data: {}, error: null, retryAfterSeconds: null };
-    },
-  } as unknown as DeploymentVercelClient;
-
-  const mappings: VercelProjectMapping[] = [];
-  const deployments: VercelDeploymentRecord[] = [];
-  const domains: VercelDomainRecord[] = [];
-  let seq = 1;
-  const fakeRepo = {
-    async findProjectMapping(mavlyProjectId: string, ownerId: string) {
-      return (
-        mappings.find(
-          (m) => m.mavly_project_id === mavlyProjectId && m.mavly_owner_id === ownerId
-        ) ?? null
-      );
-    },
-    async findProjectMappingByName(name: string, ownerId: string) {
-      return (
-        mappings.find(
-          (m) => m.vercel_project_name === name && m.mavly_owner_id === ownerId
-        ) ?? null
-      );
-    },
-    async findMappingByVercelProjectId(id: string) {
-      return mappings.find((m) => m.vercel_project_id === id) ?? null;
-    },
-    async insertProjectMapping(
-      row: Omit<VercelProjectMapping, 'id' | 'created_at' | 'updated_at'>
-    ) {
-      const item: VercelProjectMapping = {
-        ...row,
-        id: `map_${seq++}`,
-        created_at: new Date().toISOString(),
-        updated_at: new Date().toISOString(),
-      };
-      mappings.push(item);
-      return item;
-    },
-    async updateProjectMapping(id: string, patch: Partial<VercelProjectMapping>) {
-      const item = mappings.find((m) => m.id === id) ?? null;
-      if (item) Object.assign(item, patch);
-      return item;
-    },
-    async findOperation(mavlyProjectId: string, operationId: string) {
-      return (
-        deployments.find(
-          (d) => d.mavly_project_id === mavlyProjectId && d.operation_id === operationId
-        ) ?? null
-      );
-    },
-    async findDeploymentById(id: string) {
-      return deployments.find((d) => d.id === id) ?? null;
-    },
-    async findDeploymentByVercelId(id: string) {
-      return deployments.find((d) => d.vercel_deployment_id === id) ?? null;
-    },
-    async insertDeployment(
-      row: Omit<VercelDeploymentRecord, 'id' | 'created_at' | 'updated_at'>
-    ) {
-      const item: VercelDeploymentRecord = {
-        ...row,
-        id: `dep_${seq++}`,
-        created_at: new Date().toISOString(),
-        updated_at: new Date().toISOString(),
-      };
-      deployments.push(item);
-      return item;
-    },
-    async updateDeployment(id: string, patch: Partial<VercelDeploymentRecord>) {
-      const item = deployments.find((d) => d.id === id) ?? null;
-      if (item) Object.assign(item, patch);
-      return item;
-    },
-    async findLatestSuccessfulDeployment() {
-      return null;
-    },
-    async listRecentDeployments(mavlyProjectId: string) {
-      return deployments.filter((d) => d.mavly_project_id === mavlyProjectId);
-    },
-    async markOnlyProduction() {},
-    async findDomain(hostname: string) {
-      return domains.find((d) => d.hostname === hostname) ?? null;
-    },
-    async listDomains(mavlyProjectId: string) {
-      return domains.filter((d) => d.mavly_project_id === mavlyProjectId);
-    },
-    async insertDomain(
-      row: Omit<VercelDomainRecord, 'id' | 'created_at' | 'updated_at'>
-    ) {
-      const item: VercelDomainRecord = {
-        ...row,
-        id: `dom_${seq++}`,
-        created_at: new Date().toISOString(),
-        updated_at: new Date().toISOString(),
-      };
-      domains.push(item);
-      return item;
-    },
-    async updateDomain() {
-      return null;
-    },
-    async deleteDomain() {},
-    async clearPrimaryDomains() {},
-    async updateMavlyProjectDeployment() {},
-  } as unknown as DeploymentRepository;
-
-  const originalHtml =
-    '<!doctype html><html><head></head><body><h1>Native</h1></body></html>';
-  const service = new VercelDeploymentService({
-    config: resolveVercelConfig({
-      VERCEL_TOKEN: 'test-token',
-      VERCEL_TEAM_ID: 'team_test',
-      VERCEL_CUSTOMER_DEPLOYMENTS_ENABLED: 'true',
-      VERCEL_CUSTOMER_DOMAIN_SUFFIX: 'sites.test',
-    }),
-    vercel: fakeVercel,
-    repo: fakeRepo,
-    loadSource: async () => ({
-      ok: true,
-      source: {
-        commitSha: 'sha_native',
-        omittedPaths: [],
-        treeFiles: 3,
-        files: [
-          {
-            path: 'package.json',
-            content: Buffer.from(
-              JSON.stringify({
-                name: 'native-site',
-                scripts: { build: 'vite build' },
-                dependencies: { react: '^19.0.0' },
-                devDependencies: { vite: '^8.0.0' },
-              })
-            ),
-          },
-          { path: 'index.html', content: Buffer.from(originalHtml) },
-          {
-            path: 'src/main.tsx',
-            content: Buffer.from('console.log("native");'),
-          },
-        ],
-      },
-    }),
-    checkHttps: async () => true,
   });
 
   const result = await service.publish({
     userId: '11111111-1111-4111-8111-111111111111',
     mavlyProjectId: 'proj_native',
-    totalumProjectId: 'proj_native',
-    label: 'Native Site',
     operationId: 'op_clean_1',
-    attachSubdomain: true,
   });
+
   assert.equal(result.ok, true);
-  assert.deepEqual(deployedPaths.sort(), [
-    'index.html',
-    'package.json',
-    'src/main.tsx',
-    'vercel.json',
-  ]);
-  for (const content of uploadedContents.values()) {
-    assert.doesNotMatch(content, /mavly-design-system/);
+  if (result.ok) {
+    assert.equal(result.productionUrl, 'https://native-site.totalum-project.com/');
   }
-  assert.ok([...uploadedContents.values()].includes(originalHtml));
+  assert.doesNotMatch(JSON.stringify(sentBodies), /mavly-design-system|designSystem/);
 });
 
 test('style-removal: vercel.json API rewrite does not collide with req.query.path', () => {

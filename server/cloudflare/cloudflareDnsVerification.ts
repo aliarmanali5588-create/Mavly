@@ -1,20 +1,21 @@
 import { promises as dns } from 'node:dns';
 import type { CloudflareClient, CloudflareDnsRecord } from './cloudflareClient.ts';
-import { isOwnedByProject } from './cloudflareDnsService.ts';
+import { isOwnedByProject, normalizeHostname } from './cloudflareDnsService.ts';
+import type { DnsTargetRecordInput } from './dnsAutomationTypes.ts';
 
 /**
- * Readiness checks for a customer hostname.
+ * Readiness checks for a Totalum-backed customer hostname.
  *
- * A DNS record alone never means "live". DNS resolution, Vercel configuration,
- * domain verification and an HTTPS request must all pass. Retries are bounded
- * by a deadline; a pending result is honest and can be retried later.
+ * A DNS record alone never means "live". DNS resolution, Totalum domain
+ * verification, SSL certificate readiness, and an HTTPS request must all pass.
+ * Retries are bounded by a deadline; pending results are honest and retryable.
  */
 
 export type DomainReadinessState =
   | 'dns_record_created'
   | 'dns_verifying'
-  | 'vercel_config_pending'
-  | 'vercel_domain_verifying'
+  | 'totalum_config_pending'
+  | 'totalum_domain_verifying'
   | 'certificate_pending'
   | 'conflict'
   | 'active';
@@ -23,10 +24,9 @@ export interface ReadinessDetails {
   recordFound: boolean;
   dnsResolved: boolean;
   resolvedTargets: string[];
-  vercelConfigured: boolean;
-  vercelConfiguredBy: string | null;
-  vercelMisconfigured: boolean | null;
-  vercelDomainVerified: boolean;
+  totalumConfigured: boolean;
+  totalumDomainVerified: boolean;
+  totalumSslActive: boolean;
   verificationChallenge: string | null;
   httpsOk: boolean;
   httpsStatus: number | null;
@@ -41,53 +41,24 @@ export interface ReadinessResult {
   timedOut: boolean;
 }
 
-export interface VercelDomainConfigData {
-  configuredBy?: string | null;
-  misconfigured?: boolean | null;
-  recommendedCNAME?:
-    | Array<{ rank?: number; value?: string }>
-    | string
-    | null;
-  recommendedIPv4?: Array<{ rank?: number; value?: string[] }> | null;
-}
-
-export interface VercelDomainVerifyData {
-  verified?: boolean;
-  verification?: {
-    type?: string;
-    domain?: string;
-    value?: string;
-    reason?: string;
-  } | null;
+export interface TotalumDomainStatusPayload {
+  hostname?: string | null;
+  status?: string | null;
+  sslStatus?: string | null;
+  dnsRecordsToAdd?: DnsTargetRecordInput[] | null;
+  verificationErrors?: string[] | null;
 }
 
 export interface ReadinessDeps {
-  getDomainConfig(
-    hostname: string
-  ): Promise<{ ok: boolean; status: number; data: VercelDomainConfigData | null }>;
-  verifyProjectDomain(
-    projectId: string,
-    hostname: string
-  ): Promise<{ ok: boolean; status: number; data: VercelDomainVerifyData | null }>;
+  getTotalumDomainStatus(
+    projectId: string
+  ): Promise<{ ok: boolean; status: number; data: TotalumDomainStatusPayload | null }>;
   resolveCname(hostname: string): Promise<string[]>;
   checkHttps(hostname: string): Promise<{ ok: boolean; status: number | null }>;
 }
 
 export const defaultReadinessDeps: ReadinessDeps = {
-  async getDomainConfig(hostname) {
-    const response = await fetch(
-      `https://api.vercel.com/v6/domains/${encodeURIComponent(hostname)}/config`,
-      {
-        headers: {
-          Authorization: `Bearer ${process.env.VERCEL_TOKEN ?? ''}`,
-        },
-      }
-    );
-    if (!response.ok) return { ok: false, status: response.status, data: null };
-    const data = (await response.json()) as VercelDomainConfigData;
-    return { ok: true, status: response.status, data };
-  },
-  async verifyProjectDomain() {
+  async getTotalumDomainStatus() {
     return { ok: false, status: 501, data: null };
   },
   async resolveCname(hostname) {
@@ -120,24 +91,32 @@ export function normalizeDnsTarget(value: string): string {
 }
 
 /**
- * Pick the exact rank-1 CNAME value Vercel recommends. Never guess a target.
+ * Selects the exact CNAME target returned by Totalum for a hostname.
+ * Never invents or guesses a DNS target.
  */
-export function selectRecommendedCname(
-  config: VercelDomainConfigData | null
+export function selectTotalumCnameTarget(
+  records: readonly DnsTargetRecordInput[] | null | undefined,
+  hostname: string
 ): string | null {
-  const entries = config?.recommendedCNAME;
-  if (typeof entries === 'string') {
-    const single = normalizeDnsTarget(entries);
-    return single || null;
-  }
-  if (!Array.isArray(entries) || entries.length === 0) return null;
-  const ranked = entries
-    .filter((entry): entry is { rank?: number; value: string } =>
-      typeof entry?.value === 'string' && entry.value.trim() !== ''
-    )
-    .sort((a, b) => (a.rank ?? Number.MAX_SAFE_INTEGER) - (b.rank ?? Number.MAX_SAFE_INTEGER));
-  const top = ranked.find((entry) => entry.rank === 1) ?? null;
-  return top ? normalizeDnsTarget(top.value) : null;
+  if (!Array.isArray(records) || records.length === 0) return null;
+  const normalizedHost = normalizeHostname(hostname);
+
+  const cnameRecords = records.filter(
+    (entry) =>
+      typeof entry?.type === 'string' &&
+      entry.type.trim().toUpperCase() === 'CNAME' &&
+      typeof entry?.value === 'string' &&
+      entry.value.trim() !== ''
+  );
+
+  const exactMatch =
+    cnameRecords.find(
+      (entry) => normalizeHostname(entry.name || '') === normalizedHost
+    ) ?? cnameRecords[0];
+
+  if (!exactMatch) return null;
+  const target = normalizeDnsTarget(exactMatch.value);
+  return target || null;
 }
 
 function sleep(ms: number): Promise<void> {
@@ -148,7 +127,6 @@ export async function verifyDomainReadiness(params: {
   hostname: string;
   target: string;
   projectId: string;
-  vercelProjectId: string;
   recordId: string | null;
   client: CloudflareClient;
   deps: ReadinessDeps;
@@ -166,10 +144,9 @@ export async function verifyDomainReadiness(params: {
     recordFound: false,
     dnsResolved: false,
     resolvedTargets: [],
-    vercelConfigured: false,
-    vercelConfiguredBy: null,
-    vercelMisconfigured: null,
-    vercelDomainVerified: false,
+    totalumConfigured: false,
+    totalumDomainVerified: false,
+    totalumSslActive: false,
     verificationChallenge: null,
     httpsOk: false,
     httpsStatus: null,
@@ -219,35 +196,35 @@ export async function verifyDomainReadiness(params: {
     details.dnsResolved = details.resolvedTargets.includes(target);
 
     // Extra A/AAAA records next to our CNAME are a conflict, never ours.
-    const extra = records.filter((record) => record.id !== params.recordId && record.type !== 'TXT');
+    const extra = records.filter(
+      (record) => record.id !== params.recordId && record.type !== 'TXT'
+    );
     if (details.recordFound && extra.some((record) => record.type !== 'CNAME')) {
       details.lastError = 'An unexpected DNS record shares this hostname.';
       return { state: 'conflict', verified: false, details, attempts, timedOut: false };
     }
 
-    const config = await params.deps.getDomainConfig(params.hostname);
-    if (config.ok && config.data) {
-      details.vercelConfiguredBy = config.data.configuredBy ?? null;
-      details.vercelMisconfigured = config.data.misconfigured ?? null;
-      details.vercelConfigured =
-        config.data.misconfigured !== true &&
-        typeof config.data.configuredBy === 'string' &&
-        config.data.configuredBy.toUpperCase() === 'CNAME';
-    } else if (config.status === 404) {
-      details.lastError = 'Vercel does not recognize this domain yet.';
+    const domainStatus = await params.deps.getTotalumDomainStatus(params.projectId);
+    if (domainStatus.ok && domainStatus.data) {
+      const remoteStatus = (domainStatus.data.status ?? '').toLowerCase();
+      const remoteSsl = (domainStatus.data.sslStatus ?? '').toLowerCase();
+      details.totalumConfigured = Boolean(domainStatus.data.hostname);
+      details.totalumDomainVerified = remoteStatus === 'active';
+      details.totalumSslActive = remoteSsl === 'active';
+      const firstErr = Array.isArray(domainStatus.data.verificationErrors)
+        ? domainStatus.data.verificationErrors.find((e) => typeof e === 'string' && e.trim())
+        : null;
+      details.verificationChallenge = firstErr ?? null;
+    } else if (domainStatus.status === 404) {
+      details.lastError = 'Totalum does not recognize this domain yet.';
     }
 
-    const verify = await params.deps.verifyProjectDomain(
-      params.vercelProjectId,
-      params.hostname
-    );
-    details.vercelDomainVerified = verify.ok && verify.data?.verified === true;
-    details.verificationChallenge =
-      verify.data?.verification?.type && verify.data.verification.value
-        ? `${verify.data.verification.type}: ${verify.data.verification.value}`
-        : null;
-
-    if (details.recordFound && details.dnsResolved && details.vercelConfigured && details.vercelDomainVerified) {
+    if (
+      details.recordFound &&
+      details.dnsResolved &&
+      details.totalumDomainVerified &&
+      details.totalumSslActive
+    ) {
       const https = await params.deps.checkHttps(params.hostname);
       details.httpsOk = https.ok;
       details.httpsStatus = https.status;
@@ -258,10 +235,14 @@ export async function verifyDomainReadiness(params: {
 
     if (now() - started >= limit) {
       let state: DomainReadinessState = 'dns_verifying';
-      if (details.recordFound && details.dnsResolved) state = 'vercel_config_pending';
-      if (details.vercelConfigured && details.vercelDomainVerified) state = 'certificate_pending';
-      if (details.verificationChallenge && !details.vercelDomainVerified) {
-        state = 'vercel_domain_verifying';
+      if (details.recordFound && details.dnsResolved) {
+        state = 'totalum_domain_verifying';
+      }
+      if (details.totalumDomainVerified && !details.totalumSslActive) {
+        state = 'certificate_pending';
+      }
+      if (details.verificationChallenge && !details.totalumDomainVerified) {
+        state = 'totalum_domain_verifying';
       }
       return { state, verified: false, details, attempts, timedOut: true };
     }

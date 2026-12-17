@@ -52,12 +52,12 @@ function describeError(err: unknown, fallback: string): string {
 
 const HOSTING_LABELS: Record<HostingOverview['hostingState'], string> = {
   not_published: 'Not Published',
-  project_pending: 'Vercel Project Creation Pending',
+  project_pending: 'Provisioning Project',
   deployment_pending: 'Deployment Pending',
   building: 'Deployment Building',
-  ready: 'Deployment Ready',
-  failed: 'Failed',
-  cancelled: 'Failed',
+  ready: 'Published & Live',
+  failed: 'Deployment Failed',
+  cancelled: 'Cancelled',
 };
 
 function domainStateLabel(state: string): string {
@@ -65,12 +65,12 @@ function domainStateLabel(state: string): string {
     case 'active':
       return 'Active';
     case 'reserved':
-    case 'vercel_domain_attaching':
+    case 'totalum_domain_attaching':
     case 'attaching':
-      return 'Domain Attachment Pending';
+      return 'Attaching to Totalum';
     case 'deployment_pending':
       return 'Deployment Pending';
-    case 'vercel_config_pending':
+    case 'totalum_config_pending':
     case 'pending_dns':
     case 'dns_configuration_required':
     case 'dns_record_creating':
@@ -80,9 +80,9 @@ function domainStateLabel(state: string): string {
     case 'creating_record':
       return 'DNS Configuration Required';
     case 'ownership_verification_pending':
-    case 'vercel_domain_verifying':
+    case 'totalum_domain_verifying':
     case 'verifying':
-      return 'Ownership Verification Pending';
+      return 'Domain Verification Pending';
     case 'certificate_pending':
     case 'ssl_provisioning':
     case 'https_pending':
@@ -93,7 +93,7 @@ function domainStateLabel(state: string): string {
     case 'error':
       return 'Failed';
     default:
-      return 'Domain Attachment Pending';
+      return 'Pending';
   }
 }
 
@@ -119,10 +119,26 @@ function hostingTone(state: HostingOverview['hostingState']): string {
 }
 
 function sslLabel(domain: HostingDomain): string {
-  if (domain.httpsState === 'verified' || domain.httpsState === 'active') return 'Active';
-  if (domain.certificateState === 'failed' || domain.httpsState === 'failed') return 'Failed';
   if (
+    domain.totalumSslStatus === 'active' ||
+    domain.httpsState === 'verified' ||
+    domain.httpsState === 'active'
+  ) {
+    return 'Active';
+  }
+  if (
+    domain.totalumSslStatus === 'failed' ||
+    domain.totalumSslStatus === 'error' ||
+    domain.certificateState === 'failed' ||
+    domain.httpsState === 'failed'
+  ) {
+    return 'Failed';
+  }
+  if (
+    domain.totalumSslStatus === 'pending' ||
+    domain.totalumSslStatus === 'provisioning' ||
     domain.verificationState === 'ssl_provisioning' ||
+    domain.verificationState === 'certificate_pending' ||
     domain.certificateState === 'pending'
   ) {
     return 'Provisioning';
@@ -130,20 +146,24 @@ function sslLabel(domain: HostingDomain): string {
   return 'Pending';
 }
 
-function ownershipLabel(domain: HostingDomain): string {
-  if (domain.vercelVerificationState === 'verified' || domain.active) return 'Verified';
-  if (domain.verificationState === 'ownership_verification_pending') {
-    return 'Verification required';
+function totalumDomainStatusLabel(domain: HostingDomain): string {
+  if (domain.totalumStatus === 'active' || domain.active) return 'Active';
+  if (domain.totalumStatus === 'error' || domain.totalumStatus === 'failed') {
+    return 'Failed';
   }
-  return 'Pending';
+  if (domain.verificationState === 'ownership_verification_pending') {
+    return 'Verification pending';
+  }
+  return domain.totalumStatus ? domain.totalumStatus : 'Pending';
 }
 
 function dnsLabel(domain: HostingDomain): string {
   if (domain.active) return 'Configured';
+  if (domain.cloudflareStatus === 'active') return 'Configured (Cloudflare)';
   if (
     domain.verificationState === 'dns_configuration_required' ||
     domain.verificationState === 'pending_dns' ||
-    domain.verificationState === 'vercel_config_pending'
+    domain.verificationState === 'totalum_config_pending'
   ) {
     return 'Configuration required';
   }
@@ -221,10 +241,14 @@ const DomainsPanelComponent: React.FC<DomainsPanelProps> = ({
     [accessToken, projectId, loadOverview, onRefreshProject]
   );
 
-  // Poll Vercel-backed status while a deployment or domain is still settling.
+  // Poll Totalum deployment status while a publish run is still settling.
   useEffect(() => {
     const state = overview?.hostingState;
-    if (state !== 'project_pending' && state !== 'deployment_pending' && state !== 'building') {
+    if (
+      state !== 'project_pending' &&
+      state !== 'deployment_pending' &&
+      state !== 'building'
+    ) {
       return;
     }
     const timer = window.setTimeout(() => {
@@ -241,7 +265,9 @@ const DomainsPanelComponent: React.FC<DomainsPanelProps> = ({
         setCopiedKey((current) => (current === key ? null : current));
       }, 1800);
     } catch {
-      setActionError('Unable to copy to the clipboard. Select and copy the value manually.');
+      setActionError(
+        'Unable to copy to the clipboard. Select and copy the value manually.'
+      );
     }
   };
 
@@ -259,10 +285,15 @@ const DomainsPanelComponent: React.FC<DomainsPanelProps> = ({
     setActionError(null);
     setActionMessage(null);
     try {
-      await attachProjectSubdomain(accessToken, projectId);
+      const result = await attachProjectSubdomain(accessToken, projectId);
       await loadOverview(false);
       onRefreshProject();
-      setActionMessage('Mavly subdomain attached. Follow the DNS status below.');
+      const active = result.domain?.active;
+      setActionMessage(
+        active
+          ? `${result.hostname} is verified and live on Totalum.`
+          : `${result.hostname} attached to Totalum. Cloudflare DNS provisioning and SSL verification are underway.`
+      );
     } catch (err) {
       setActionError(
         describeError(err, 'Unable to set up the Mavly subdomain.')
@@ -277,11 +308,20 @@ const DomainsPanelComponent: React.FC<DomainsPanelProps> = ({
     if (!accessToken || !projectId) return;
     const hostname = domainInput.trim().toLowerCase();
     if (!hostname) {
-      setFormError('Enter a custom domain such as viralagent.one or www.viralagent.one.');
+      setFormError(
+        'Enter a custom domain such as example.com or www.example.com.'
+      );
       return;
     }
-    if (hostname.endsWith('.totalum-project.com')) {
-      setFormError('Totalum preview domains cannot be used as a production domain.');
+    if (
+      hostname === 'totalum-project.com' ||
+      hostname.endsWith('.totalum-project.com') ||
+      hostname === 'webapp-project.com' ||
+      hostname.endsWith('.webapp-project.com')
+    ) {
+      setFormError(
+        'Totalum runtime hostnames are assigned automatically and do not need to be added as custom domains.'
+      );
       return;
     }
     setBusy('attach');
@@ -289,16 +329,20 @@ const DomainsPanelComponent: React.FC<DomainsPanelProps> = ({
     setActionError(null);
     setActionMessage(null);
     try {
-      const result = await attachCustomProjectDomain(accessToken, projectId, hostname);
+      const result = await attachCustomProjectDomain(
+        accessToken,
+        projectId,
+        hostname
+      );
       setDomainInput('');
       setFormOpen(false);
       await loadOverview(false);
       onRefreshProject();
-      const state = result.domain?.verificationState;
+      const active = result.domain?.active;
       setActionMessage(
-        state === 'active'
-          ? `${hostname} is connected and active.`
-          : `${hostname} was attached to your Vercel project. Add the DNS records shown below, then verify DNS.`
+        active
+          ? `${hostname} is connected, verified, and live with SSL.`
+          : `${hostname} was attached in Totalum. Add the DNS records shown below at your DNS provider, then verify DNS.`
       );
     } catch (err) {
       setFormError(describeError(err, 'Unable to connect the custom domain.'));
@@ -314,13 +358,18 @@ const DomainsPanelComponent: React.FC<DomainsPanelProps> = ({
     setActionError(null);
     setActionMessage(null);
     try {
-      const result = await verifyProjectHostingDomain(accessToken, projectId, hostname);
+      const result = await verifyProjectHostingDomain(
+        accessToken,
+        projectId,
+        hostname
+      );
       await loadOverview(false);
       onRefreshProject();
+      const active = result.domain?.active;
       const state = result.domain?.verificationState;
       setActionMessage(
-        state === 'active'
-          ? `${hostname} is verified and active.`
+        active
+          ? `${hostname} is verified and active with SSL.`
           : `${hostname} status checked: ${domainStateLabel(state ?? 'pending')}.`
       );
     } catch (err) {
@@ -354,7 +403,7 @@ const DomainsPanelComponent: React.FC<DomainsPanelProps> = ({
   if (!accessToken || !projectId) {
     return (
       <div className="flex h-full items-center justify-center p-8 text-[13px] text-[var(--color-text-muted)]">
-        Open a project to manage its production domains.
+        Open a project to manage its production hosting and domains.
       </div>
     );
   }
@@ -363,10 +412,10 @@ const DomainsPanelComponent: React.FC<DomainsPanelProps> = ({
   const customDomains =
     overview?.domains.filter((domain) => domain.domainType === 'custom') ?? [];
   const subdomain = overview?.subdomain.domain ?? null;
-  const subdomainActive =
-    Boolean(overview?.subdomain.active) &&
-    overview?.hostingState === 'ready' &&
-    Boolean(overview?.productionUrl);
+  const otherAttachedDomain =
+    overview?.domains.find((domain) => domain.domainType !== 'custom') ?? null;
+  const hasCustomDomain = customDomains.length > 0;
+  const subdomainActive = Boolean(overview?.subdomain.active && subdomain?.active);
   const configBlocked = Boolean(
     overview && (!overview.enabled || !overview.configured)
   );
@@ -378,11 +427,11 @@ const DomainsPanelComponent: React.FC<DomainsPanelProps> = ({
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
             <h2 className="text-[16px] font-semibold text-[var(--color-text-primary)]">
-              Domains
+              Domains &amp; Hosting
             </h2>
             <p className="mt-1 text-[12.5px] text-[var(--color-text-muted)]">
-              Production hosting is powered by Vercel. Managed Mavly subdomains
-              use Cloudflare DNS for the Mavly-owned zone.
+              Customer websites run on Totalum runtime and edge hosting. Managed
+              Mavly subdomains automatically configure DNS in Cloudflare.
             </p>
           </div>
           <button
@@ -453,7 +502,7 @@ const DomainsPanelComponent: React.FC<DomainsPanelProps> = ({
         {loading && !overview && (
           <div className="flex items-center gap-2 rounded-xl border border-[var(--color-border)] bg-[var(--color-surface)] px-4 py-6 text-[12.5px] text-[var(--color-text-muted)]">
             <Loader2 className="h-4 w-4 animate-spin" />
-            Loading production hosting status...
+            Loading Totalum hosting status...
           </div>
         )}
 
@@ -463,12 +512,7 @@ const DomainsPanelComponent: React.FC<DomainsPanelProps> = ({
               <Info className="mt-0.5 h-4 w-4 shrink-0" />
               <div>
                 <p className="font-medium text-[var(--color-text-primary)]">
-                  Vercel customer hosting is not available yet.
-                </p>
-                <p className="mt-1">
-                  {!overview.enabled
-                    ? 'VERCEL_CUSTOMER_DEPLOYMENTS_ENABLED is false. Enable it only after the Vercel setup has been verified in a safe test environment.'
-                    : 'The server Vercel configuration is incomplete.'}
+                  Totalum hosting integration is not configured on this server.
                 </p>
                 {overview.configErrors.length > 0 && (
                   <ul className="mt-2 list-disc space-y-0.5 pl-5 font-mono text-[11.5px]">
@@ -477,10 +521,6 @@ const DomainsPanelComponent: React.FC<DomainsPanelProps> = ({
                     ))}
                   </ul>
                 )}
-                <p className="mt-2">
-                  Publishing and domain changes are disabled. Totalum is not used
-                  as a production hosting fallback.
-                </p>
               </div>
             </div>
           </div>
@@ -506,10 +546,10 @@ const DomainsPanelComponent: React.FC<DomainsPanelProps> = ({
           <div className="grid gap-3 px-4 py-4 text-[12.5px] sm:grid-cols-2 sm:px-5">
             <div>
               <p className="text-[10.5px] font-medium uppercase tracking-[0.06em] text-[var(--color-text-muted)]">
-                Hosting provider
+                Hosting &amp; Runtime Provider
               </p>
               <p className="mt-1 font-medium text-[var(--color-text-primary)]">
-                Vercel
+                Totalum (Frontend, Backend &amp; Database)
               </p>
             </div>
             <div>
@@ -522,10 +562,10 @@ const DomainsPanelComponent: React.FC<DomainsPanelProps> = ({
             </div>
             <div>
               <p className="text-[10.5px] font-medium uppercase tracking-[0.06em] text-[var(--color-text-muted)]">
-                Vercel project
+                Totalum project ID
               </p>
               <p className="mt-1 font-mono text-[12px] text-[var(--color-text-secondary)]">
-                {project ? project.vercelProjectName : 'No Vercel project yet'}
+                {project ? project.projectId : projectId}
               </p>
             </div>
             <div>
@@ -545,15 +585,17 @@ const DomainsPanelComponent: React.FC<DomainsPanelProps> = ({
                 </summary>
                 <dl className="mt-2 grid gap-1 rounded-lg border border-[var(--color-divider)] bg-[var(--color-surface-subtle)] p-3 text-[11.5px] sm:grid-cols-2">
                   <div>
-                    <dt className="text-[var(--color-text-muted)]">Project ID</dt>
+                    <dt className="text-[var(--color-text-muted)]">
+                      Default Totalum Live URL
+                    </dt>
                     <dd className="break-all font-mono text-[var(--color-text-secondary)]">
-                      {project.vercelProjectId}
+                      {project.totalumProjectUrl ?? 'Available after first publish'}
                     </dd>
                   </div>
                   <div>
-                    <dt className="text-[var(--color-text-muted)]">Mapping updated</dt>
+                    <dt className="text-[var(--color-text-muted)]">Updated</dt>
                     <dd className="font-mono text-[var(--color-text-secondary)]">
-                      {project.updatedAt}
+                      {project.updatedAt ?? '—'}
                     </dd>
                   </div>
                   {overview?.deployment?.deploymentId && (
@@ -577,7 +619,7 @@ const DomainsPanelComponent: React.FC<DomainsPanelProps> = ({
           </div>
         </section>
 
-        {/* B. Production URL / Mavly Production Subdomain */}
+        {/* B. Production Address */}
         <section className="rounded-xl border border-[var(--color-border)] bg-[var(--color-surface)]">
           <div className="border-b border-[var(--color-divider)] px-4 py-3 sm:px-5">
             <div className="flex items-center gap-2">
@@ -590,8 +632,8 @@ const DomainsPanelComponent: React.FC<DomainsPanelProps> = ({
           <div className="px-4 py-4 sm:px-5">
             {!overview || overview.hostingState === 'not_published' ? (
               <p className="text-[12.5px] text-[var(--color-text-muted)]">
-                Your website has not been published to Vercel yet. Publish your
-                website to activate its production domain.
+                Your website has not been published yet. Click Publish to deploy
+                your live frontend, backend, and database to Totalum.
               </p>
             ) : productionUrl ? (
               <div className="flex flex-wrap items-center gap-2">
@@ -636,9 +678,8 @@ const DomainsPanelComponent: React.FC<DomainsPanelProps> = ({
             ) : (
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <p className="text-[12.5px] text-[var(--color-text-muted)]">
-                  {overview.hostingState === 'ready'
-                    ? 'The deployment is ready. The production address appears after its domain and SSL are verified by Vercel.'
-                    : 'The production address appears after the Vercel deployment is Ready and its domain and SSL are verified.'}
+                  The live production address will appear once the Totalum
+                  deployment finishes building and passes health checks.
                 </p>
                 <button
                   type="button"
@@ -658,13 +699,13 @@ const DomainsPanelComponent: React.FC<DomainsPanelProps> = ({
           </div>
         </section>
 
-        {/* Mavly Production Subdomain */}
+        {/* C. Mavly Production Subdomain */}
         <section className="rounded-xl border border-[var(--color-border)] bg-[var(--color-surface)]">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--color-divider)] px-4 py-3 sm:px-5">
             <div className="flex items-center gap-2">
               <ShieldCheck className="h-4 w-4 text-[var(--color-text-muted)]" />
               <h3 className="text-[13px] font-semibold text-[var(--color-text-primary)]">
-                Mavly Production Subdomain
+                Mavly Subdomain
               </h3>
             </div>
             {subdomain && (
@@ -679,34 +720,48 @@ const DomainsPanelComponent: React.FC<DomainsPanelProps> = ({
             )}
           </div>
           <div className="px-4 py-4 sm:px-5">
-            {!project ? (
-              <p className="text-[12.5px] text-[var(--color-text-muted)]">
-                Publish your website to create its dedicated Vercel project and
-                assign its unique Mavly subdomain.
-              </p>
-            ) : subdomainActive && productionUrl ? (
-              <DomainRecordBody
-                domain={subdomain as HostingDomain}
-                copiedKey={copiedKey}
-                onCopy={copyText}
-                onVerify={handleVerifyDomain}
-                busy={busy !== null}
-                verifying={busyHostname === subdomain?.hostname}
-                hideVerify={false}
-              />
+            {subdomainActive ? (
+              <div className="space-y-3">
+                <DomainRecordBody
+                  domain={subdomain as HostingDomain}
+                  copiedKey={copiedKey}
+                  onCopy={copyText}
+                  onVerify={handleVerifyDomain}
+                  busy={busy !== null}
+                  verifying={busyHostname === subdomain?.hostname}
+                  hideVerify={false}
+                />
+                {subdomain && (
+                  <div className="flex justify-end">
+                    <button
+                      type="button"
+                      onClick={() => void handleRemoveDomain(subdomain.hostname)}
+                      disabled={busy !== null || configBlocked}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--color-border)] bg-[var(--color-surface-subtle)] px-2.5 py-1.5 text-[12px] font-medium text-[var(--color-text-secondary)] disabled:opacity-60"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      Remove Subdomain
+                    </button>
+                  </div>
+                )}
+              </div>
             ) : (
               <div className="space-y-3">
                 <p className="text-[12.5px] text-[var(--color-text-muted)]">
                   {subdomain
-                    ? 'The Mavly subdomain is waiting for DNS, ownership, SSL or deployment verification. It is not shown as an active production URL yet.'
-                    : 'No Mavly subdomain has been attached yet. Attach it to the mapped Vercel project.'}
+                    ? 'Your Mavly subdomain is waiting for DNS and Totalum SSL verification. It becomes your primary live URL once SSL is Active.'
+                    : hasCustomDomain
+                      ? `Totalum supports one attached domain per project. Remove ${customDomains[0]?.hostname} before switching to a Mavly subdomain.`
+                      : overview?.subdomain.expectedHostname
+                        ? `Assign ${overview.subdomain.expectedHostname} to this project. Mavly creates the Cloudflare DNS record automatically and verifies SSL in Totalum.`
+                        : 'Set up a managed Mavly subdomain for this project.'}
                 </p>
                 <div className="flex flex-wrap gap-2">
                   {!subdomain && (
                     <button
                       type="button"
                       onClick={() => void handleAttachSubdomain()}
-                      disabled={busy !== null || configBlocked}
+                      disabled={busy !== null || configBlocked || hasCustomDomain}
                       className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--color-accent)]/35 bg-[var(--color-accent-tint)] px-3 py-1.5 text-[12px] font-medium text-[var(--color-accent)] disabled:opacity-60"
                     >
                       {busy === 'subdomain' ? (
@@ -718,19 +773,30 @@ const DomainsPanelComponent: React.FC<DomainsPanelProps> = ({
                     </button>
                   )}
                   {subdomain && (
-                    <button
-                      type="button"
-                      onClick={() => void handleVerifyDomain(subdomain.hostname)}
-                      disabled={busy !== null || configBlocked}
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--color-border)] bg-[var(--color-surface)] px-3 py-1.5 text-[12px] font-medium text-[var(--color-text-secondary)] disabled:opacity-60"
-                    >
-                      {busyHostname === subdomain.hostname ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      ) : (
-                        <RefreshCw className="h-3.5 w-3.5" />
-                      )}
-                      Verify DNS
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => void handleVerifyDomain(subdomain.hostname)}
+                        disabled={busy !== null || configBlocked}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--color-border)] bg-[var(--color-surface)] px-3 py-1.5 text-[12px] font-medium text-[var(--color-text-secondary)] disabled:opacity-60"
+                      >
+                        {busyHostname === subdomain.hostname ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <RefreshCw className="h-3.5 w-3.5" />
+                        )}
+                        Verify DNS &amp; SSL
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleRemoveDomain(subdomain.hostname)}
+                        disabled={busy !== null || configBlocked}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--color-border)] bg-[var(--color-surface)] px-3 py-1.5 text-[12px] font-medium text-[var(--color-text-secondary)] disabled:opacity-60"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                        Remove
+                      </button>
+                    </>
                   )}
                 </div>
                 {subdomain && (
@@ -749,7 +815,7 @@ const DomainsPanelComponent: React.FC<DomainsPanelProps> = ({
           </div>
         </section>
 
-        {/* C. Custom Domain */}
+        {/* D. Custom Domain */}
         <section className="rounded-xl border border-[var(--color-border)] bg-[var(--color-surface)]">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--color-divider)] px-4 py-3 sm:px-5">
             <div>
@@ -757,8 +823,7 @@ const DomainsPanelComponent: React.FC<DomainsPanelProps> = ({
                 Custom Domain
               </h3>
               <p className="mt-0.5 text-[12px] text-[var(--color-text-muted)]">
-                Connect a domain you own, such as viralagent.one,
-                www.viralagent.one or app.viralagent.one.
+                Connect a domain you own, such as example.com or app.example.com.
               </p>
             </div>
             <button
@@ -767,7 +832,7 @@ const DomainsPanelComponent: React.FC<DomainsPanelProps> = ({
                 setFormOpen((open) => !open);
                 setFormError(null);
               }}
-              disabled={!project || configBlocked}
+              disabled={!project || configBlocked || Boolean(otherAttachedDomain)}
               className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--color-border)] bg-[var(--color-surface)] px-3 py-1.5 text-[12px] font-medium text-[var(--color-text-secondary)] hover:bg-[var(--color-surface-subtle)] disabled:opacity-60"
             >
               {formOpen ? (
@@ -780,29 +845,18 @@ const DomainsPanelComponent: React.FC<DomainsPanelProps> = ({
           </div>
 
           <div className="px-4 py-4 sm:px-5">
-            {!project && (
-              <p className="text-[12.5px] text-[var(--color-text-muted)]">
-                Publish your website first. A custom domain is attached to the
-                website&apos;s dedicated Vercel project.
-              </p>
-            )}
-
-            {project && (
-              <div className="rounded-lg border border-[var(--color-divider)] bg-[var(--color-surface-subtle)] px-3 py-2.5 text-[12px] text-[var(--color-text-muted)]">
-                <div className="flex items-start gap-2">
-                  <Info className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                  <p>
-                    Vercel returns the exact DNS records for each custom domain.
-                    Add them at the domain&apos;s DNS provider. Mavly can only
-                    edit DNS automatically for its own authorized Cloudflare
-                    zone; it cannot modify external zones such as viralagent.one
-                    without separate authorization.
-                  </p>
-                </div>
+            <div className="rounded-lg border border-[var(--color-divider)] bg-[var(--color-surface-subtle)] px-3 py-2.5 text-[12px] text-[var(--color-text-muted)]">
+              <div className="flex items-start gap-2">
+                <Info className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                <p>
+                  {otherAttachedDomain
+                    ? `Totalum allows one attached domain per project (${otherAttachedDomain.hostname} is currently attached). Remove it first if you want to connect a custom domain instead.`
+                    : 'Totalum supports one custom domain or Mavly subdomain per project and returns the exact DNS records to configure at your registrar. SSL activates automatically once DNS propagates.'}
+                </p>
               </div>
-            )}
+            </div>
 
-            {formOpen && project && (
+            {formOpen && project && !otherAttachedDomain && (
               <form onSubmit={handleAttachCustom} className="mt-4 space-y-2">
                 <label
                   htmlFor="custom-domain-input"
@@ -816,7 +870,7 @@ const DomainsPanelComponent: React.FC<DomainsPanelProps> = ({
                     type="text"
                     value={domainInput}
                     onChange={(event) => setDomainInput(event.target.value)}
-                    placeholder="viralagent.one"
+                    placeholder="example.com"
                     autoComplete="off"
                     spellCheck={false}
                     disabled={busy !== null}
@@ -841,19 +895,17 @@ const DomainsPanelComponent: React.FC<DomainsPanelProps> = ({
                   </p>
                 )}
                 <p className="text-[11.5px] text-[var(--color-text-muted)]">
-                  The domain is attached to your Vercel project first. It becomes
-                  Active only after Vercel confirms ownership, DNS configuration
-                  and SSL readiness.
+                  The domain becomes Active once Totalum confirms both DNS
+                  routing (status: active) and SSL certificate issuance
+                  (sslStatus: active).
                 </p>
               </form>
             )}
 
             {customDomains.length === 0 ? (
-              project ? (
-                <p className="mt-4 text-[12.5px] text-[var(--color-text-muted)]">
-                  No custom domain is connected to this project yet.
-                </p>
-              ) : null
+              <p className="mt-4 text-[12.5px] text-[var(--color-text-muted)]">
+                No custom domain is connected to this project yet.
+              </p>
             ) : (
               <div className="mt-4 space-y-3">
                 {customDomains.map((domain) => (
@@ -882,7 +934,7 @@ const DomainsPanelComponent: React.FC<DomainsPanelProps> = ({
                           </span>
                         </div>
                         <p className="mt-1 text-[11.5px] text-[var(--color-text-muted)]">
-                          Vercel project: {project?.vercelProjectName}
+                          Totalum project: {project?.projectId}
                         </p>
                       </div>
                       <div className="flex flex-wrap items-center gap-2">
@@ -907,7 +959,8 @@ const DomainsPanelComponent: React.FC<DomainsPanelProps> = ({
                               disabled={busy !== null}
                               className="inline-flex items-center gap-1 rounded-lg border border-[var(--color-danger-border)] bg-[var(--color-danger-bg)] px-2.5 py-1.5 text-[12px] font-medium text-[var(--color-danger)] disabled:opacity-60"
                             >
-                              {busy === 'remove' && busyHostname === domain.hostname ? (
+                              {busy === 'remove' &&
+                              busyHostname === domain.hostname ? (
                                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
                               ) : (
                                 <Trash2 className="h-3.5 w-3.5" />
@@ -948,10 +1001,10 @@ const DomainsPanelComponent: React.FC<DomainsPanelProps> = ({
                       </div>
                       <div>
                         <p className="text-[10.5px] font-medium uppercase tracking-[0.06em] text-[var(--color-text-muted)]">
-                          Ownership verification
+                          Totalum domain
                         </p>
                         <p className="mt-1 text-[var(--color-text-secondary)]">
-                          {ownershipLabel(domain)}
+                          {totalumDomainStatusLabel(domain)}
                         </p>
                       </div>
                       <div>
@@ -972,7 +1025,10 @@ const DomainsPanelComponent: React.FC<DomainsPanelProps> = ({
                       />
                       {domain.lastProviderErrorCode && !domain.active && (
                         <p className="mt-3 rounded-lg border border-[var(--color-divider)] bg-[var(--color-surface-subtle)] px-3 py-2 text-[11.5px] text-[var(--color-text-muted)]">
-                          Provider status: <span className="font-mono">{domain.lastProviderErrorCode}</span>
+                          Provider status:{' '}
+                          <span className="font-mono">
+                            {domain.lastProviderErrorCode}
+                          </span>
                         </p>
                       )}
                     </div>
@@ -1006,15 +1062,15 @@ const DomainDnsRecords: React.FC<{
     return (
       <p className="text-[12px] text-[var(--color-text-muted)]">
         {domain.active
-          ? 'DNS is configured and verified.'
-          : 'Vercel has not returned DNS records yet. Refresh the domain status.'}
+          ? 'DNS is configured and verified on Totalum.'
+          : 'Totalum has not returned DNS records yet. Click Verify DNS to refresh.'}
       </p>
     );
   }
   return (
     <div>
       <p className="text-[10.5px] font-medium uppercase tracking-[0.06em] text-[var(--color-text-muted)]">
-        DNS records from Vercel
+        DNS records from Totalum
       </p>
       <div className="mt-2 overflow-x-auto overscroll-x-contain">
         <table className="w-full min-w-[560px] border-collapse text-left text-[12px]">
@@ -1135,12 +1191,15 @@ const DomainRecordBody: React.FC<{
         DNS: <span className="text-[var(--color-text-secondary)]">{dnsLabel(domain)}</span>
       </p>
       <p className="text-[var(--color-text-muted)]">
-        SSL: <span className="text-[var(--color-text-secondary)]">{sslLabel(domain)}</span>
+        Totalum:{' '}
+        <span className="text-[var(--color-text-secondary)]">
+          {totalumDomainStatusLabel(domain)}
+        </span>
       </p>
       <p className="text-[var(--color-text-muted)]">
-        Owner check:{' '}
+        SSL:{' '}
         <span className="text-[var(--color-text-secondary)]">
-          {ownershipLabel(domain)}
+          {sslLabel(domain)}
         </span>
       </p>
     </div>

@@ -4,7 +4,6 @@ import {
   ChartNoAxesColumn,
   Code2,
   Database,
-  GitBranch,
   Globe,
   Plug,
   Settings,
@@ -15,7 +14,6 @@ import { ConnectorsPanel } from './panels/ConnectorsPanel';
 import { DatabasePanel } from './panels/DatabasePanel';
 import { DomainsPanel } from './panels/DomainsPanel';
 import { SiteSettingsPanel } from './panels/SiteSettingsPanel';
-import { VersionControlPanel } from './panels/VersionControlPanel';
 import { useEntitlements } from '../../hooks/useEntitlements';
 import type { TotalumProjectSummary } from '../../services/totalumApi';
 import type { MavlyFeatureId } from '../../services/entitlementsApi';
@@ -48,7 +46,6 @@ const DASHBOARD_NAV_ITEMS: readonly {
 }[] = [
   { id: 'database', label: 'Database', icon: Database, requiresFeature: 'explorer.database' },
   { id: 'domains', label: 'Domains', icon: Globe },
-  { id: 'versions', label: 'Versions', icon: GitBranch, requiresFeature: 'github.integration' },
   { id: 'analytics', label: 'Analytics', icon: ChartNoAxesColumn },
   { id: 'code', label: 'Code', icon: Code2, requiresFeature: 'explorer.code' },
   { id: 'connectors', label: 'Connectors', icon: Plug },
@@ -170,14 +167,6 @@ export const WorkspaceDashboardPane: React.FC<WorkspaceDashboardPaneProps> = ({
           )}
           {activeTab === 'domains' && (
             <DomainsPanel
-              accessToken={accessToken}
-              projectId={projectId}
-              productionUrl={productionUrl}
-              onRefreshProject={onRefreshProject}
-            />
-          )}
-          {activeTab === 'versions' && (
-            <VersionControlPanel
               accessToken={accessToken}
               projectId={projectId}
               productionUrl={productionUrl}

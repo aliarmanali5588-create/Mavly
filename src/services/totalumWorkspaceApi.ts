@@ -394,12 +394,12 @@ export interface HostingDnsInstruction {
 export interface HostingDomain {
   hostname: string;
   domainType: 'mavly_subdomain' | 'custom';
-  vercelProjectId: string;
   verificationState: string;
+  totalumStatus: string | null;
+  totalumSslStatus: string | null;
   verified: boolean;
   active: boolean;
   isPrimary: boolean;
-  verification: unknown;
   dnsRecords: unknown;
   dnsInstructions: HostingDnsInstruction[];
   requiresDns: boolean;
@@ -409,7 +409,6 @@ export interface HostingDomain {
   dnsProxied: boolean | null;
   dnsTtl: number | null;
   cloudflareStatus: string | null;
-  vercelVerificationState: string | null;
   certificateState: string | null;
   httpsState: string | null;
   lastVerifiedAt: string | null;
@@ -417,10 +416,11 @@ export interface HostingDomain {
 }
 
 export interface HostingOverview {
-  provider: 'vercel';
+  provider: 'totalum';
   enabled: boolean;
   configured: boolean;
   configErrors: string[];
+  oneDomainPerProject?: boolean;
   dnsAutomation: {
     enabled: boolean;
     configured: boolean;
@@ -431,16 +431,10 @@ export interface HostingOverview {
     lastError: string | null;
   } | null;
   project: {
-    vercelProjectId: string;
-    vercelProjectName: string;
-    vercelTeamId: string | null;
-    framework: string | null;
-    productionDomain: string | null;
-    vercelProjectUrl: string | null;
-    latestSuccessfulDeploymentId: string | null;
+    projectId: string;
+    totalumProjectUrl: string | null;
     deploymentStatus: string;
-    createdAt: string;
-    updatedAt: string;
+    updatedAt: string | null;
   } | null;
   deployment: {
     id: string;
@@ -466,7 +460,7 @@ export interface HostingOverview {
     | 'cancelled';
   productionUrl: string | null;
   subdomain: {
-    expectedHostname: string;
+    expectedHostname: string | null;
     domain: HostingDomain | null;
     active: boolean;
   };

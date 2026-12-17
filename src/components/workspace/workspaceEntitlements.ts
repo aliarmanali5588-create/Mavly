@@ -18,7 +18,6 @@ export const DASHBOARD_SECTION_FEATURES: Readonly<
 > = {
   database: 'explorer.database',
   code: 'explorer.code',
-  versions: 'github.integration',
 };
 
 /**

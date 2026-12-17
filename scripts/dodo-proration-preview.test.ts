@@ -13,8 +13,6 @@ import express from 'express';
 import { createBillingRouter } from '../server/routes/billingRouter.ts';
 import { resolveDodoConfig, type ServerConfig } from '../server/config.ts';
 import { resolveCreditEngineSettings } from '../server/credits/config.ts';
-import { resolveVercelConfig } from '../server/vercel/config.ts';
-import { resolveGitHubConfig } from '../server/github/config.ts';
 import { resolveCloudflareConfig } from '../server/cloudflare/config.ts';
 import { resolveReferralConfig } from '../server/referrals/config.ts';
 import { DodoClient } from '../server/payments/dodoClient.ts';
@@ -400,8 +398,6 @@ function makeConfig(supabaseUrl: string, dodoUrl: string): ServerConfig {
     },
     credits: resolveCreditEngineSettings({}),
     referrals: { ...resolveReferralConfig(false), rewardsEnabled: false },
-    vercel: resolveVercelConfig({}),
-    github: resolveGitHubConfig({}),
     cloudflare: resolveCloudflareConfig({}),
   } as ServerConfig;
 }

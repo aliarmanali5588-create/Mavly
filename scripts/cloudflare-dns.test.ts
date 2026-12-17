@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { CloudflareClient, type CloudflareDnsRecord } from '../server/cloudflare/cloudflareClient.ts';
+import {
+  CloudflareClient,
+  type CloudflareDnsRecord,
+} from '../server/cloudflare/cloudflareClient.ts';
 import { resolveCloudflareConfig } from '../server/cloudflare/config.ts';
 import {
   findManagedRecord,
@@ -8,28 +11,28 @@ import {
   validateCustomerHostname,
 } from '../server/cloudflare/cloudflareDnsService.ts';
 import {
-  selectRecommendedCname,
+  selectTotalumCnameTarget,
   verifyDomainReadiness,
   type ReadinessDeps,
+  type TotalumDomainStatusPayload,
 } from '../server/cloudflare/cloudflareDnsVerification.ts';
 import { CloudflareDnsAutomation } from '../server/cloudflare/cloudflareDnsAutomation.ts';
 import {
-  VercelRepositoryError,
-  type DnsOperationRecord,
-  type VercelDomainRecord,
-  type VercelProjectMapping,
-} from '../server/vercel/vercelRepository.ts';
+  TotalumHostingRepositoryError,
+  type HostingDnsOperationRecord,
+  type TotalumDomainRecord,
+} from '../server/totalumHosting/totalumHostingRepository.ts';
 
 /**
- * Mocked Cloudflare DNS tests. No real Cloudflare zone is touched.
- * The fake fetch records every request, so tests can prove that unsafe
- * records (MX, TXT, root, unmanaged CNAME) are never written or deleted.
+ * Mocked Cloudflare DNS tests for Totalum-backed customer subdomains.
+ * No real Cloudflare zone is touched. The fake fetch records every request,
+ * proving unsafe records (MX, TXT, root, unmanaged CNAME) are never written or deleted.
  */
 
 const ZONE_ID = 'zone-test-id';
 const TOKEN = 'cf-token-for-tests-0123456789abcdef';
 const HOST = 'mavtube.sites.mavly.xyz';
-const TARGET = 'cname-abc.vercel-dns.com';
+const TARGET = 'cname.totalum-hosting.com';
 const PROJECT = 'mavtube-proj';
 
 function config(overrides: Record<string, string> = {}) {
@@ -41,7 +44,9 @@ function config(overrides: Record<string, string> = {}) {
   });
 }
 
-function record(partial: Partial<CloudflareDnsRecord> & { id: string }): CloudflareDnsRecord {
+function record(
+  partial: Partial<CloudflareDnsRecord> & { id: string }
+): CloudflareDnsRecord {
   return {
     type: 'CNAME',
     name: HOST,
@@ -77,21 +82,38 @@ function fakeClient(state: FakeState, cfg = config()) {
         headers: { 'Content-Type': 'application/json' },
       });
     const fail = (status: number, message: string) =>
-      new Response(JSON.stringify({ success: false, errors: [{ code: status, message }] }), {
-        status,
-        headers: { 'Content-Type': 'application/json' },
-      });
+      new Response(
+        JSON.stringify({ success: false, errors: [{ code: status, message }] }),
+        {
+          status,
+          headers: { 'Content-Type': 'application/json' },
+        }
+      );
 
-    if (url.includes('/user/tokens/verify')) return state.tokenStatus && state.tokenStatus >= 400 ? fail(state.tokenStatus, 'bad token') : ok({ status: 'active' });
-    if (url.endsWith(`/zones/${ZONE_ID}`)) return state.zoneStatus && state.zoneStatus >= 400 ? fail(state.zoneStatus, 'zone down') : ok({ id: ZONE_ID, name: 'mavly.xyz' });
+    if (url.includes('/user/tokens/verify')) {
+      return state.tokenStatus && state.tokenStatus >= 400
+        ? fail(state.tokenStatus, 'bad token')
+        : ok({ status: 'active' });
+    }
+    if (url.endsWith(`/zones/${ZONE_ID}`)) {
+      return state.zoneStatus && state.zoneStatus >= 400
+        ? fail(state.zoneStatus, 'zone down')
+        : ok({ id: ZONE_ID, name: 'mavly.xyz' });
+    }
     if (url.includes('/dns_records') && method === 'GET') {
       return ok(state.records);
     }
     if (url.includes('/dns_records') && method === 'POST') {
-      if (state.createStatus && state.createStatus >= 400) return fail(state.createStatus, 'create failed');
+      if (state.createStatus && state.createStatus >= 400) {
+        return fail(state.createStatus, 'create failed');
+      }
       const body = JSON.parse(bodyText ?? '{}') as Partial<CloudflareDnsRecord>;
       state.nextId += 1;
-      const created = record({ id: `rec-${state.nextId}`, ...body, comment: body.comment ?? '' });
+      const created = record({
+        id: `rec-${state.nextId}`,
+        ...body,
+        comment: body.comment ?? '',
+      });
       state.records.push(created);
       state.created += 1;
       return ok(created, 201);
@@ -125,22 +147,35 @@ function fakeState(partial: Partial<FakeState> = {}): FakeState {
 }
 
 class FakeRepo {
-  domains = new Map<string, VercelDomainRecord>();
-  operations = new Map<string, DnsOperationRecord>();
+  domains = new Map<string, TotalumDomainRecord>();
+  operations = new Map<string, HostingDnsOperationRecord>();
   private seq = 0;
 
-  seedDomain(row: Partial<VercelDomainRecord> = {}): VercelDomainRecord {
-    const domain: VercelDomainRecord = {
+  seedDomain(row: Partial<TotalumDomainRecord> = {}): TotalumDomainRecord {
+    const domain: TotalumDomainRecord = {
       id: 'dom-1',
       hostname: HOST,
       mavly_project_id: PROJECT,
       mavly_owner_id: 'owner-1',
-      vercel_project_id: 'prj-1',
+      provider: 'totalum',
       domain_type: 'mavly_subdomain',
       verification_state: 'reserved',
-      is_primary: false,
-      verification: null,
-      dns_records: null,
+      totalum_status: 'pending',
+      totalum_ssl_status: 'pending',
+      is_primary: true,
+      dns_records: [{ type: 'CNAME', name: HOST, value: TARGET, purpose: 'routing' }],
+      cloudflare_zone_id: null,
+      cloudflare_record_id: null,
+      dns_record_type: null,
+      dns_record_content: null,
+      dns_proxied: null,
+      dns_ttl: null,
+      dns_ownership_marker: null,
+      cloudflare_status: null,
+      certificate_state: null,
+      https_state: null,
+      last_verified_at: null,
+      last_provider_error_code: null,
       created_at: '2026-01-01T00:00:00Z',
       updated_at: '2026-01-01T00:00:00Z',
       ...row,
@@ -152,13 +187,10 @@ class FakeRepo {
   async findDomain(hostname: string) {
     return [...this.domains.values()].find((d) => d.hostname === hostname) ?? null;
   }
-  async findDomainById(id: string) {
-    return this.domains.get(id) ?? null;
-  }
   async listDomains() {
     return [...this.domains.values()];
   }
-  async updateDomain(id: string, patch: Partial<VercelDomainRecord>) {
+  async updateDomain(id: string, patch: Partial<TotalumDomainRecord>) {
     const row = this.domains.get(id);
     if (!row) return null;
     Object.assign(row, patch);
@@ -167,12 +199,14 @@ class FakeRepo {
   async findDnsOperationByHostname(hostname: string) {
     return [...this.operations.values()].find((o) => o.hostname === hostname) ?? null;
   }
-  async insertDnsOperation(row: Omit<DnsOperationRecord, 'id' | 'created_at' | 'updated_at'>) {
+  async insertDnsOperation(
+    row: Omit<HostingDnsOperationRecord, 'id' | 'created_at' | 'updated_at'>
+  ) {
     if ([...this.operations.values()].some((o) => o.operation_id === row.operation_id)) {
-      throw new VercelRepositoryError('duplicate', 'DATABASE_ERROR', '23505');
+      throw new TotalumHostingRepositoryError('duplicate', '23505', 409);
     }
     this.seq += 1;
-    const op: DnsOperationRecord = {
+    const op: HostingDnsOperationRecord = {
       ...row,
       id: `op-${this.seq}`,
       created_at: '2026-01-01T00:00:00Z',
@@ -181,7 +215,7 @@ class FakeRepo {
     this.operations.set(op.id, op);
     return op;
   }
-  async updateDnsOperation(id: string, patch: Partial<DnsOperationRecord>) {
+  async updateDnsOperation(id: string, patch: Partial<HostingDnsOperationRecord>) {
     const row = this.operations.get(id);
     if (!row) return null;
     Object.assign(row, patch);
@@ -189,63 +223,26 @@ class FakeRepo {
   }
 }
 
-function mapping(): VercelProjectMapping {
-  return {
-    id: 'map-1',
-    mavly_project_id: PROJECT,
-    mavly_owner_id: 'owner-1',
-    vercel_project_id: 'prj-1',
-    vercel_project_name: 'mavly-mavtube',
-    vercel_team_id: 'team-1',
-    framework: null,
-    production_domain: null,
-    vercel_project_url: null,
-    latest_successful_deployment_id: null,
-    deployment_status: 'building',
-    created_at: '2026-01-01T00:00:00Z',
-    updated_at: '2026-01-01T00:00:00Z',
-  };
-}
-
-function fakeVercel(overrides: Record<string, unknown> = {}) {
-  return {
-    async getDomainConfig() {
-      return {
-        ok: true,
-        status: 200,
-        data: {
-          configuredBy: 'CNAME',
-          misconfigured: false,
-          recommendedCNAME: [
-            { rank: 2, value: 'wrong-rank2.example.com' },
-            { rank: 1, value: TARGET },
-          ],
-        },
-        error: null,
-        retryAfterSeconds: null,
-      };
+function fakeTotalumDomainStatus(
+  override?: Partial<TotalumDomainStatusPayload>
+): () => Promise<{ ok: boolean; status: number; data: TotalumDomainStatusPayload | null }> {
+  return async () => ({
+    ok: true,
+    status: 200,
+    data: {
+      hostname: HOST,
+      status: 'active',
+      sslStatus: 'active',
+      dnsRecordsToAdd: [{ type: 'CNAME', name: HOST, value: TARGET }],
+      verificationErrors: [],
+      ...override,
     },
-    async verifyProjectDomain() {
-      return {
-        ok: true,
-        status: 200,
-        data: { name: HOST, verified: true, verification: null },
-        error: null,
-        retryAfterSeconds: null,
-      };
-    },
-    ...overrides,
-  };
+  });
 }
 
 function readinessDeps(partial: Partial<ReadinessDeps> = {}): ReadinessDeps {
   return {
-    async getDomainConfig() {
-      return { ok: true, status: 200, data: { configuredBy: 'CNAME', misconfigured: false } };
-    },
-    async verifyProjectDomain() {
-      return { ok: true, status: 200, data: { verified: true, verification: null } };
-    },
+    getTotalumDomainStatus: fakeTotalumDomainStatus(),
     async resolveCname() {
       return [TARGET];
     },
@@ -303,24 +300,26 @@ test('root, www and outside-namespace hostnames are rejected', () => {
 });
 
 // ---------------------------------------------------------------------------
-// Vercel target selection
+// Totalum target selection
 // ---------------------------------------------------------------------------
 
-test('rank 1 CNAME is selected exactly and never guessed', () => {
-  const cfg = fakeVercel();
-  void cfg;
+test('Totalum CNAME target is selected exactly and never guessed', () => {
   assert.equal(
-    selectRecommendedCname({
-      recommendedCNAME: [
-        { rank: 2, value: 'second.example.com' },
-        { rank: 1, value: TARGET },
+    selectTotalumCnameTarget(
+      [
+        { type: 'TXT', name: `_verify.${HOST}`, value: 'token-123' },
+        { type: 'CNAME', name: HOST, value: TARGET },
       ],
-    }),
+      HOST
+    ),
     TARGET
   );
-  assert.equal(selectRecommendedCname({ recommendedCNAME: [{ rank: 2, value: 'x.example.com' }] }), null);
-  assert.equal(selectRecommendedCname(null), null);
-  assert.equal(selectRecommendedCname({ recommendedCNAME: TARGET }), TARGET);
+  assert.equal(
+    selectTotalumCnameTarget([{ type: 'TXT', name: HOST, value: 'token-only' }], HOST),
+    null
+  );
+  assert.equal(selectTotalumCnameTarget([], HOST), null);
+  assert.equal(selectTotalumCnameTarget(null, HOST), null);
 });
 
 // ---------------------------------------------------------------------------
@@ -440,27 +439,45 @@ test('outside-namespace hostname is rejected before any Cloudflare call', async 
 test('delete lookup requires the stored id and the ownership marker', async () => {
   const state = fakeState({ records: [record({ id: 'rec-1' })] });
   const { client } = fakeClient(state);
-  assert.equal((await findManagedRecord({ client, hostname: HOST, projectId: PROJECT, storedRecordId: 'rec-1' })).ok, true);
-  assert.equal((await findManagedRecord({ client, hostname: HOST, projectId: PROJECT, storedRecordId: 'rec-other' })).ok, false);
-  assert.equal((await findManagedRecord({ client, hostname: HOST, projectId: PROJECT, storedRecordId: null })).ok, false);
+  assert.equal(
+    (await findManagedRecord({ client, hostname: HOST, projectId: PROJECT, storedRecordId: 'rec-1' })).ok,
+    true
+  );
+  assert.equal(
+    (await findManagedRecord({ client, hostname: HOST, projectId: PROJECT, storedRecordId: 'rec-other' })).ok,
+    false
+  );
+  assert.equal(
+    (await findManagedRecord({ client, hostname: HOST, projectId: PROJECT, storedRecordId: null })).ok,
+    false
+  );
 
   const foreign = fakeState({ records: [record({ id: 'rec-2', comment: 'Not ours' })] });
   const second = fakeClient(foreign);
-  assert.equal((await findManagedRecord({ client: second.client, hostname: HOST, projectId: PROJECT, storedRecordId: 'rec-2' })).ok, false);
+  assert.equal(
+    (
+      await findManagedRecord({
+        client: second.client,
+        hostname: HOST,
+        projectId: PROJECT,
+        storedRecordId: 'rec-2',
+      })
+    ).ok,
+    false
+  );
 });
 
 // ---------------------------------------------------------------------------
 // Readiness verification
 // ---------------------------------------------------------------------------
 
-test('readiness is active only when DNS, Vercel and HTTPS pass', async () => {
+test('readiness is active only when DNS, Totalum domain, Totalum SSL and HTTPS pass', async () => {
   const state = fakeState({ records: [record({ id: 'rec-1' })] });
   const { client } = fakeClient(state);
   const result = await verifyDomainReadiness({
     hostname: HOST,
     target: TARGET,
     projectId: PROJECT,
-    vercelProjectId: 'prj-1',
     recordId: 'rec-1',
     client,
     deps: readinessDeps(),
@@ -478,7 +495,6 @@ test('DNS propagation pending stays pending past the deadline', async () => {
     hostname: HOST,
     target: TARGET,
     projectId: PROJECT,
-    vercelProjectId: 'prj-1',
     recordId: 'rec-1',
     client,
     deps: readinessDeps({
@@ -501,7 +517,6 @@ test('HTTPS failure prevents active status', async () => {
     hostname: HOST,
     target: TARGET,
     projectId: PROJECT,
-    vercelProjectId: 'prj-1',
     recordId: 'rec-1',
     client,
     deps: readinessDeps({
@@ -516,47 +531,49 @@ test('HTTPS failure prevents active status', async () => {
   assert.notEqual(result.state, 'active');
 });
 
-test('Vercel TXT ownership challenge leaves the domain unverified', async () => {
+test('Totalum pending SSL or verification error leaves the domain unverified', async () => {
   const state = fakeState({ records: [record({ id: 'rec-1' })] });
   const { client } = fakeClient(state);
   const result = await verifyDomainReadiness({
     hostname: HOST,
     target: TARGET,
     projectId: PROJECT,
-    vercelProjectId: 'prj-1',
     recordId: 'rec-1',
     client,
     deps: readinessDeps({
-      async verifyProjectDomain() {
-        return {
-          ok: true,
-          status: 200,
-          data: {
-            verified: false,
-            verification: { type: 'TXT', value: 'vc-token-123' },
-          },
-        };
-      },
+      getTotalumDomainStatus: fakeTotalumDomainStatus({
+        status: 'pending',
+        sslStatus: 'pending',
+        verificationErrors: ['Waiting for CNAME propagation'],
+      }),
     }),
     deadlineMs: 60,
     intervalMs: 10,
   });
   assert.equal(result.verified, false);
-  assert.match(result.details.verificationChallenge ?? '', /TXT/);
+  assert.match(result.details.verificationChallenge ?? '', /CNAME/);
 });
 
 // ---------------------------------------------------------------------------
 // Full automation flow
 // ---------------------------------------------------------------------------
 
-function automation(state: FakeState, repo: FakeRepo, vercelOverrides: Record<string, unknown> = {}) {
+function automation(
+  state: FakeState,
+  repo: FakeRepo,
+  domainStatusOverride?: Partial<TotalumDomainStatusPayload>
+) {
   const { client, cfg } = fakeClient(state);
   return new CloudflareDnsAutomation({
     client,
-    vercel: fakeVercel(vercelOverrides) as never,
     repo: repo as never,
+    getTotalumDomainStatus: fakeTotalumDomainStatus(domainStatusOverride),
     config: cfg,
-    readiness: readinessDeps(),
+    readiness: readinessDeps(
+      domainStatusOverride
+        ? { getTotalumDomainStatus: fakeTotalumDomainStatus(domainStatusOverride) }
+        : {}
+    ),
   });
 }
 
@@ -568,7 +585,6 @@ test('provision creates the record and marks the domain active', async () => {
   const result = await auto.provisionDomain({
     userId: 'owner-1',
     mavlyProjectId: PROJECT,
-    mapping: mapping(),
     domain,
     maxWaitMs: 2_000,
   });
@@ -585,35 +601,35 @@ test('provision is idempotent on retry: no second record', async () => {
   const repo = new FakeRepo();
   const domain = repo.seedDomain();
   const auto = automation(state, repo);
-  await auto.provisionDomain({ userId: 'owner-1', mavlyProjectId: PROJECT, mapping: mapping(), domain, maxWaitMs: 2_000 });
-  const again = await auto.provisionDomain({ userId: 'owner-1', mavlyProjectId: PROJECT, mapping: mapping(), domain, maxWaitMs: 2_000 });
+  await auto.provisionDomain({
+    userId: 'owner-1',
+    mavlyProjectId: PROJECT,
+    domain,
+    maxWaitMs: 2_000,
+  });
+  const again = await auto.provisionDomain({
+    userId: 'owner-1',
+    mavlyProjectId: PROJECT,
+    domain,
+    maxWaitMs: 2_000,
+  });
   assert.equal(again.status, 'active');
   assert.equal(state.created, 1);
 });
 
-test('missing rank-1 target fails without guessing a DNS value', async () => {
+test('missing Totalum CNAME target fails without guessing a DNS value', async () => {
   const state = fakeState();
   const repo = new FakeRepo();
-  const domain = repo.seedDomain();
-  const auto = automation(state, repo, {
-    async getDomainConfig() {
-      return {
-        ok: true,
-        status: 200,
-        data: { configuredBy: null, misconfigured: true, recommendedCNAME: [] },
-        error: null,
-        retryAfterSeconds: null,
-      };
-    },
-  });
+  const domain = repo.seedDomain({ dns_records: [] });
+  const auto = automation(state, repo, { dnsRecordsToAdd: [] });
   const result = await auto.provisionDomain({
     userId: 'owner-1',
     mavlyProjectId: PROJECT,
-    mapping: mapping(),
     domain,
+    dnsInstructions: [],
     maxWaitMs: 2_000,
   });
-  assert.equal(result.code, 'VERCEL_DNS_TARGET_MISSING');
+  assert.equal(result.code, 'TOTALUM_DNS_TARGET_MISSING');
   assert.equal(state.created, 0);
 });
 
@@ -621,18 +637,18 @@ test('disabled automation never calls Cloudflare', async () => {
   const state = fakeState();
   const repo = new FakeRepo();
   const domain = repo.seedDomain();
-  const { client, calls } = fakeClient(state, config({ CLOUDFLARE_DNS_AUTOMATION_ENABLED: 'false' }));
+  const disabledCfg = config({ CLOUDFLARE_DNS_AUTOMATION_ENABLED: 'false' });
+  const { client, calls } = fakeClient(state, disabledCfg);
   const auto = new CloudflareDnsAutomation({
     client,
-    vercel: fakeVercel() as never,
     repo: repo as never,
-    config: config({ CLOUDFLARE_DNS_AUTOMATION_ENABLED: 'false' }),
+    getTotalumDomainStatus: fakeTotalumDomainStatus(),
+    config: disabledCfg,
     readiness: readinessDeps(),
   });
   const result = await auto.provisionDomain({
     userId: 'owner-1',
     mavlyProjectId: PROJECT,
-    mapping: mapping(),
     domain,
   });
   assert.equal(result.code, 'DNS_AUTOMATION_DISABLED');
@@ -647,7 +663,6 @@ test('invalid Cloudflare token fails closed and creates nothing', async () => {
   const result = await auto.provisionDomain({
     userId: 'owner-1',
     mavlyProjectId: PROJECT,
-    mapping: mapping(),
     domain,
     maxWaitMs: 2_000,
   });
@@ -660,7 +675,11 @@ test('removeDomain deletes only the verified Mavly record', async () => {
   const repo = new FakeRepo();
   const domain = repo.seedDomain({ cloudflare_record_id: 'rec-1', verification_state: 'active' });
   const auto = automation(state, repo);
-  const result = await auto.removeDomain({ userId: 'owner-1', mavlyProjectId: PROJECT, domain });
+  const result = await auto.removeDomain({
+    userId: 'owner-1',
+    mavlyProjectId: PROJECT,
+    domain,
+  });
   assert.equal(result.ok, true);
   assert.deepEqual(state.deleted, ['rec-1']);
   assert.equal(state.records.length, 0);
@@ -671,7 +690,11 @@ test('removeDomain refuses an unmanaged record', async () => {
   const repo = new FakeRepo();
   const domain = repo.seedDomain({ cloudflare_record_id: 'rec-9', verification_state: 'active' });
   const auto = automation(state, repo);
-  const result = await auto.removeDomain({ userId: 'owner-1', mavlyProjectId: PROJECT, domain });
+  const result = await auto.removeDomain({
+    userId: 'owner-1',
+    mavlyProjectId: PROJECT,
+    domain,
+  });
   assert.equal(result.ok, false);
   assert.deepEqual(state.deleted, []);
   assert.equal(state.records.length, 1);
@@ -685,7 +708,6 @@ test('custom domains are never provisioned by DNS automation', async () => {
   const result = await auto.provisionDomain({
     userId: 'owner-1',
     mavlyProjectId: PROJECT,
-    mapping: mapping(),
     domain,
   });
   assert.equal(result.status, 'failed');

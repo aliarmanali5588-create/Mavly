@@ -2,8 +2,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { BillingService, type BillingCreditEngine } from '../server/payments/billingService.ts';
 import { isDuplicatePlanProductId, resolveDodoConfig, type ServerConfig } from '../server/config.ts';
-import { resolveVercelConfig } from '../server/vercel/config.ts';
-import { resolveGitHubConfig } from '../server/github/config.ts';
 import { resolveCloudflareConfig } from '../server/cloudflare/config.ts';
 import { resolveCreditEngineSettings } from '../server/credits/config.ts';
 import { resolveCreditEngineV2Settings } from '../server/credits/v2/config.ts';
@@ -48,8 +46,6 @@ function makeConfig(overrides: Partial<ServerConfig['dodo']> = {}): ServerConfig
     credits: resolveCreditEngineSettings({}),
     creditsV2: resolveCreditEngineV2Settings({} as NodeJS.ProcessEnv),
     referrals: { ...resolveReferralConfig(false), rewardsEnabled: false },
-    vercel: resolveVercelConfig({}),
-    github: resolveGitHubConfig({}),
     cloudflare: resolveCloudflareConfig({}),
   };
 }

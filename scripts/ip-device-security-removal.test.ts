@@ -3,8 +3,6 @@ import fs from 'node:fs';
 import test from 'node:test';
 import { createApiApp } from '../server/app.ts';
 import type { ServerConfig } from '../server/config.ts';
-import { resolveVercelConfig } from '../server/vercel/config.ts';
-import { resolveGitHubConfig } from '../server/github/config.ts';
 import { resolveCloudflareConfig } from '../server/cloudflare/config.ts';
 import { resolveCreditEngineSettings } from '../server/credits/config.ts';
 import { resolveCreditEngineV2Settings } from '../server/credits/v2/config.ts';
@@ -67,8 +65,6 @@ function baseConfig(overrides: Partial<ServerConfig> = {}): ServerConfig {
     supabaseAnonKey: '',
     supabaseServiceRoleKey: '',
     supabaseAuthHookSecret: '',
-    vercel: resolveVercelConfig({}),
-    github: resolveGitHubConfig({}),
     cloudflare: resolveCloudflareConfig({}),
     dodo: {
       apiKey: '',

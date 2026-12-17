@@ -218,8 +218,6 @@ export interface TotalumDeploymentStatusData {
   deploymentUrl?: string | null;
   errorMessage?: string;
   isDeploying?: boolean;
-  canRollback?: boolean;
-  lastSuccessfulDeploymentId?: string | null;
 }
 
 export class TotalumApiClientError extends Error {
@@ -863,7 +861,6 @@ export function deployTotalumProject(
   projectId: string,
   confirmDestructive = false
 ) {
-  void confirmDestructive;
   return requestTotalumApi<{
     status?: string;
     step?: string | null;
@@ -879,26 +876,10 @@ export function deployTotalumProject(
       method: 'POST',
       body: {
         operationId: crypto.randomUUID(),
+        ...(confirmDestructive ? { confirmDestructiveMigrations: true } : {}),
       },
       timeoutMs: 58000,
     }
-  );
-}
-
-export function rollbackTotalumDeployment(
-  accessToken: string,
-  projectId: string,
-  vercelDeploymentId: string
-) {
-  return requestTotalumApi<{
-    status?: string;
-    step?: string | null;
-    deploymentId?: string | null;
-    productionProjectUrl?: string | null;
-  }>(
-    `/api/totalum/projects/${encodeURIComponent(projectId)}/deployments/${encodeURIComponent(vercelDeploymentId)}/rollback`,
-    accessToken,
-    { method: 'POST', body: {}, timeoutMs: 32000 }
   );
 }
 

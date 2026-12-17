@@ -26,8 +26,6 @@ import {
   resolveReferralConfig,
   type ReferralConfig,
 } from './referrals/config.ts';
-import { resolveVercelConfig, type VercelConfig } from './vercel/config.ts';
-import { resolveGitHubConfig, type GitHubConfig } from './github/config.ts';
 import {
   resolveCloudflareConfig,
   type CloudflareConfig,
@@ -78,14 +76,7 @@ export interface ServerConfig {
   /** Referral attribution and reward settings. Server-side only. */
   referrals: ReferralConfig;
 
-  /**
-   * Vercel customer-website hosting. Tokens stay server-side; the feature flag
-   * keeps publishing disabled until the pilot is verified.
-   */
-  vercel: VercelConfig;
-
-  /** GitHub App source version control. Server-side only. */
-  github: GitHubConfig;
+  /** Cloudflare DNS automation for Totalum-hosted subdomains. Server-side only. */
   cloudflare: CloudflareConfig;
 }
 
@@ -257,8 +248,6 @@ export function assertServerConfig(): ServerConfig {
   const credits = resolveCreditEngineSettings(process.env);
   const creditsV2 = resolveCreditEngineV2Settings(process.env);
   const referrals = resolveReferralConfig(isProd);
-  const vercel = resolveVercelConfig(process.env);
-  const github = resolveGitHubConfig(process.env);
   const cloudflare = resolveCloudflareConfig(process.env);
 
   for (const error of cloudflare.errors) {
@@ -266,38 +255,11 @@ export function assertServerConfig(): ServerConfig {
   }
   if (!cloudflare.enabled) {
     console.warn(
-      '[mavly-server] CLOUDFLARE: automatic customer DNS is disabled (CLOUDFLARE_DNS_AUTOMATION_ENABLED=false). Vercel deployments are unaffected.'
+      '[mavly-server] CLOUDFLARE: automatic customer DNS is disabled (CLOUDFLARE_DNS_AUTOMATION_ENABLED=false). Totalum deployments are unaffected.'
     );
   } else if (!cloudflare.configured) {
     console.error(
       '[mavly-server] CLOUDFLARE: DNS automation is enabled but the token or zone id is missing. DNS changes will fail closed.'
-    );
-  }
-
-  for (const error of github.errors) {
-    console.error(`[mavly-server] GITHUB CONFIG: ${error}`);
-  }
-  if (!github.enabled) {
-    console.warn(
-      '[mavly-server] GITHUB: version control is disabled (GITHUB_VERSION_CONTROL_ENABLED=false).'
-    );
-  } else if (!github.configured) {
-    console.error(
-      '[mavly-server] GITHUB: version control is enabled but the App is not configured. Requests will fail closed.'
-    );
-  }
-
-  for (const error of vercel.errors) {
-    console.error(`[mavly-server] VERCEL CONFIG: ${error}`);
-  }
-  if (vercel.enabled && !vercel.configured) {
-    console.error(
-      '[mavly-server] VERCEL: customer deployments are enabled but Vercel is not configured. Publishing will fail closed.'
-    );
-  }
-  if (!vercel.enabled) {
-    console.warn(
-      '[mavly-server] VERCEL: customer deployments are disabled (VERCEL_CUSTOMER_DEPLOYMENTS_ENABLED=false).'
     );
   }
 
@@ -343,8 +305,6 @@ export function assertServerConfig(): ServerConfig {
     credits,
     creditsV2,
     referrals,
-    vercel,
-    github,
     cloudflare,
   };
 }

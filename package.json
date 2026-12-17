@@ -29,9 +29,8 @@
     "test:billing-webhook-recovery": "tsx --test scripts/dodo-webhook-recovery.test.ts",
     "test:billing-routes": "tsx --test scripts/dodo-billing-routes.test.ts",
     "test:billing-product-ids": "tsx --test scripts/dodo-product-id-env.test.ts",
-    "test:vercel-deployments": "tsx --test scripts/vercel-deployments.test.ts",
+    "test:totalum-hosting": "tsx --test scripts/totalum-hosting.test.ts",
     "test:cloudflare-dns": "tsx --test scripts/cloudflare-dns.test.ts",
-    "test:github-version-control": "tsx --test scripts/github-version-control.test.ts",
     "test:migration-030": "tsx --test scripts/migration-030-removal.test.ts",
     "smoke:deploy": "tsx scripts/deploy-smoke.ts",
     "smoke:local": "MAVLY_SMOKE_BASE_URL=http://localhost:3000 tsx scripts/deploy-smoke.ts"

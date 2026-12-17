@@ -62,18 +62,13 @@ import {
   beginFixedAction,
   completeFixedAction,
 } from '../credits/fixedActionBilling.ts';
-import { VercelClient } from '../vercel/vercelClient.ts';
+import { TotalumHostingRepository } from '../totalumHosting/totalumHostingRepository.ts';
 import {
-  VercelDeploymentService,
-  type DomainView,
-  type ServiceFailure,
-} from '../vercel/vercelDeploymentService.ts';
-import { VercelRepository } from '../vercel/vercelRepository.ts';
+  TotalumHostingService,
+  type HostingServiceFailure,
+  type TotalumDomainView,
+} from '../totalumHosting/totalumHostingService.ts';
 import { createCloudflareDnsAutomation } from '../cloudflare/createCloudflareDnsAutomation.ts';
-import {
-  createTotalumSourceAdapter,
-  loadTotalumSource,
-} from '../vercel/totalumSource.ts';
 import type { SupabaseClient } from '@supabase/supabase-js';
 
 interface AuthedRequest extends Request {
@@ -343,13 +338,15 @@ function sanitizeDbProjectRow(row: TotalumProjectRecord) {
   };
 }
 
-/** Maps a stored Vercel domain record to the shape the Domains panel reads. */
-function toProjectDomainPayload(domain: DomainView | null) {
+/** Maps a Totalum/Mavly domain record to the shape the Domains panel reads. */
+function toProjectDomainPayload(domain: TotalumDomainView | null) {
   if (!domain) return null;
   const active = domain.active;
   const status = active ? 'active' : 'pending';
   const sslStatus =
-    domain.httpsState === 'verified' || domain.httpsState === 'active'
+    domain.totalumSslStatus === 'active' ||
+    domain.httpsState === 'verified' ||
+    domain.httpsState === 'active'
       ? 'active'
       : 'pending';
   const dnsRecords = domain.dnsInstructions.map((record) => ({
@@ -364,6 +361,8 @@ function toProjectDomainPayload(domain: DomainView | null) {
     status,
     active,
     sslStatus,
+    totalumStatus: domain.totalumStatus,
+    totalumSslStatus: domain.totalumSslStatus,
     verificationState: domain.verificationState,
     certificateStatus: domain.certificateState,
     httpsStatus: domain.httpsState,
@@ -378,11 +377,11 @@ function toProjectDomainPayload(domain: DomainView | null) {
         hostname: domain.hostname,
         role: domain.isPrimary ? 'canonical' : 'alias',
         status,
-        sslStatus: status,
+        sslStatus,
         dnsRecordsToAdd: dnsRecords,
         verificationErrors: domain.verified
           ? []
-          : ['DNS verification is still pending.'],
+          : ['DNS and SSL verification is still pending.'],
       },
     ],
   };
@@ -425,23 +424,11 @@ function normalizeTotalumUrl(value: unknown): string | null {
 }
 
 /**
- * Totalum hosts preview/runtime only. A Totalum deployment URL is never the
- * customer's production URL; production URLs come from a Vercel deployment
- * with a verified customer domain.
+ * Production URLs come exclusively from Totalum hosting (either Totalum's
+ * assigned live hostname or an attached custom/Mavly domain routed to Totalum).
  */
-function isTotalumHostedUrl(value: string): boolean {
-  try {
-    const host = new URL(value).hostname.toLowerCase();
-    return host === 'totalum-project.com' || host.endsWith('.totalum-project.com');
-  } catch {
-    return true;
-  }
-}
-
 function sanitizeCustomerProductionUrl(value: unknown): string | null {
-  const url = normalizeTotalumUrl(value);
-  if (!url || isTotalumHostedUrl(url)) return null;
-  return url;
+  return normalizeTotalumUrl(value);
 }
 
 /**
@@ -686,9 +673,11 @@ function normalizeRemoteProjectSnapshot(
       ),
     });
   }
-  // Only the persisted Vercel-confirmed URL can be a customer production URL.
-  // Totalum's `productionProjectUrl` is preview/runtime hosting and is ignored.
-  const productionUrl = sanitizeCustomerProductionUrl(dbRow.production_url);
+  // Prefer the confirmed custom/Mavly subdomain URL stored on Mavly when
+  // present; otherwise use Totalum's authoritative productionProjectUrl.
+  const storedProd = sanitizeCustomerProductionUrl(dbRow.production_url);
+  const remoteProd = sanitizeCustomerProductionUrl(r.productionProjectUrl);
+  const productionUrl = storedProd ?? remoteProd;
 
   const agentStatus =
     asString(r.agentProcessStatus) ??
@@ -767,7 +756,10 @@ function buildProjectDbPatch(
 
   const patch: ProjectDbPatch = {};
   if (previewUrl) patch.preview_url = previewUrl;
-  // Never overwrite the Vercel-owned production_url with Totalum's runtime URL.
+  const remoteProd = sanitizeCustomerProductionUrl(r.productionProjectUrl);
+  if (remoteProd && !previous.production_url) {
+    patch.production_url = remoteProd;
+  }
   if (agentStatus) patch.agent_status = agentStatus;
   if (deploymentStatus) patch.deployment_status = deploymentStatus;
   if (agentStatus === 'done' && errorMessage === null) {
@@ -787,38 +779,36 @@ export function createTotalumRouter(config: ServerConfig): Router {
   const creditEngine = getCreditEngine(config);
 
   /**
-   * Builds the Vercel deployment service for the authenticated request. The
-   * repository uses the same owner-scoped Supabase client as every other
-   * project read, and the Vercel token never leaves the server.
+   * Builds the Totalum hosting service for the authenticated request.
+   * Uses the server's `service_role` Supabase admin client for deployment and
+   * domain tables (which intentionally revoke writes from `authenticated` JWTs),
+   * falling back safely when running local test fixtures without a service key.
    */
-  const buildVercelService = (req: AuthedRequest): VercelDeploymentService => {
-    const client = req.supabaseAdmin!;
-    const vercel = new VercelClient(config.vercel);
-    const repo = new VercelRepository(client);
-    return new VercelDeploymentService({
-      config: config.vercel,
-      vercel,
+  const resolveHostingClient = (req: AuthedRequest): SupabaseClient | null =>
+    getSupabaseAdminClient(config).client ?? req.supabaseAdmin ?? null;
+
+  const buildTotalumHostingService = (
+    req: AuthedRequest
+  ): TotalumHostingService => {
+    const repo = new TotalumHostingRepository(resolveHostingClient(req));
+    return new TotalumHostingService({
+      config,
       repo,
       dnsAutomation: config.cloudflare.enabled
         ? createCloudflareDnsAutomation({
-            config: config.cloudflare,
+            cloudflareConfig: config.cloudflare,
+            serverConfig: config,
             repo,
-            vercel,
           })
         : undefined,
-      loadSource: (totalumProjectId) =>
-        loadTotalumSource(
-          createTotalumSourceAdapter(config, totalumProjectId),
-          {
-            concurrency: config.vercel.maxConcurrentUploads,
-            maxFileSizeBytes: config.vercel.maxFileSizeBytes,
-          }
-        ),
     });
   };
 
-  const sendVercelFailure = (res: Response, failure: ServiceFailure): void => {
-    console.error('[vercel] deployment operation failed:', {
+  const sendHostingFailure = (
+    res: Response,
+    failure: HostingServiceFailure
+  ): void => {
+    console.error('[totalum-hosting] operation failed:', {
       code: failure.code,
       status: failure.status,
     });
@@ -3091,12 +3081,7 @@ export function createTotalumRouter(config: ServerConfig): Router {
     }
   );
 
-  // Publish the owned project to production through Vercel.
-  //
-  // Totalum still generates the website; this route no longer calls Totalum's
-  // production deploy endpoint and no longer triggers a Totalum deployment
-  // charge. The existing URL and request shape are preserved so the Workspace
-  // does not need a rewrite.
+  // Publish the owned project directly to Totalum production hosting.
   router.post(
     '/projects/:projectId/deployments/deploy',
     requireOwnedProject,
@@ -3111,18 +3096,18 @@ export function createTotalumRouter(config: ServerConfig): Router {
           typeof body.operationId === 'string' && body.operationId.trim()
             ? body.operationId.trim().slice(0, 120)
             : randomUUID();
+        const confirmDestructiveMigrations =
+          body.confirmDestructiveMigrations === true;
 
-        const result = await buildVercelService(req).publish({
+        const result = await buildTotalumHostingService(req).publish({
           userId: user.id,
           mavlyProjectId: row.project_id,
-          totalumProjectId: row.project_id,
-          label: row.label,
           operationId,
-          attachSubdomain: true,
+          confirmDestructiveMigrations,
         });
 
         if (!result.ok) {
-          sendVercelFailure(res, result);
+          sendHostingFailure(res, result);
           return;
         }
 
@@ -3143,7 +3128,7 @@ export function createTotalumRouter(config: ServerConfig): Router {
         if (sendProjectWriteFailure(res, err, 'deployment start save failed')) {
           return;
         }
-        console.error('[vercel] publish failed:', {
+        console.error('[totalum-hosting] publish failed:', {
           error: err instanceof Error ? err.message : String(err),
         });
         sendError(
@@ -3156,21 +3141,22 @@ export function createTotalumRouter(config: ServerConfig): Router {
     }
   );
 
-  // Poll the authoritative Vercel deployment status. Nothing is reported as
-  // published until Vercel reports the deployment READY.
+  // Poll Totalum's authoritative deployment status.
   router.get(
     '/projects/:projectId/deployments/status',
     requireOwnedProject,
     async (req: AuthedRequest, res) => {
       try {
         const user = req.verifiedUser!;
-        const projectId = req.ownedProject!.project_id;
-        const result = await buildVercelService(req).refreshStatus({
+        const row = req.ownedProject!;
+        const result = await buildTotalumHostingService(req).refreshStatus({
           userId: user.id,
-          mavlyProjectId: projectId,
+          mavlyProjectId: row.project_id,
+          storedProductionUrl: row.production_url,
+          storedDeploymentStatus: row.deployment_status,
         });
         if (!result.ok) {
-          sendVercelFailure(res, result);
+          sendHostingFailure(res, result);
           return;
         }
 
@@ -3187,8 +3173,6 @@ export function createTotalumRouter(config: ServerConfig): Router {
             errorDetails: result.errorMessage
               ? { message: result.errorMessage, ...(result.errorDetails ?? {}) }
               : null,
-            canRollback: result.canRollback,
-            lastSuccessfulDeploymentId: result.lastSuccessfulDeploymentId,
             readyAt: result.readyAt,
           },
         });
@@ -3196,7 +3180,7 @@ export function createTotalumRouter(config: ServerConfig): Router {
         if (sendProjectWriteFailure(res, err, 'deployment status save failed')) {
           return;
         }
-        console.error('[vercel] deployment status failed:', {
+        console.error('[totalum-hosting] deployment status failed:', {
           error: err instanceof Error ? err.message : String(err),
         });
         sendError(
@@ -3209,38 +3193,22 @@ export function createTotalumRouter(config: ServerConfig): Router {
     }
   );
 
-  // Deployment history stays available after later failures.
+  // Deployment history persisted for Totalum hosting.
   router.get(
     '/projects/:projectId/deployments',
     requireOwnedProject,
     async (req: AuthedRequest, res) => {
       try {
-        const repo = new VercelRepository(req.supabaseAdmin!);
-        const rows = await repo.listRecentDeployments(
-          req.ownedProject!.project_id,
-          20
-        );
+        const deployments = await buildTotalumHostingService(req).listDeployments({
+          userId: req.verifiedUser!.id,
+          mavlyProjectId: req.ownedProject!.project_id,
+        });
         res.json({
           errors: null,
-          data: {
-            deployments: rows.map((row) => ({
-              id: row.id,
-              operationId: row.operation_id,
-              state: row.state,
-              step: row.step,
-              deploymentId: row.vercel_deployment_id,
-              deploymentUrl: row.vercel_deployment_url,
-              framework: row.framework,
-              sourceSnapshotHash: row.source_snapshot_hash,
-              errorMessage: row.error_message,
-              isCurrentProduction: row.is_current_production,
-              createdAt: row.created_at,
-              readyAt: row.ready_at,
-            })),
-          },
+          data: { deployments },
         });
       } catch (err) {
-        console.error('[vercel] deployment history failed:', {
+        console.error('[totalum-hosting] deployment history failed:', {
           error: err instanceof Error ? err.message : String(err),
         });
         sendError(
@@ -3249,48 +3217,6 @@ export function createTotalumRouter(config: ServerConfig): Router {
           'DEPLOY_HISTORY_FAILED',
           'Unable to load deployment history.'
         );
-      }
-    }
-  );
-
-  router.post(
-    '/projects/:projectId/deployments/:vercelDeploymentId/rollback',
-    requireOwnedProject,
-    requireEntitlement('website.publish'),
-    requireMutationAllowance,
-    async (req: AuthedRequest, res) => {
-      try {
-        const vercelDeploymentId =
-          typeof req.params.vercelDeploymentId === 'string'
-            ? req.params.vercelDeploymentId.trim()
-            : '';
-        if (!/^[A-Za-z0-9_-]{4,120}$/.test(vercelDeploymentId)) {
-          sendError(res, 400, 'INVALID_DEPLOYMENT_ID', 'Invalid deployment id.');
-          return;
-        }
-        const result = await buildVercelService(req).rollback({
-          userId: req.verifiedUser!.id,
-          mavlyProjectId: req.ownedProject!.project_id,
-          vercelDeploymentId,
-        });
-        if (!result.ok) {
-          sendVercelFailure(res, result);
-          return;
-        }
-        res.json({
-          errors: null,
-          data: {
-            status: result.status,
-            step: result.step,
-            deploymentId: result.deploymentId,
-            productionProjectUrl: result.productionUrl,
-          },
-        });
-      } catch (err) {
-        console.error('[vercel] rollback failed:', {
-          error: err instanceof Error ? err.message : String(err),
-        });
-        sendError(res, 500, 'ROLLBACK_FAILED', 'Unable to roll back the deployment.');
       }
     }
   );
@@ -3538,8 +3464,7 @@ export function createTotalumRouter(config: ServerConfig): Router {
     }
   );
 
-  // Domains are now served by Vercel. The legacy `/domain` shape is kept so
-  // the Domains panel keeps working without a UI rewrite.
+  // Custom domains and Mavly subdomains are served through Totalum hosting.
   router.get(
     '/projects/:projectId/domain',
     requireOwnedProject,
@@ -3548,24 +3473,19 @@ export function createTotalumRouter(config: ServerConfig): Router {
       try {
         const user = req.verifiedUser!;
         const projectId = req.ownedProject!.project_id;
-        const service = buildVercelService(req);
-        const listed = await service.listProjectDomains({
+        const domains = await buildTotalumHostingService(req).listProjectDomains({
           userId: user.id,
           mavlyProjectId: projectId,
         });
-        if (!listed.ok) {
-          sendVercelFailure(res, listed);
-          return;
-        }
         const primary =
-          listed.domains.find((domain) => domain.isPrimary && domain.verified) ??
-          listed.domains.find((domain) => domain.verified) ??
-          listed.domains.find((domain) => domain.isPrimary) ??
-          listed.domains[0] ??
+          domains.find((domain) => domain.isPrimary && domain.verified) ??
+          domains.find((domain) => domain.verified) ??
+          domains.find((domain) => domain.isPrimary) ??
+          domains[0] ??
           null;
         res.json({ errors: null, data: toProjectDomainPayload(primary) });
       } catch (err) {
-        console.error('[vercel] domain read failed:', {
+        console.error('[totalum-hosting] domain read failed:', {
           error: err instanceof Error ? err.message : String(err),
         });
         sendError(res, 500, 'DOMAIN_READ_FAILED', 'Unable to load the domain status.');
@@ -3583,30 +3503,25 @@ export function createTotalumRouter(config: ServerConfig): Router {
         return;
       }
 
-      const result = await buildVercelService(req).attachCustomDomain({
+      const result = await buildTotalumHostingService(req).attachCustomDomain({
         userId: req.verifiedUser!.id,
         mavlyProjectId: req.ownedProject!.project_id,
         hostname,
       });
       if (!result.ok) {
-        const status =
-          result.code === 'HOSTNAME_TAKEN'
-            ? 409
-            : result.code === 'PROJECT_NOT_PUBLISHED'
-              ? 409
-              : result.code === 'CUSTOMER_DEPLOYMENTS_DISABLED' ||
-                  result.code === 'VERCEL_UNCONFIGURED'
-                ? 503
-                : 400;
-        sendError(res, status, result.code, result.message);
+        sendHostingFailure(res, result);
         return;
       }
       res.json({
         errors: null,
-        data: { ...toProjectDomainPayload(result.domain), domain: result.domain },
+        data: {
+          ...toProjectDomainPayload(result.domain),
+          domain: result.domain,
+          warnings: result.warnings,
+        },
       });
     } catch (err) {
-      console.error('[vercel] domain attach failed:', {
+      console.error('[totalum-hosting] domain attach failed:', {
         error: err instanceof Error ? err.message : String(err),
       });
       sendError(res, 500, 'DOMAIN_ATTACH_FAILED', 'Unable to connect the domain.');
@@ -3629,20 +3544,22 @@ export function createTotalumRouter(config: ServerConfig): Router {
     attachCustomDomainHandler
   );
 
-  // Hosting overview and all domains for the project, including real Vercel
-  // verification, DNS and SSL state. Token values are never included.
+  // Totalum hosting overview and attached domain status (one domain per project).
   router.get(
     '/projects/:projectId/domains',
     requireOwnedProject,
     requireEntitlement('website.publish'),
     async (req: AuthedRequest, res) => {
       try {
-        const result = await buildVercelService(req).getDomainsOverview({
+        const row = req.ownedProject!;
+        const result = await buildTotalumHostingService(req).getDomainsOverview({
           userId: req.verifiedUser!.id,
-          mavlyProjectId: req.ownedProject!.project_id,
+          mavlyProjectId: row.project_id,
+          storedProductionUrl: row.production_url,
+          storedDeploymentStatus: row.deployment_status,
         });
         if (!result.ok) {
-          sendVercelFailure(res, result);
+          sendHostingFailure(res, result);
           return;
         }
         res.json({
@@ -3653,7 +3570,7 @@ export function createTotalumRouter(config: ServerConfig): Router {
           },
         });
       } catch (err) {
-        console.error('[vercel] domain list failed:', {
+        console.error('[totalum-hosting] domain list failed:', {
           error: err instanceof Error ? err.message : String(err),
         });
         sendError(res, 500, 'DOMAIN_LIST_FAILED', 'Unable to load the domains.');
@@ -3661,7 +3578,7 @@ export function createTotalumRouter(config: ServerConfig): Router {
     }
   );
 
-  // Attach the stable Mavly subdomain for this website.
+  // Attach the stable Mavly subdomain through Totalum + Cloudflare DNS.
   router.post(
     '/projects/:projectId/domains/subdomain',
     requireOwnedProject,
@@ -3669,41 +3586,24 @@ export function createTotalumRouter(config: ServerConfig): Router {
     requireMutationAllowance,
     async (req: AuthedRequest, res) => {
       try {
-        const user = req.verifiedUser!;
-        const projectId = req.ownedProject!.project_id;
-        const repo = new VercelRepository(req.supabaseAdmin!);
-        const mapping = await repo.findProjectMapping(projectId, user.id);
-        if (!mapping) {
-          sendError(
-            res,
-            409,
-            'PROJECT_NOT_PUBLISHED',
-            'Publish the website before you add its subdomain.'
-          );
-          return;
-        }
-        const result = await buildVercelService(req).attachMavlySubdomain({
-          userId: user.id,
-          mavlyProjectId: projectId,
-          mapping,
+        const result = await buildTotalumHostingService(req).attachMavlySubdomain({
+          userId: req.verifiedUser!.id,
+          mavlyProjectId: req.ownedProject!.project_id,
         });
         if (!result.ok) {
-          const status =
-            result.code === 'HOSTNAME_TAKEN'
-              ? 409
-              : result.code === 'CUSTOMER_DEPLOYMENTS_DISABLED' ||
-                  result.code === 'VERCEL_UNCONFIGURED'
-                ? 503
-                : 400;
-          sendError(res, status, result.code, result.message);
+          sendHostingFailure(res, result);
           return;
         }
         res.json({
           errors: null,
-          data: { ...toProjectDomainPayload(result.domain), domain: result.domain },
+          data: {
+            ...toProjectDomainPayload(result.domain),
+            domain: result.domain,
+            warnings: result.warnings,
+          },
         });
       } catch (err) {
-        console.error('[vercel] subdomain attach failed:', {
+        console.error('[totalum-hosting] subdomain attach failed:', {
           error: err instanceof Error ? err.message : String(err),
         });
         sendError(res, 500, 'DOMAIN_ATTACH_FAILED', 'Unable to connect the subdomain.');
@@ -3726,18 +3626,24 @@ export function createTotalumRouter(config: ServerConfig): Router {
           sendError(res, 400, 'INVALID_DOMAIN', 'A domain name is required.');
           return;
         }
-        const result = await buildVercelService(req).refreshDomain({
+        const result = await buildTotalumHostingService(req).refreshDomain({
           userId: req.verifiedUser!.id,
           mavlyProjectId: req.ownedProject!.project_id,
           hostname,
         });
         if (!result.ok) {
-          sendVercelFailure(res, result);
+          sendHostingFailure(res, result);
           return;
         }
-        res.json({ errors: null, data: toProjectDomainPayload(result.domain) });
+        res.json({
+          errors: null,
+          data: {
+            ...toProjectDomainPayload(result.domain),
+            domain: result.domain,
+          },
+        });
       } catch (err) {
-        console.error('[vercel] domain verify failed:', {
+        console.error('[totalum-hosting] domain verify failed:', {
           error: err instanceof Error ? err.message : String(err),
         });
         sendError(res, 500, 'DOMAIN_VERIFY_FAILED', 'Unable to verify the domain.');
@@ -3756,18 +3662,18 @@ export function createTotalumRouter(config: ServerConfig): Router {
           typeof req.params.hostname === 'string'
             ? req.params.hostname.trim().toLowerCase()
             : '';
-        const result = await buildVercelService(req).removeDomain({
+        const result = await buildTotalumHostingService(req).removeDomain({
           userId: req.verifiedUser!.id,
           mavlyProjectId: req.ownedProject!.project_id,
           hostname,
         });
         if (!result.ok) {
-          sendVercelFailure(res, result);
+          sendHostingFailure(res, result);
           return;
         }
         res.json({ errors: null, data: { removed: true } });
       } catch (err) {
-        console.error('[vercel] domain remove failed:', {
+        console.error('[totalum-hosting] domain remove failed:', {
           error: err instanceof Error ? err.message : String(err),
         });
         sendError(res, 500, 'DOMAIN_REMOVE_FAILED', 'Unable to remove the domain.');

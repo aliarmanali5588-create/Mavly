@@ -1,14 +1,18 @@
-import type {
-  VercelDomainRecord,
-  VercelProjectMapping,
-} from '../vercel/vercelRepository.ts';
+import type { TotalumDomainRecord } from '../totalumHosting/totalumHostingRepository.ts';
 
 /**
- * Contract between the Vercel deployment service and DNS automation.
- * The Vercel service depends on this shape, not on Cloudflare details.
+ * Contract between Totalum hosting orchestration and Cloudflare DNS automation.
+ * Decoupled from any legacy hosting provider.
  */
 
 export type DnsAutomationStatus = 'active' | 'pending' | 'conflict' | 'failed';
+
+export interface DnsTargetRecordInput {
+  type: string;
+  name: string;
+  value: string;
+  purpose?: string;
+}
 
 export interface DnsAutomationDomainResult {
   status: DnsAutomationStatus;
@@ -37,19 +41,13 @@ export interface DnsAutomation {
   provisionDomain(params: {
     userId: string;
     mavlyProjectId: string;
-    mapping: VercelProjectMapping;
-    domain: VercelDomainRecord;
+    domain: TotalumDomainRecord;
+    dnsInstructions?: DnsTargetRecordInput[];
     maxWaitMs?: number;
   }): Promise<DnsAutomationDomainResult>;
-  finalizeProject(params: {
-    userId: string;
-    mavlyProjectId: string;
-    mapping: VercelProjectMapping;
-    maxWaitMs?: number;
-  }): Promise<{ ok: boolean; results: DnsAutomationDomainResult[] }>;
   removeDomain(params: {
     userId: string;
     mavlyProjectId: string;
-    domain: VercelDomainRecord;
+    domain: TotalumDomainRecord;
   }): Promise<{ ok: true } | { ok: false; code: string; message: string }>;
 }

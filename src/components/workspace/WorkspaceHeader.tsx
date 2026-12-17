@@ -64,7 +64,12 @@ function resolvePublishUiState(
   ) {
     return 'failed';
   }
-  if (status === 'published' || status === 'deployment_ready') {
+  if (
+    status === 'published' ||
+    status === 'deployment_ready' ||
+    status === 'ready' ||
+    status === 'success'
+  ) {
     return productionUrl ? 'published' : 'domain_pending';
   }
   if (status === 'building' || status === 'build') return 'building';
@@ -72,7 +77,6 @@ function resolvePublishUiState(
     deployState?.isDeploying ||
     status === 'queued' ||
     status === 'preparing_files' ||
-    status === 'creating_vercel_project' ||
     status === 'uploading_files' ||
     status === 'creating_deployment' ||
     status === 'domain_verifying' ||
@@ -96,8 +100,6 @@ export interface WorkspaceDeployState {
   errorMessage: string | null;
   deploymentUrl?: string | null;
   productionUrl?: string | null;
-  canRollback?: boolean;
-  lastSuccessfulDeploymentId?: string | null;
 }
 
 export interface WorkspaceHeaderProps {
@@ -125,7 +127,6 @@ export interface WorkspaceHeaderProps {
   deployState?: WorkspaceDeployState;
   onTriggerDeploy?: (confirmDestructive?: boolean) => void;
   onRefreshDeployStatus?: () => void;
-  onRollbackDeploy?: () => void;
 }
 
 export const WorkspaceHeader: React.FC<WorkspaceHeaderProps> = ({
@@ -147,7 +148,6 @@ export const WorkspaceHeader: React.FC<WorkspaceHeaderProps> = ({
   deployState,
   onTriggerDeploy,
   onRefreshDeployStatus,
-  onRollbackDeploy,
 }) => {
   const shouldReduceMotion = useReducedMotion();
   const { theme, toggleTheme } = useTheme();
@@ -180,11 +180,7 @@ export const WorkspaceHeader: React.FC<WorkspaceHeaderProps> = ({
   const productionCopyTimerRef = useRef<number | null>(null);
   const reloadTimerRef = useRef<number | null>(null);
 
-  // Never show a Totalum runtime URL as the customer production URL.
-  const safeProductionUrl =
-    productionUrl && !/totalum-project\.com/i.test(productionUrl)
-      ? productionUrl
-      : null;
+  const safeProductionUrl = productionUrl ?? null;
   const publishUiState = resolvePublishUiState(deployState, safeProductionUrl);
   const publishBusy =
     publishUiState === 'building' || publishUiState === 'deploying';
@@ -196,7 +192,7 @@ export const WorkspaceHeader: React.FC<WorkspaceHeaderProps> = ({
       : publishUiState === 'building'
         ? 'Building'
         : publishUiState === 'deploying'
-          ? 'Deploying to Vercel'
+          ? 'Publishing Website'
           : publishUiState === 'domain_pending'
             ? 'Deployment Ready'
             : publishUiState === 'published'
@@ -911,7 +907,7 @@ export const WorkspaceHeader: React.FC<WorkspaceHeaderProps> = ({
                       <p className="mt-3 text-[12.5px] leading-[1.55] text-[var(--color-text-secondary)]">
                         {publishUiState === 'not_published'
                           ? 'Your website is currently available in preview. Publish it to make it publicly accessible.'
-                          : 'Build and deploy your latest generated website to Vercel, then publish it on your production address.'}
+                          : 'Build and deploy your latest generated website and database migrations to your live production environment.'}
                       </p>
 
                       {deployState && (
@@ -938,12 +934,12 @@ export const WorkspaceHeader: React.FC<WorkspaceHeaderProps> = ({
                           </p>
                           {publishUiState === 'building' && (
                             <p className="mt-1 text-[11.5px] text-[var(--color-text-muted)]">
-                              Building your latest website on Vercel.
+                              Building your latest website on Totalum.
                             </p>
                           )}
                           {publishUiState === 'deploying' && (
                             <p className="mt-1 text-[11.5px] text-[var(--color-text-muted)]">
-                              Uploading files and starting the Vercel deployment.
+                              Applying migrations and publishing your live runtime.
                             </p>
                           )}
                           {publishUiState === 'domain_pending' && (
@@ -952,7 +948,7 @@ export const WorkspaceHeader: React.FC<WorkspaceHeaderProps> = ({
                                 Domain Configuration Pending
                               </p>
                               <p className="mt-1 text-[11.5px] text-[var(--color-text-muted)]">
-                                DNS and SSL verification is still pending. The production URL appears after verification.
+                                DNS and SSL verification is still pending. Check Domains to complete setup.
                               </p>
                             </>
                           )}
@@ -999,7 +995,7 @@ export const WorkspaceHeader: React.FC<WorkspaceHeaderProps> = ({
                         deployState.deploymentUrl !== shownProductionUrl && (
                           <div className="mt-2 rounded-xl border border-[var(--color-divider)] bg-[var(--color-surface-subtle)] px-3 py-2 text-[12px]">
                             <span className="block text-[10.5px] font-medium uppercase tracking-[0.05em] text-[var(--color-text-muted)]">
-                              Vercel deployment
+                              Totalum live URL
                             </span>
                             <a
                               href={deployState.deploymentUrl}
@@ -1069,16 +1065,6 @@ export const WorkspaceHeader: React.FC<WorkspaceHeaderProps> = ({
                         >
                           Open Domains →
                         </button>
-                        {deployState?.canRollback && onRollbackDeploy && (
-                          <button
-                            type="button"
-                            disabled={Boolean(deployState?.isDeploying)}
-                            onClick={onRollbackDeploy}
-                            className="mr-2 cursor-pointer text-[12px] font-medium text-[var(--color-text-muted)] transition-colors hover:text-[var(--color-text-primary)] disabled:cursor-not-allowed disabled:opacity-50"
-                          >
-                            Restore previous
-                          </button>
-                        )}
                         <MavlyButton
                           type="button"
                           variant="primary"

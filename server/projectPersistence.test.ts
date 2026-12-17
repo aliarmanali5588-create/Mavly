@@ -11,8 +11,6 @@ import {
 import { resolveCreditEngineSettings } from '../server/credits/config.ts';
 import { resolveCreditEngineV2Settings } from '../server/credits/v2/config.ts';
 import { resolveReferralConfig } from '../server/referrals/config.ts';
-import { resolveVercelConfig } from '../server/vercel/config.ts';
-import { resolveGitHubConfig } from '../server/github/config.ts';
 import { resolveCloudflareConfig } from '../server/cloudflare/config.ts';
 
 /**
@@ -216,8 +214,6 @@ async function withServer(
     supabaseAnonKey: 'test-anon-key',
     supabaseServiceRoleKey: '',
     supabaseAuthHookSecret: '',
-    vercel: resolveVercelConfig({}),
-    github: resolveGitHubConfig({}),
     cloudflare: resolveCloudflareConfig({}),
     dodo: {
       apiKey: '',

@@ -9,8 +9,6 @@ import { DodoClient } from '../server/payments/dodoClient.ts';
 import { BillingService, type BillingCreditEngine } from '../server/payments/billingService.ts';
 import { resolveCreditEngineSettings } from '../server/credits/config.ts';
 import { resolveCreditEngineV2Settings } from '../server/credits/v2/config.ts';
-import { resolveVercelConfig } from '../server/vercel/config.ts';
-import { resolveGitHubConfig } from '../server/github/config.ts';
 import { resolveCloudflareConfig } from '../server/cloudflare/config.ts';
 import { resolveReferralConfig } from '../server/referrals/config.ts';
 
@@ -334,8 +332,6 @@ function makeConfig(): ServerConfig {
     supabaseServiceRoleKey: '',
     supabaseAuthHookSecret: '',
     dodo: resolveDodoConfig(false),
-    vercel: resolveVercelConfig({}),
-    github: resolveGitHubConfig({}),
     cloudflare: resolveCloudflareConfig({}),
     credits: resolveCreditEngineSettings({
       CREDIT_ENGINE_ENABLED: 'true',
