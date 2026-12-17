@@ -8,6 +8,7 @@ import { resolveDodoConfig, type ServerConfig } from '../server/config.ts';
 import { DodoClient } from '../server/payments/dodoClient.ts';
 import { BillingService, type BillingCreditEngine } from '../server/payments/billingService.ts';
 import { resolveCreditEngineSettings } from '../server/credits/config.ts';
+import { resolveCreditEngineV2Settings } from '../server/credits/v2/config.ts';
 import { resolveVercelConfig } from '../server/vercel/config.ts';
 import { resolveGitHubConfig } from '../server/github/config.ts';
 import { resolveCloudflareConfig } from '../server/cloudflare/config.ts';
@@ -342,6 +343,7 @@ function makeConfig(): ServerConfig {
       MAVLY_CREDITS_PER_TOTALUM_CREDIT: '1',
       GENERATION_UPSTREAM_FLOOR_TOTALUM_CREDITS: '1',
     } as unknown as NodeJS.ProcessEnv),
+    creditsV2: resolveCreditEngineV2Settings({} as NodeJS.ProcessEnv),
     referrals: resolveReferralConfig(false),
   };
 }

@@ -9,6 +9,7 @@ import {
   type ServerConfig,
 } from '../server/config.ts';
 import { resolveCreditEngineSettings } from '../server/credits/config.ts';
+import { resolveCreditEngineV2Settings } from '../server/credits/v2/config.ts';
 import { resolveReferralConfig } from '../server/referrals/config.ts';
 import { resolveVercelConfig } from '../server/vercel/config.ts';
 import { resolveGitHubConfig } from '../server/github/config.ts';
@@ -237,6 +238,7 @@ async function withServer(
       cancelUrl: 'http://localhost:3000/dashboard/pricing?payment=cancelled',
     },
     credits: resolveCreditEngineSettings({} as NodeJS.ProcessEnv),
+    creditsV2: resolveCreditEngineV2Settings({} as NodeJS.ProcessEnv),
     referrals: resolveReferralConfig(false),
   };
 

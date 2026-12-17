@@ -6,6 +6,7 @@ import { resolveVercelConfig } from '../server/vercel/config.ts';
 import { resolveGitHubConfig } from '../server/github/config.ts';
 import { resolveCloudflareConfig } from '../server/cloudflare/config.ts';
 import { resolveCreditEngineSettings } from '../server/credits/config.ts';
+import { resolveCreditEngineV2Settings } from '../server/credits/v2/config.ts';
 import { resolveReferralConfig } from '../server/referrals/config.ts';
 import { MAVLY_PLANS } from '../server/payments/plans.ts';
 import { resolveEntitlements } from '../server/entitlements/resolver.ts';
@@ -45,6 +46,7 @@ function makeConfig(overrides: Partial<ServerConfig['dodo']> = {}): ServerConfig
       ...overrides,
     },
     credits: resolveCreditEngineSettings({}),
+    creditsV2: resolveCreditEngineV2Settings({} as NodeJS.ProcessEnv),
     referrals: { ...resolveReferralConfig(false), rewardsEnabled: false },
     vercel: resolveVercelConfig({}),
     github: resolveGitHubConfig({}),

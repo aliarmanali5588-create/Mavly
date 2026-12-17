@@ -162,6 +162,7 @@ export interface CostEventRow {
   cost_status: EvaluatedCostEvent['costStatus'];
   billable_to_customer: boolean;
   finalized: boolean;
+  counted?: boolean;
   occurred_at: string;
   config_version: string;
   metadata: Record<string, unknown>;
@@ -479,7 +480,7 @@ export function computeCostIntelligence(input: {
   for (const event of input.costEvents) {
     if (seen.has(event.idempotency_key)) continue;
     seen.add(event.idempotency_key);
-    if (event.bundled || !event.finalized || !event.counted || event.cost_status !== 'actual') {
+    if (event.bundled || !event.finalized || event.counted === false || event.cost_status !== 'actual') {
       continue;
     }
     const cost = asDecimal(event.cost_usd) ?? new Decimal(0);

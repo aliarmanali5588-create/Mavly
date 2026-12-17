@@ -10,6 +10,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
+    "test:architecture-lock": "tsx --test scripts/architecture-lock-check.ts",
     "test:ip-device-removal": "tsx --test scripts/ip-device-security-removal.test.ts",
     "test:project-persistence": "tsx --test server/projectPersistence.test.ts",
     "test:workspace-entitlements": "tsx --test scripts/workspace-entitlements.test.ts",

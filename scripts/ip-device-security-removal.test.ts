@@ -7,6 +7,7 @@ import { resolveVercelConfig } from '../server/vercel/config.ts';
 import { resolveGitHubConfig } from '../server/github/config.ts';
 import { resolveCloudflareConfig } from '../server/cloudflare/config.ts';
 import { resolveCreditEngineSettings } from '../server/credits/config.ts';
+import { resolveCreditEngineV2Settings } from '../server/credits/v2/config.ts';
 import { resolveReferralConfig } from '../server/referrals/config.ts';
 import { verifyStandardWebhookSignature } from '../server/webhookSignature.ts';
 
@@ -88,6 +89,7 @@ function baseConfig(overrides: Partial<ServerConfig> = {}): ServerConfig {
       cancelUrl: 'http://localhost:3000/dashboard/pricing?payment=cancelled',
     },
     credits: resolveCreditEngineSettings({} as NodeJS.ProcessEnv),
+    creditsV2: resolveCreditEngineV2Settings({} as NodeJS.ProcessEnv),
     referrals: resolveReferralConfig(false),
     ...overrides,
   };

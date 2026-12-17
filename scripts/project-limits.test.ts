@@ -116,10 +116,10 @@ async function makeDb(): Promise<PGlite> {
 }
 
 async function countOwned(db: PGlite, userId: string): Promise<number> {
-  const rows = await db.query(
+  const rows = await db.query<{ n: number }>(
     `select count(*)::int as n from public.totalum_projects where owner_id = '${userId}'`
   );
-  return rows.rows[0]!.n as number;
+  return rows.rows[0]!.n;
 }
 
 async function rpcEnforce(
@@ -134,7 +134,7 @@ async function rpcEnforce(
     set request.jwt.claim.sub = '${asUserId ?? userId}';
   `);
   try {
-    const result = await db.query(
+    const result = await db.query<{ out: RpcResult }>(
       `select public.enforce_project_limit(
          '${userId}'::uuid,
          ${limit === null ? 'null' : String(limit)},
@@ -145,7 +145,7 @@ async function rpcEnforce(
          }
        ) as out`
     );
-    return result.rows[0]!.out as RpcResult;
+    return result.rows[0]!.out;
   } finally {
     await db.query('reset role');
   }
@@ -157,11 +157,11 @@ async function rpcEnforce(
 
 test('038 seeds starter=10, pro=50, agency=200 project limits', async () => {
   const db = await makeDb();
-  const rows = await db.query(
+  const rows = await db.query<{ plan_key: string; v: number }>(
     `select plan_key, limit_value::int as v from public.plan_entitlement_limits
       where resource = 'projects' order by plan_key`
   );
-  const seeded = new Map(rows.rows.map((r) => [r.plan_key as string, r.v as number]));
+  const seeded = new Map(rows.rows.map((r) => [r.plan_key, r.v]));
   assert.equal(seeded.get('starter'), 10);
   assert.equal(seeded.get('pro'), 50);
   assert.equal(seeded.get('agency'), 200);
@@ -177,7 +177,7 @@ test('038 re-run does not clobber an admin-configured limit', async () => {
   await db.exec(
     fs.readFileSync('supabase/migrations/038_seed_project_limits.sql', 'utf8')
   );
-  const rows = await db.query(
+  const rows = await db.query<{ v: number }>(
     `select limit_value::int as v from public.plan_entitlement_limits
       where plan_key = 'starter' and resource = 'projects'`
   );
@@ -376,14 +376,14 @@ test('rollback removes seeded rows and restores the check-only function', async 
   await db.exec(
     fs.readFileSync('supabase/rollbacks/038_project_limits.rollback.sql', 'utf8')
   );
-  const rows = await db.query(
+  const rows = await db.query<{ n: number }>(
     `select count(*)::int as n from public.plan_entitlement_limits
       where resource = 'projects'`
   );
   assert.equal(rows.rows[0]!.n, 0);
 
   // Exactly one function remains: the check-only two-argument form.
-  const overloads = await db.query(
+  const overloads = await db.query<{ n: number }>(
     `select count(*)::int as n from pg_proc p
       join pg_namespace n on n.oid = p.pronamespace
       where n.nspname = 'public' and p.proname = 'enforce_project_limit'`
@@ -391,10 +391,10 @@ test('rollback removes seeded rows and restores the check-only function', async 
   assert.equal(overloads.rows[0]!.n, 1);
 
   // The check-only function still enforces a passed limit.
-  const out = await db.query(
+  const out = await db.query<{ out: RpcResult }>(
     `select public.enforce_project_limit('${USER_A}'::uuid, 0) as out`
   );
-  const result = out.rows[0]!.out as RpcResult;
+  const result = out.rows[0]!.out;
   assert.equal(result.ok, false);
   assert.equal(result.code, 'LIMIT_REACHED');
 });

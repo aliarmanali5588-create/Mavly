@@ -6,6 +6,7 @@ import { resolveVercelConfig } from '../server/vercel/config.ts';
 import { resolveGitHubConfig } from '../server/github/config.ts';
 import { resolveCloudflareConfig } from '../server/cloudflare/config.ts';
 import { resolveCreditEngineSettings } from '../server/credits/config.ts';
+import { resolveCreditEngineV2Settings } from '../server/credits/v2/config.ts';
 import { resolveReferralConfig } from '../server/referrals/config.ts';
 /**
  * End-to-end billing route tests against a stubbed Dodo API.
@@ -52,6 +53,7 @@ const config: ServerConfig = {
   github: resolveGitHubConfig({}),
   cloudflare: resolveCloudflareConfig({}),
   credits: resolveCreditEngineSettings({} as NodeJS.ProcessEnv),
+  creditsV2: resolveCreditEngineV2Settings({} as NodeJS.ProcessEnv),
   referrals: resolveReferralConfig(false),
 };
 

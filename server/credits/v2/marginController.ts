@@ -20,7 +20,8 @@ import {
  */
 
 export interface MarginControllerConfig extends MarginConfig {
-  configVersion: string;
+  configVersion?: string;
+  version?: string;
   creditPrecision: number;
 }
 
