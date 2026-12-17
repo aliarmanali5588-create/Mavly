@@ -19,6 +19,10 @@ import {
   type CreditEngineSettings,
 } from './credits/config.ts';
 import {
+  resolveCreditEngineV2Settings,
+  type CreditEngineV2Settings,
+} from './credits/v2/config.ts';
+import {
   resolveReferralConfig,
   type ReferralConfig,
 } from './referrals/config.ts';
@@ -67,6 +71,9 @@ export interface ServerConfig {
 
   /** Credit engine settings and safety gates. Server-side only. */
   credits: CreditEngineSettings;
+
+  /** Internal actual-cost Credit Engine V2 settings. Server-side only. */
+  creditsV2: CreditEngineV2Settings;
 
   /** Referral attribution and reward settings. Server-side only. */
   referrals: ReferralConfig;
@@ -248,6 +255,7 @@ export function assertServerConfig(): ServerConfig {
 
   const dodo = resolveDodoConfig(isProd);
   const credits = resolveCreditEngineSettings(process.env);
+  const creditsV2 = resolveCreditEngineV2Settings(process.env);
   const referrals = resolveReferralConfig(isProd);
   const vercel = resolveVercelConfig(process.env);
   const github = resolveGitHubConfig(process.env);
@@ -302,6 +310,9 @@ export function assertServerConfig(): ServerConfig {
   for (const error of credits.errors) {
     console.error(`[mavly-server] CREDIT ENGINE CONFIG: ${error}`);
   }
+  for (const error of creditsV2.errors) {
+    console.error(`[mavly-server] CREDIT ENGINE V2 CONFIG: ${error}`);
+  }
   if (credits.enabled && !credits.active) {
     console.error(
       '[mavly-server] CREDIT ENGINE: enabled but NOT active. No credit deduction will run until the configuration is fixed and approved.'
@@ -330,6 +341,7 @@ export function assertServerConfig(): ServerConfig {
     supabaseAuthHookSecret,
     dodo,
     credits,
+    creditsV2,
     referrals,
     vercel,
     github,

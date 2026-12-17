@@ -1710,6 +1710,8 @@ export function createTotalumRouter(config: ServerConfig): Router {
         projectId: launchProjectId,
         totalumProjectId: launchProjectId,
         operationId: launchOperationId,
+        taskPrompt: prompt,
+        isNewProject: true,
       });
       if (!billing.ok) {
         sendError(
@@ -1812,6 +1814,7 @@ export function createTotalumRouter(config: ServerConfig): Router {
               totalumRes.error?.errorMessage ??
               'Project launch failed before execution',
             definitive: rejectedBeforeStart,
+            config,
           });
         }
         forwardTotalumFailure(res, totalumRes);
@@ -2476,6 +2479,8 @@ export function createTotalumRouter(config: ServerConfig): Router {
           projectId,
           totalumProjectId: projectId,
           operationId,
+          taskPrompt: effectivePrompt,
+          isNewProject: false,
         });
         if (!billing.ok) {
           sendError(
@@ -2565,6 +2570,7 @@ export function createTotalumRouter(config: ServerConfig): Router {
                 operation: generationOperation,
                 reason,
                 definitive: rejectedBeforeStart,
+                config,
               });
             }
           }

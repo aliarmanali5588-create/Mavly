@@ -9,6 +9,12 @@ import {
   releaseUpstreamReservation,
 } from './upstreamBudget.ts';
 import { isTerminalAgentState } from '../agentBridge.ts';
+import { getCreditEngineV2Settings } from './v2/config.ts';
+import {
+  prepareGenerationV2,
+  recordFailedGenerationV2,
+  recordPreflightTaskCost,
+} from './v2/settlementService.ts';
 
 /**
  * Orchestrates the paid-generation lifecycle around the immutable credit
@@ -50,6 +56,10 @@ export interface BeginGenerationInput {
   projectId: string;
   totalumProjectId: string;
   operationId: string;
+  /** Optional task prompt used only for V2 preflight classification. */
+  taskPrompt?: string | null;
+  /** True when this is the first launch for a new project. */
+  isNewProject?: boolean;
   /** Skip the short-lived /account cache and re-read the live balance. */
   forcePreflight?: boolean;
 }
@@ -135,12 +145,41 @@ export async function beginGenerationBilling(
     };
   }
 
+  // Credit Engine V2 preflight: classify the task and use a conservative
+  // budget estimate (historical category max or the configured reservation).
+  let reservationCredits = settings.reservationCredits;
+  let v2Prepared = false;
+  const v2Settings = getCreditEngineV2Settings(config);
+  if (v2Settings.enabled || v2Settings.shadowMode) {
+    try {
+      const prep = await prepareGenerationV2({
+        config,
+        admin: engine.serviceClient(),
+        userId: input.userId,
+        projectId: input.projectId,
+        totalumProjectId: input.totalumProjectId,
+        operationId: input.operationId,
+        prompt: input.taskPrompt ?? null,
+        isNewProject: input.isNewProject === true,
+        fallbackReservationCredits: settings.reservationCredits,
+      });
+      if (prep) {
+        reservationCredits = prep.estimatedCredits;
+        v2Prepared = v2Settings.enabled;
+      }
+    } catch (err) {
+      console.error('[credits:v2] preflight analysis failed', {
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
   const begin = await engine.beginGenerationOperation({
     userId: input.userId,
     projectId: input.projectId,
     totalumProjectId: input.totalumProjectId,
     operationId: input.operationId,
-    reservedCredits: settings.reservationCredits,
+    reservedCredits: reservationCredits,
     authorizedCredits: settings.generationMaxAuthorizedCredits,
   });
   if (!begin.ok) {
@@ -211,12 +250,34 @@ export async function beginGenerationBilling(
     };
   }
 
+  if (v2Prepared && existing) {
+    try {
+      await recordPreflightTaskCost({
+        config,
+        admin: engine.serviceClient(),
+        operationId: existing.id,
+        clientOperationId: input.operationId,
+        userId: input.userId,
+        projectId: input.projectId,
+        totalumProjectId: input.totalumProjectId,
+        fallbackReservationCredits: settings.reservationCredits,
+        prompt: input.taskPrompt ?? null,
+        isNewProject: input.isNewProject === true,
+      });
+    } catch (err) {
+      console.error('[credits:v2] preflight record failed', {
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
   // 2. Hold the customer's Mavly credits (idempotent by operation id).
   const reserved = await engine.reserveGeneration({
     userId: input.userId,
     projectId: input.projectId,
     totalumProjectId: input.totalumProjectId,
     operationId: input.operationId,
+    amount: reservationCredits,
   });
   if (!reserved.ok) {
     return {
@@ -371,8 +432,28 @@ export async function failGenerationSubmission(input: {
   operation: GenerationOperation;
   reason: string;
   definitive: boolean;
+  config?: ServerConfig;
 }): Promise<void> {
   const { engine, operation } = input;
+  if (input.config) {
+    try {
+      await recordFailedGenerationV2({
+        config: input.config,
+        admin: engine.serviceClient(),
+        operationId: operation.id,
+        userId: operation.user_id,
+        projectId: operation.project_id,
+        totalumProjectId: operation.totalum_project_id,
+        clientOperationId: operation.client_operation_id,
+        reason: input.reason,
+        definitive: input.definitive,
+      });
+    } catch (err) {
+      console.error('[credits:v2] failure record skipped', {
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
   if (input.definitive) {
     await engine.releaseGenerationOperation({
       operationId: operation.id,
@@ -488,6 +569,7 @@ export async function settleObservedGeneration(input: {
     userId: input.userId,
     runId: input.runId,
     totalumCredits: input.creditsSpent,
+    taskState: input.state,
   });
   if (!settled.ok) {
     console.error('[credits] generation settlement failed:', {

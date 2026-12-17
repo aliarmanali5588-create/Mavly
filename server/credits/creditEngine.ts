@@ -10,6 +10,11 @@ import {
 } from './creditMath.ts';
 import type { CreditEngineSettings } from './config.ts';
 import { monthlyCreditsForPlan } from './allowances.ts';
+import { getCreditEngineV2Settings } from './v2/config.ts';
+import {
+  observeGenerationShadow,
+  settleGenerationV2,
+} from './v2/settlementService.ts';
 
 /**
  * The server-side credit engine.
@@ -23,6 +28,8 @@ import { monthlyCreditsForPlan } from './allowances.ts';
 
 export interface CreditEngineHandle {
   settings: CreditEngineSettings;
+  /** Full server config for internal V2 accounting modules. */
+  config?: ServerConfig;
   /** Service-role client, or null when no real secret key is configured. */
   admin: SupabaseClient | null;
   /**
@@ -218,6 +225,7 @@ export function createCreditEngine(config: ServerConfig): CreditEngineHandle {
 
   return {
     settings,
+    config,
     admin: client,
     // Until a real service-role key is configured, database access uses the
     // caller's own RLS-scoped client (supplied per request by the router).
@@ -229,6 +237,32 @@ export function createCreditEngine(config: ServerConfig): CreditEngineHandle {
 
 function rpcError(error: { message?: string } | null): string {
   return error?.message ?? 'Credit database operation failed.';
+}
+
+/**
+ * Counts reservations that are still genuinely pending. The ledger is
+ * append-only, so a reservation row keeps status `pending`; the
+ * `credit_pending_reservations` SQL helper excludes rows that already have a
+ * matching reservation_release entry. Falls back to the legacy query when the
+ * helper is not present yet.
+ */
+async function pendingReservationsCount(
+  db: SupabaseClient,
+  userId: string
+): Promise<number> {
+  const { data, error } = await db.rpc('credit_pending_reservations', {
+    p_user_id: userId,
+  });
+  if (!error && Array.isArray(data)) {
+    return data.length;
+  }
+  const pendingRes = await db
+    .from('credit_transactions')
+    .select('id', { count: 'exact', head: true })
+    .eq('user_id', userId)
+    .eq('transaction_type', 'reservation')
+    .eq('status', 'pending');
+  return pendingRes.count ?? 0;
 }
 
 interface AccountRow {
@@ -247,6 +281,7 @@ export class CreditEngine {
   private readonly dbClient: SupabaseClient | null;
   private readonly engineActive: boolean;
   private readonly engineConfigError: string | null;
+  private readonly serverConfig: ServerConfig | null;
 
   constructor(handle: CreditEngineHandle) {
     this.engineSettings = handle.settings;
@@ -254,6 +289,7 @@ export class CreditEngine {
     this.dbClient = handle.db ?? handle.admin;
     this.engineActive = handle.active;
     this.engineConfigError = handle.configError;
+    this.serverConfig = handle.config ?? null;
   }
 
   /**
@@ -267,6 +303,7 @@ export class CreditEngine {
     if (!client || client === this.adminClient) return this;
     const scoped = new CreditEngine({
       settings: this.settings,
+      config: this.serverConfig ?? undefined,
       admin: null,
       db: client,
       active: false,
@@ -357,7 +394,7 @@ export class CreditEngine {
     }
     const account = data as AccountRow;
 
-    const [entitlementRes, usageRes, pendingRes] =
+    const [entitlementRes, usageRes] =
       await Promise.all([
         db
           .from('mavly_billing_entitlements')
@@ -380,13 +417,11 @@ export class CreditEngine {
           .order('created_at', { ascending: false })
           .limit(1)
           .maybeSingle(),
-        db
-          .from('credit_transactions')
-          .select('id', { count: 'exact', head: true })
-          .eq('user_id', userId)
-          .eq('transaction_type', 'reservation')
-          .eq('status', 'pending'),
       ]);
+    const pendingReservationCount = await pendingReservationsCount(
+      db,
+      userId
+    );
 
     const usageRow = usageRes.data as
       | {
@@ -676,7 +711,7 @@ export class CreditEngine {
             }
           : null,
         active: this.active,
-        pendingSettlement: (pendingRes.count ?? 0) > 0,
+        pendingSettlement: pendingReservationCount > 0,
       },
     };
   }
@@ -1454,6 +1489,7 @@ export class CreditEngine {
     totalumCredits: unknown;
     description?: string;
     metadata?: Record<string, unknown>;
+    taskState?: string | null;
   }): Promise<
     Result<{
       charged: string;
@@ -1488,6 +1524,51 @@ export class CreditEngine {
         code: 'INVALID_TOTALUM_USAGE',
         message: 'Totalum reported an invalid usage value.',
       };
+    }
+
+    // Credit Engine V2 actual-cost path. Runs only when V2 is explicitly
+    // enabled, approved and valid. An enabled-but-invalid V2 configuration
+    // fails closed instead of silently using the legacy conversion.
+    const v2 = this.serverConfig
+      ? getCreditEngineV2Settings(this.serverConfig)
+      : null;
+    if (v2?.enabled && !v2.active) {
+      return {
+        ok: false,
+        code: 'CREDIT_ENGINE_V2_CONFIG_ERROR',
+        message:
+          v2.errors.join(' ') ||
+          'Credit Engine V2 is enabled but not approved/configured correctly.',
+      };
+    }
+    if (v2?.active && this.serverConfig) {
+      if (!parsed) {
+        return {
+          ok: true,
+          charged: '0.00000000',
+          duplicate: false,
+          pending: true,
+          unbilled: '0.00000000',
+          state: 'usage_pending',
+        };
+      }
+      return settleGenerationV2({
+        config: this.serverConfig,
+        admin,
+        operationId: input.operationId,
+        userId: input.userId,
+        projectId: input.metadata?.projectId
+          ? String(input.metadata.projectId)
+          : '',
+        totalumProjectId: input.metadata?.totalumProjectId
+          ? String(input.metadata.totalumProjectId)
+          : '',
+        runId: input.runId,
+        totalumCredits: parsed,
+        description: input.description,
+        metadata: input.metadata,
+        taskState: input.taskState ?? null,
+      });
     }
 
     const rate = this.conversionRate();
@@ -1536,6 +1617,25 @@ export class CreditEngine {
         code: result.error ?? 'SETTLEMENT_REJECTED',
         message: 'The settlement was rejected by the database.',
       };
+    }
+    if (v2?.shadowMode && !v2.active && this.serverConfig && parsed) {
+      try {
+        await observeGenerationShadow({
+          config: this.serverConfig,
+          admin,
+          operationId: input.operationId,
+          userId: input.userId,
+          projectId: '',
+          totalumProjectId: '',
+          runId: input.runId,
+          totalumCredits: parsed,
+          taskState: input.taskState ?? null,
+        });
+      } catch (err) {
+        console.error('[credits:v2] shadow observation skipped', {
+          message: err instanceof Error ? err.message : String(err),
+        });
+      }
     }
     return {
       ok: true,

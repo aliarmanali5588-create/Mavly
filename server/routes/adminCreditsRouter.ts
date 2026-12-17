@@ -12,6 +12,43 @@ import {
 } from '../credits/reconciliation.ts';
 import { readUpstreamHealth } from '../credits/upstreamBudget.ts';
 import { reconcileGenerationOperations } from '../credits/generationReconciler.ts';
+import {
+  getCreditEngineV2Settings,
+  toCreditEngineV2Status,
+} from '../credits/v2/config.ts';
+import { loadAdminCostIntelligence } from '../credits/v2/repository.ts';
+
+type PendingReservationRow = Record<string, unknown>;
+
+/**
+ * Lists genuinely pending reservations. The SQL helper excludes reservations
+ * that already have a reservation_release ledger row (settled or released),
+ * fixing the legacy read where those rows stayed `pending` forever.
+ */
+async function loadPendingReservations(
+  serviceClient: ReturnType<typeof getSupabaseAdminClient>['client']
+): Promise<{ data: PendingReservationRow[]; error: unknown }> {
+  if (!serviceClient) return { data: [], error: null };
+  const rpc = await serviceClient.rpc('admin_pending_reservations', {
+    p_limit: 50,
+  });
+  if (!rpc.error && Array.isArray(rpc.data)) {
+    return { data: rpc.data as PendingReservationRow[], error: null };
+  }
+  const fallback = await serviceClient
+    .from('credit_transactions')
+    .select(
+      'id, user_id, project_id, totalum_run_id, idempotency_key, mavly_credits, description, created_at'
+    )
+    .eq('transaction_type', 'reservation')
+    .eq('status', 'pending')
+    .order('created_at', { ascending: false })
+    .limit(50);
+  return {
+    data: (fallback.data ?? []) as PendingReservationRow[],
+    error: fallback.error,
+  };
+}
 
 /**
  * Admin-only credit monitoring. All values come from the real ledger and the
@@ -46,15 +83,7 @@ export function createAdminCreditsRouter(config: ServerConfig): Router {
           )
           .order('created_at', { ascending: false })
           .limit(50),
-        serviceClient
-          .from('credit_transactions')
-          .select(
-            'id, user_id, project_id, totalum_run_id, idempotency_key, mavly_credits, description, created_at'
-          )
-          .eq('transaction_type', 'reservation')
-          .eq('status', 'pending')
-          .order('created_at', { ascending: false })
-          .limit(50),
+        loadPendingReservations(serviceClient),
         serviceClient
           .from('credit_usage_events')
           .select(
@@ -104,6 +133,9 @@ export function createAdminCreditsRouter(config: ServerConfig): Router {
       errors: null,
       data: {
         engine: toCreditEngineStatus(config.credits),
+        creditEngineV2: toCreditEngineV2Status(
+          getCreditEngineV2Settings(config)
+        ),
         summary: summaryRes.data,
         totalumAccount: account
           ? {
@@ -130,6 +162,46 @@ export function createAdminCreditsRouter(config: ServerConfig): Router {
           operations: generationOperationsRes.data ?? [],
           upstreamHealth,
         },
+      },
+    });
+  });
+
+  router.get('/cost-intelligence', async (req: AdminRequest, res) => {
+    const { client: serviceClient } = getSupabaseAdminClient(config);
+    if (!serviceClient) {
+      sendAdminError(
+        res,
+        503,
+        'CREDIT_ADMIN_UNAVAILABLE',
+        'Credit data is not configured.'
+      );
+      return;
+    }
+    const sinceRaw = typeof req.query.since === 'string' ? req.query.since : '';
+    const since =
+      sinceRaw && !Number.isNaN(Date.parse(sinceRaw))
+        ? sinceRaw
+        : new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
+    const settings = getCreditEngineV2Settings(config);
+    const report = await loadAdminCostIntelligence(
+      serviceClient,
+      since,
+      settings.version
+    );
+    if (!report) {
+      sendAdminError(
+        res,
+        500,
+        'COST_INTELLIGENCE_FAILED',
+        'Unable to load Credit Engine V2 cost intelligence.'
+      );
+      return;
+    }
+    res.json({
+      errors: null,
+      data: {
+        engine: toCreditEngineV2Status(settings),
+        report,
       },
     });
   });
