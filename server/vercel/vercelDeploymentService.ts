@@ -25,8 +25,6 @@ import type {
   DnsAutomation,
   DnsAutomationStatusSummary,
 } from '../cloudflare/dnsAutomationTypes.ts';
-import type { ProjectDesignSystem } from '../../shared/designSystem.ts';
-import { applyDesignSystemToSource } from '../designSystem/sourceInjection.ts';
 
 /**
  * Orchestrates one Mavly publish operation against Vercel.
@@ -96,8 +94,6 @@ export interface ServiceDeps {
   ) => Promise<
     { ok: true; source: LoadedSource } | { ok: false; code: string; message: string }
   >;
-  /** Loads the latest persisted per-project design system for publishing. */
-  loadDesignSystem?: (mavlyProjectId: string) => Promise<ProjectDesignSystem | null>;
   /** Optional HTTPS readiness probe used for custom domain verification. */
   checkHttps?: (hostname: string) => Promise<boolean>;
   now?: () => Date;
@@ -1002,19 +998,7 @@ export class VercelDeploymentService {
       baseDeployableFiles.push({ path: 'vercel.json', content: spaFallbackFile() });
     }
 
-    let deployableFiles = baseDeployableFiles;
-    if (this.deps.loadDesignSystem) {
-      try {
-        const design = await this.deps.loadDesignSystem(input.mavlyProjectId);
-        if (design) {
-          deployableFiles = applyDesignSystemToSource(baseDeployableFiles, design);
-        }
-      } catch (err) {
-        console.error('[design-system] publish injection read failed:', {
-          error: err instanceof Error ? err.message : String(err),
-        });
-      }
-    }
+    const deployableFiles = baseDeployableFiles;
 
     const manifestResult = buildFileManifest(deployableFiles, {
       maxFileSizeBytes: this.config.maxFileSizeBytes,

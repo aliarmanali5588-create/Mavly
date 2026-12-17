@@ -88,35 +88,16 @@ async function localModuleGraph(): Promise<void> {
     }
     record(layer, 'server graph import', PASS, 'api graph loaded (config + app)');
 
-    // The specific module that crashed production, imported directly.
-    const ds = await import('../shared/designSystem.ts');
-    if (typeof ds.DESIGN_SYSTEM_VERSION !== 'number') {
-      record(layer, 'designSystem module', FAIL, 'unexpected export shape');
-      return;
-    }
-    record(
-      layer,
-      'designSystem module',
-      PASS,
-      `loads, DESIGN_SYSTEM_VERSION=${ds.DESIGN_SYSTEM_VERSION}`
-    );
-
-    const de = await import('../shared/designEngine.ts');
-    if (typeof de.contrastRatio !== 'function') {
-      record(layer, 'designEngine module', FAIL, 'contrastRatio missing');
-      return;
-    }
-    record(layer, 'designEngine module', PASS, 'loads, exports intact');
-
     // Static guard: no extensionless relative imports anywhere in the
     // server/shared graph (the exact regression that shipped the outage).
-    const { readdirSync, readFileSync, statSync } = await import('node:fs');
+    const { existsSync, readdirSync, readFileSync, statSync } = await import('node:fs');
     const { join } = await import('node:path');
     const roots = ['server', 'shared'];
     const offenders: string[] = [];
     const extensionless =
       /from\s+['"](\.[^'"]*?)['"]/g;
     function walk(dir: string): void {
+      if (!existsSync(dir)) return;
       for (const entry of readdirSync(dir)) {
         if (entry === 'node_modules' || entry.startsWith('.')) continue;
         const full = join(dir, entry);

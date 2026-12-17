@@ -28,23 +28,9 @@ import {
   type UploadedAttachment,
 } from '../../services/totalumApi';
 import {
-  createDesignPreviewSession,
-  getProjectDesignSystem,
   getProjectDomain,
-  saveProjectDesignSystem,
   type ProjectDomain,
 } from '../../services/totalumWorkspaceApi';
-import {
-  DESIGN_SYSTEM_VERSION,
-  applyPalettePresetToDesign,
-  createDefaultDesignSystem,
-  type ProjectDesignSystem,
-} from '../../../shared/designSystem';
-import {
-  fontViewFromDesign,
-  paletteViewFromDesign,
-  themeViewFromDesign,
-} from './designSystemView';
 import {
   adaptTotalumSnapshotToUIMessages,
   formatTotalumStage,
@@ -65,7 +51,6 @@ import {
   WorkspacePreviewPane,
   type LivePreviewWorkerState,
 } from './WorkspacePreviewPane';
-import { WorkspaceStylePanel } from './WorkspaceStylePanel';
 import { PlatformAnnouncementBanner } from '../announcements/PlatformAnnouncementBanner';
 import { CreditExhaustionModal } from '../billing/CreditExhaustionModal';
 import type { LiveBuildTimelineState } from './TotalumBuildTimelineCard';
@@ -74,11 +59,8 @@ import {
   INITIAL_WORKSPACE_MESSAGES,
   PROJECT_WORKSPACE_PREVIEW_ROUTE,
   WORKSPACE_PREVIEW_STORAGE_KEY,
-  type ColorPalettePreset,
-  type LeftPanelView,
   type PreviewDevice,
   type PreviewPageId,
-  type StyleSubScreen,
   type WorkspaceDashboardTab,
   type WorkspaceMessage,
   type WorkspaceMode,
@@ -185,32 +167,13 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
   const [mode, setMode] = useState<WorkspaceMode>('preview');
   const [dashboardTab, setDashboardTab] =
     useState<WorkspaceDashboardTab>('database');
-  const [leftView, setLeftView] = useState<LeftPanelView>('conversation');
-  const [styleSubScreen, setStyleSubScreen] =
-    useState<StyleSubScreen>('overview');
   const [mobilePane, setMobilePane] = useState<'assistant' | 'workspace'>(
-    'workspace'
+    'assistant'
   );
-
   const [messages, setMessages] = useState<WorkspaceMessage[]>(
     INITIAL_WORKSPACE_MESSAGES
   );
   const [codeRefreshSignal, setCodeRefreshSignal] = useState(0);
-  const [designSystem, setDesignSystem] = useState<ProjectDesignSystem>(() =>
-    createDefaultDesignSystem()
-  );
-  const [designReady, setDesignReady] = useState(!isLiveProject);
-  const [designSaveState, setDesignSaveState] = useState<
-    'idle' | 'applying' | 'saving' | 'saved' | 'error'
-  >('idle');
-  const [designSaveError, setDesignSaveError] = useState<string | null>(null);
-  const [designHasUnsavedChanges, setDesignHasUnsavedChanges] = useState(false);
-  const [designPreviewUrl, setDesignPreviewUrl] = useState<string | null>(null);
-  const [designHistory, setDesignHistory] = useState<{
-    past: ProjectDesignSystem[];
-    future: ProjectDesignSystem[];
-    projectId: string;
-  }>({ past: [], future: [], projectId: '' });
   const [activePreviewPage, setActivePreviewPage] =
     useState<PreviewPageId>('home');
   const [previewDevice, setPreviewDevice] = useState<PreviewDevice>('desktop');
@@ -287,23 +250,6 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
   const timelineStatusRef = useRef<string>(timelineState.status);
   timelineStatusRef.current = timelineState.status;
 
-  // Per-project design system save/preview coordination.
-  const designServerRevisionRef = useRef(0);
-  const designReadyRef = useRef(designReady);
-  const designDirtyRef = useRef(false);
-  const designSavingRef = useRef(false);
-  const designSaveTimerRef = useRef<number | null>(null);
-  const designPreviewTimerRef = useRef<number | null>(null);
-  const designPreviewRequestIdRef = useRef(0);
-  const designLatestRef = useRef(designSystem);
-  const lastSavedDesignRef = useRef(designSystem);
-  const lastDesignHistoryRef = useRef<{ key: string; at: number }>({
-    key: '',
-    at: 0,
-  });
-  designReadyRef.current = designReady;
-  designLatestRef.current = designSystem;
-
   const probeLivePreview = useCallback(
     async (projectIdToCheck: string, attempt = 0) => {
       if (!accessToken) return;
@@ -361,281 +307,6 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
     },
     [accessToken]
   );
-
-  const refreshDesignPreview = useCallback(
-    async (token: string, projectId: string, design: ProjectDesignSystem) => {
-      if (liveProjectIdRef.current !== projectId) return;
-      const requestId = ++designPreviewRequestIdRef.current;
-      const isLatest = () =>
-        liveProjectIdRef.current === projectId &&
-        designPreviewRequestIdRef.current === requestId;
-      try {
-        const session = await createDesignPreviewSession(
-          token,
-          projectId,
-          design
-        );
-        // Rapid consecutive edits can start overlapping preview-session
-        // requests. Only the newest response may replace the rendered URL so
-        // an older response can never roll the preview back to a stale theme.
-        if (!isLatest()) return;
-        setDesignPreviewUrl(session.url);
-      } catch {
-        if (isLatest()) {
-          setDesignPreviewUrl(null);
-        }
-      }
-    },
-    []
-  );
-
-  const scheduleDesignPreview = useCallback(
-    (token: string, projectId: string, design: ProjectDesignSystem) => {
-      if (designPreviewTimerRef.current !== null) {
-        window.clearTimeout(designPreviewTimerRef.current);
-      }
-      designPreviewTimerRef.current = window.setTimeout(() => {
-        designPreviewTimerRef.current = null;
-        void refreshDesignPreview(token, projectId, design);
-      }, 120);
-    },
-    [refreshDesignPreview]
-  );
-
-  // Signed preview tokens expire after 30 minutes. Refresh the preview
-  // session before expiry so a workspace left open keeps rendering the live
-  // site instead of showing an expired-token error inside the iframe.
-  useEffect(() => {
-    if (!accessToken || !liveProjectId || !designPreviewUrl) return;
-    const projectId = liveProjectId;
-    const timer = window.setInterval(() => {
-      if (liveProjectIdRef.current !== projectId) return;
-      void refreshDesignPreview(
-        accessToken,
-        projectId,
-        designLatestRef.current
-      );
-    }, 25 * 60 * 1000);
-    return () => window.clearInterval(timer);
-  }, [accessToken, liveProjectId, designPreviewUrl, refreshDesignPreview]);
-
-  const flushDesignSave = useCallback(
-    async (token: string, projectId: string) => {
-      if (designSavingRef.current) return;
-      if (!designReadyRef.current) return;
-      designSavingRef.current = true;
-      try {
-        while (designDirtyRef.current && liveProjectIdRef.current === projectId) {
-          const snapshot = designLatestRef.current;
-          designDirtyRef.current = false;
-          setDesignSaveState('saving');
-          setDesignSaveError(null);
-          try {
-            const saved = await saveProjectDesignSystem(
-              token,
-              projectId,
-              snapshot,
-              designServerRevisionRef.current
-            );
-            if (liveProjectIdRef.current !== projectId) return;
-            designServerRevisionRef.current = saved.designSystem.revision;
-            lastSavedDesignRef.current = saved.designSystem;
-            if (designLatestRef.current === snapshot) {
-              designLatestRef.current = saved.designSystem;
-              setDesignSystem(saved.designSystem);
-              setDesignHasUnsavedChanges(false);
-              setDesignSaveState('saved');
-            } else {
-              setDesignHasUnsavedChanges(true);
-              // Newer local edits arrived during the save. Keep them and save
-              // again with the revision the server just assigned.
-              const nextLocal: ProjectDesignSystem = {
-                ...designLatestRef.current,
-                revision: saved.designSystem.revision,
-                updatedAt: saved.designSystem.updatedAt,
-              };
-              designLatestRef.current = nextLocal;
-              setDesignSystem(nextLocal);
-              designDirtyRef.current = true;
-            }
-          } catch (err) {
-            if (liveProjectIdRef.current !== projectId) return;
-            if (
-              err instanceof TotalumApiClientError &&
-              err.errorCode === 'DESIGN_SYSTEM_REVISION_CONFLICT'
-            ) {
-              const details = err.errorDetails as
-                | { designSystem?: { revision?: number } }
-                | undefined;
-              if (typeof details?.designSystem?.revision === 'number') {
-                designServerRevisionRef.current = details.designSystem.revision;
-              }
-            }
-            designDirtyRef.current = true;
-            setDesignHasUnsavedChanges(true);
-            setDesignSaveState('error');
-            setDesignSaveError(
-              err instanceof Error
-                ? err.message
-                : 'Unable to save the design system.'
-            );
-            break;
-          }
-        }
-      } finally {
-        designSavingRef.current = false;
-      }
-    },
-    []
-  );
-
-  const persistDesignState = useCallback(
-    (next: ProjectDesignSystem) => {
-      if (
-        !isLiveProject ||
-        !liveProjectId ||
-        !accessToken ||
-        !designReadyRef.current
-      ) {
-        return;
-      }
-      setDesignSaveState('applying');
-      setDesignSaveError(null);
-      setDesignHasUnsavedChanges(true);
-      scheduleDesignPreview(accessToken, liveProjectId, next);
-      designDirtyRef.current = true;
-      if (designSaveTimerRef.current !== null) {
-        window.clearTimeout(designSaveTimerRef.current);
-      }
-      designSaveTimerRef.current = window.setTimeout(() => {
-        designSaveTimerRef.current = null;
-        void flushDesignSave(accessToken, liveProjectId);
-      }, 500);
-    },
-    [isLiveProject, liveProjectId, accessToken, scheduleDesignPreview, flushDesignSave]
-  );
-
-  const applyDesignSystem = useCallback(
-    (
-      updater: (current: ProjectDesignSystem) => ProjectDesignSystem,
-      options: { recordHistory?: boolean; historyGroup?: string } = {}
-    ) => {
-      if (isLiveProject && !designReadyRef.current) return;
-      const prev = designLatestRef.current;
-      const nextRaw = updater(prev);
-      const next: ProjectDesignSystem = {
-        ...nextRaw,
-        version: DESIGN_SYSTEM_VERSION,
-        projectId:
-          isLiveProject && liveProjectId
-            ? liveProjectId
-            : nextRaw.projectId,
-        updatedAt: new Date().toISOString(),
-      };
-      if (options.recordHistory !== false) {
-        const now = Date.now();
-        const group = options.historyGroup;
-        const coalesce =
-          Boolean(group) &&
-          lastDesignHistoryRef.current.key === group &&
-          now - lastDesignHistoryRef.current.at < 800;
-        if (coalesce) {
-          lastDesignHistoryRef.current = { key: group ?? '', at: now };
-        } else {
-          lastDesignHistoryRef.current = { key: group ?? '', at: now };
-          setDesignHistory((h) => ({
-            past: [...h.past.slice(-29), prev],
-            future: [],
-            projectId: isLiveProject && liveProjectId ? liveProjectId : h.projectId,
-          }));
-        }
-      }
-      designLatestRef.current = next;
-      setDesignSystem(next);
-      persistDesignState(next);
-    },
-    [isLiveProject, liveProjectId, persistDesignState]
-  );
-
-  // Load the saved design for the current project. Each project has its own
-  // row and revision; changing projects always replaces the local editor state.
-  useEffect(() => {
-    if (!isLiveProject || !liveProjectId || !accessToken || isAuthLoading) {
-      if (!isLiveProject) {
-        const def = createDefaultDesignSystem();
-        designLatestRef.current = def;
-        lastSavedDesignRef.current = def;
-        designServerRevisionRef.current = 0;
-        designDirtyRef.current = false;
-        setDesignSystem(def);
-        setDesignReady(true);
-        setDesignSaveState('idle');
-        setDesignSaveError(null);
-        setDesignHasUnsavedChanges(false);
-        setDesignPreviewUrl(null);
-        setDesignHistory({ past: [], future: [], projectId: '' });
-      }
-      return;
-    }
-
-    let cancelled = false;
-    designPreviewRequestIdRef.current += 1;
-    if (designSaveTimerRef.current !== null) {
-      window.clearTimeout(designSaveTimerRef.current);
-      designSaveTimerRef.current = null;
-    }
-    if (designPreviewTimerRef.current !== null) {
-      window.clearTimeout(designPreviewTimerRef.current);
-      designPreviewTimerRef.current = null;
-    }
-    designSavingRef.current = false;
-    designDirtyRef.current = false;
-    designServerRevisionRef.current = 0;
-    setDesignReady(false);
-    setDesignSaveState('idle');
-    setDesignSaveError(null);
-    setDesignHasUnsavedChanges(false);
-    setDesignPreviewUrl(null);
-    setDesignHistory({ past: [], future: [], projectId: liveProjectId });
-    const def = createDefaultDesignSystem(liveProjectId);
-    designLatestRef.current = def;
-    setDesignSystem(def);
-
-    void getProjectDesignSystem(accessToken, liveProjectId)
-      .then((res) => {
-        if (cancelled) return;
-        designLatestRef.current = res.designSystem;
-        designServerRevisionRef.current = res.designSystem.revision;
-        lastSavedDesignRef.current = res.designSystem;
-        setDesignSystem(res.designSystem);
-        setDesignReady(true);
-        setDesignHasUnsavedChanges(false);
-        setDesignSaveState(res.ready ? 'idle' : 'error');
-        if (!res.ready) {
-          setDesignSaveError(
-            'Apply database migration 035_project_design_systems.sql to save design changes.'
-          );
-        }
-        scheduleDesignPreview(accessToken, liveProjectId, res.designSystem);
-      })
-      .catch((err) => {
-        if (cancelled) return;
-        const fallback = createDefaultDesignSystem(liveProjectId);
-        designLatestRef.current = fallback;
-        lastSavedDesignRef.current = fallback;
-        setDesignSystem(fallback);
-        setDesignReady(true);
-        setDesignHasUnsavedChanges(false);
-        setDesignSaveState('error');
-        setDesignSaveError(
-          err instanceof Error ? err.message : 'Unable to load saved design.'
-        );
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [isLiveProject, liveProjectId, accessToken, isAuthLoading, scheduleDesignPreview]);
 
   const applyBridgeSnapshot = useCallback(
     (snapshot: AgentBridgeSnapshot, opts: { probePreview?: boolean } = {}) => {
@@ -1133,144 +804,13 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
       if (deployPollTimerRef.current !== null) {
         window.clearTimeout(deployPollTimerRef.current);
       }
-      if (designSaveTimerRef.current !== null) {
-        window.clearTimeout(designSaveTimerRef.current);
-      }
-      if (designPreviewTimerRef.current !== null) {
-        window.clearTimeout(designPreviewTimerRef.current);
-      }
-      designPreviewRequestIdRef.current += 1;
     };
   }, []);
-
-  const themeView = useMemo(() => themeViewFromDesign(designSystem), [designSystem]);
-  const paletteView = useMemo(
-    () => paletteViewFromDesign(designSystem),
-    [designSystem]
-  );
-  const fontView = useMemo(() => fontViewFromDesign(designSystem), [designSystem]);
-  const canUndoDesign = designHistory.past.length > 0;
-  const canRedoDesign = designHistory.future.length > 0;
-
-  const handleSelectPalettePreset = useCallback(
-    (palette: ColorPalettePreset) => {
-      if (!palette || palette.id === 'custom') return;
-      lastDesignHistoryRef.current = { key: '', at: 0 };
-      applyDesignSystem((current) =>
-        applyPalettePresetToDesign(current, palette.id)
-      );
-    },
-    [applyDesignSystem]
-  );
-
-  const handleUndoDesign = useCallback(() => {
-    if (designHistory.past.length === 0) return;
-    const prev = designHistory.past[designHistory.past.length - 1]!;
-    const current = designLatestRef.current;
-    const next: ProjectDesignSystem = {
-      ...prev,
-      projectId: current.projectId,
-      updatedAt: new Date().toISOString(),
-    };
-    setDesignHistory({
-      past: designHistory.past.slice(0, -1),
-      future: [current, ...designHistory.future].slice(0, 30),
-      projectId: designHistory.projectId,
-    });
-    lastDesignHistoryRef.current = { key: '', at: 0 };
-    designLatestRef.current = next;
-    setDesignSystem(next);
-    persistDesignState(next);
-  }, [designHistory, persistDesignState]);
-
-  const handleRedoDesign = useCallback(() => {
-    if (designHistory.future.length === 0) return;
-    const nextItem = designHistory.future[0]!;
-    const current = designLatestRef.current;
-    const next: ProjectDesignSystem = {
-      ...nextItem,
-      projectId: current.projectId,
-      updatedAt: new Date().toISOString(),
-    };
-    setDesignHistory({
-      past: [...designHistory.past.slice(-29), current],
-      future: designHistory.future.slice(1),
-      projectId: designHistory.projectId,
-    });
-    lastDesignHistoryRef.current = { key: '', at: 0 };
-    designLatestRef.current = next;
-    setDesignSystem(next);
-    persistDesignState(next);
-  }, [designHistory, persistDesignState]);
-
-  const handleResetToSavedDesign = useCallback(() => {
-    if (isLiveProject && !designReadyRef.current) return;
-    const saved = lastSavedDesignRef.current;
-    if (designSaveTimerRef.current !== null) {
-      window.clearTimeout(designSaveTimerRef.current);
-      designSaveTimerRef.current = null;
-    }
-    designDirtyRef.current = false;
-    const current = designLatestRef.current;
-    const next: ProjectDesignSystem = {
-      ...saved,
-      projectId: current.projectId,
-      updatedAt: new Date().toISOString(),
-    };
-    setDesignHistory((h) => ({
-      past: [...h.past.slice(-29), current],
-      future: [],
-      projectId: h.projectId,
-    }));
-    designLatestRef.current = next;
-    setDesignSystem(next);
-    setDesignHasUnsavedChanges(false);
-    setDesignSaveError(null);
-    if (isLiveProject && liveProjectId && accessToken) {
-      setDesignSaveState('saved');
-      scheduleDesignPreview(accessToken, liveProjectId, next);
-    }
-  }, [isLiveProject, liveProjectId, accessToken, scheduleDesignPreview]);
-
-  const handleResetToInitialDesign = useCallback(() => {
-    lastDesignHistoryRef.current = { key: '', at: 0 };
-    applyDesignSystem((current) => {
-      const initial = createDefaultDesignSystem(current.projectId);
-      return { ...initial, projectId: current.projectId };
-    });
-  }, [applyDesignSystem]);
-
-  const handleRetryDesignSave = useCallback(() => {
-    if (!isLiveProject || !liveProjectId || !accessToken) return;
-    if (designSaveTimerRef.current !== null) {
-      window.clearTimeout(designSaveTimerRef.current);
-      designSaveTimerRef.current = null;
-    }
-    designDirtyRef.current = true;
-    setDesignSaveError(null);
-    void flushDesignSave(accessToken, liveProjectId);
-  }, [isLiveProject, liveProjectId, accessToken, flushDesignSave]);
-
-  const handleSaveDesignNow = useCallback(() => {
-    if (!isLiveProject || !liveProjectId || !accessToken) return;
-    if (designSaveTimerRef.current !== null) {
-      window.clearTimeout(designSaveTimerRef.current);
-      designSaveTimerRef.current = null;
-    }
-    designDirtyRef.current = true;
-    setDesignHasUnsavedChanges(true);
-    setDesignSaveError(null);
-    void flushDesignSave(accessToken, liveProjectId);
-  }, [isLiveProject, liveProjectId, accessToken, flushDesignSave]);
 
   const persistPreviewSnapshot = useCallback(() => {
     if (isLiveProject) return;
     try {
       const payload = {
-        themeId: themeView.id,
-        paletteId: paletteView.id,
-        fontId: fontView.id,
-        designSystem,
         siteSettings,
       };
       window.localStorage.setItem(
@@ -1280,10 +820,6 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
     } catch {
       try {
         const compactPayload = {
-          themeId: themeView.id,
-          paletteId: paletteView.id,
-          fontId: fontView.id,
-          designSystem,
           siteSettings: {
             ...siteSettings,
             faviconDataUrl: '',
@@ -1298,14 +834,7 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
         // Ignore storage errors in restricted environments
       }
     }
-  }, [
-    isLiveProject,
-    themeView.id,
-    paletteView.id,
-    fontView.id,
-    designSystem,
-    siteSettings,
-  ]);
+  }, [isLiveProject, siteSettings]);
 
   useEffect(() => {
     persistPreviewSnapshot();
@@ -1314,22 +843,6 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
   const standalonePreviewHref = `${PROJECT_WORKSPACE_PREVIEW_ROUTE}?page=${encodeURIComponent(
     activePreviewPage
   )}`;
-
-  const handleToggleStylePanel = () => {
-    if (leftView === 'style') {
-      setLeftView('conversation');
-      setStyleSubScreen('overview');
-    } else {
-      setLeftView('style');
-      setStyleSubScreen('overview');
-      setMobilePane('assistant');
-    }
-  };
-
-  const handleCloseStylePanel = () => {
-    setLeftView('conversation');
-    setStyleSubScreen('overview');
-  };
 
   const handleSendMessage = async (
     content: string,
@@ -1349,13 +862,12 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
       const assistantMsg: WorkspaceMessage = {
         id: `assistant-${Date.now() + 1}`,
         role: 'assistant',
-        content: `Noted "${content}". You can refine colors, typography, and theme framing in the Style panel while inspecting changes in the illustrative preview.`,
+        content: `Noted "${content}". Switch pages or inspect the illustrative preview on the right while live AI generation is disconnected in sample mode.`,
         timestamp: 'Preview note',
         isDemoResponse: true,
       };
 
       setMessages((prev) => [...prev, userMsg, assistantMsg]);
-      setLeftView('conversation');
       return;
     }
 
@@ -1377,7 +889,6 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
         attachmentNames: attachments?.map((a) => a.fileName),
       },
     ]);
-    setLeftView('conversation');
 
     try {
       const started = await startTotalumAgent(accessToken, liveProjectId, {
@@ -1432,7 +943,6 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
   const runnerRunKeyRef = useRef<string | null>(null);
   const runnerVisible =
     isLiveProject &&
-    leftView === 'conversation' &&
     (isSendingPrompt ||
       awaitingRunStart ||
       (isTotalumRunActive(liveSnapshot?.state) &&
@@ -1741,18 +1251,7 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
     }
     setMode('preview');
     setDashboardTab('database');
-    setLeftView('conversation');
-    setStyleSubScreen('overview');
     setMessages(INITIAL_WORKSPACE_MESSAGES);
-    const def = createDefaultDesignSystem();
-    designLatestRef.current = def;
-    lastSavedDesignRef.current = def;
-    lastDesignHistoryRef.current = { key: '', at: 0 };
-    setDesignHistory({ past: [], future: [], projectId: '' });
-    setDesignSystem(def);
-    setDesignSaveState('idle');
-    setDesignSaveError(null);
-    setDesignHasUnsavedChanges(false);
     setActivePreviewPage('home');
     setPreviewDevice('desktop');
     setRefreshCount((prev) => prev + 1);
@@ -1778,7 +1277,6 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
     [liveSnapshot, isSendingPrompt]
   );
 
-  const isStyleOpen = leftView === 'style';
   const livePreviewUrl =
     liveProject?.temporalDevelopmentProjectUrl ?? liveProject?.previewUrl ?? null;
   // A production URL exists only when the backend confirms a published Vercel
@@ -1852,8 +1350,6 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
         projectTitle={resolvedProjectTitle}
         onNavigateExternal={onNavigate}
         onResetWorkspace={handleResetWorkspace}
-        onOpenStylePanel={handleToggleStylePanel}
-        isStyleOpen={isStyleOpen}
         onRefreshPreview={() => {
           if (isLiveProject && liveProjectId) {
             void probeLivePreview(liveProjectId, 0);
@@ -1900,7 +1396,7 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
             }`}
           >
             <MessageSquare className="h-3.5 w-3.5 text-[var(--color-accent)]" />
-            <span>{leftView === 'style' ? 'Style' : 'Assistant'}</span>
+            <span>Assistant</span>
           </button>
           <button
             type="button"
@@ -1921,27 +1417,24 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
 
       {/* Main Split Workspace: AI Chat panel on left (~30%), Preview / Dashboard workspace on right */}
       <div className="flex min-h-0 flex-1 overflow-hidden">
-        {/* Left AI Conversation / Style Panel */}
+        {/* Left AI Conversation Panel */}
         <aside
-          aria-label="Mavly AI assistant and style controls"
+          aria-label="Mavly AI assistant"
           className={`${
             mobilePane === 'assistant' ? 'flex w-full' : 'hidden'
           } min-h-0 shrink-0 flex-col overflow-hidden bg-[var(--color-surface)] lg:flex lg:w-[30%] lg:min-w-[300px] lg:max-w-[460px] lg:border-r lg:border-[var(--color-border)]`}
         >
           <div className="flex min-h-0 w-full flex-1 flex-col">
-            {leftView === 'conversation' ? (
-              <div className="flex min-h-0 w-full flex-1 flex-col">
-                {/* Additive waiting surface: only while a real run is queued,
-                    provisioning or starting. Hands over to AgentChat below
-                    as soon as real activity exists. */}
-                <TotalumWaitingExperience
-                  snapshot={liveSnapshot}
-                  isSubmitting={isSendingPrompt}
-                />
-                <WorkspaceConversation
+            <div className="flex min-h-0 w-full flex-1 flex-col">
+              {/* Additive waiting surface: only while a real run is queued,
+                  provisioning or starting. Hands over to AgentChat below
+                  as soon as real activity exists. */}
+              <TotalumWaitingExperience
+                snapshot={liveSnapshot}
+                isSubmitting={isSendingPrompt}
+              />
+              <WorkspaceConversation
                 messages={messages}
-                selectedPalette={paletteView}
-                onSelectPalette={handleSelectPalettePreset}
                 activePreviewPage={activePreviewPage}
                 onSelectPreviewPage={handleSelectPreviewPageFromConversation}
                 isLiveProject={isLiveProject}
@@ -1963,34 +1456,12 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
                   void syncLiveProjectData({ probePreview: true });
                 }}
                 onNavigateLogin={() => onNavigate('/login')}
-                  onOpenSampleWorkspace={() => onNavigate('/projectworkspace')}
-                />
-              </div>
-            ) : (
-              <WorkspaceStylePanel
-                subScreen={styleSubScreen}
-                onChangeSubScreen={setStyleSubScreen}
-                onCloseStylePanel={handleCloseStylePanel}
-                designSystem={designSystem}
-                designReady={designReady}
-                onChangeDesign={applyDesignSystem}
-                saveState={designSaveState}
-                saveError={designSaveError}
-                onRetrySave={handleRetryDesignSave}
-                onSaveNow={handleSaveDesignNow}
-                hasUnsavedChanges={designHasUnsavedChanges}
-                canUndo={canUndoDesign}
-                canRedo={canRedoDesign}
-                onUndo={handleUndoDesign}
-                onRedo={handleRedoDesign}
-                onResetSaved={handleResetToSavedDesign}
-                onResetInitial={handleResetToInitialDesign}
-                isLiveProject={isLiveProject}
+                onOpenSampleWorkspace={() => onNavigate('/projectworkspace')}
               />
-            )}
+            </div>
 
             {/* Agent activity sits directly above the Ask Mavly composer. */}
-            {isLiveProject && leftView === 'conversation' && (
+            {isLiveProject && (
               <WorkspaceAgentStatusBar
                 stageLabel={formatTotalumStage(
                   liveSnapshot?.stage ?? timelineState.stage
@@ -2050,15 +1521,10 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
               activePage={activePreviewPage}
               onSelectPage={setActivePreviewPage}
               device={previewDevice}
-              theme={themeView}
-              palette={paletteView}
-              font={fontView}
               siteSettings={siteSettings}
               refreshCount={refreshCount}
               isLiveProject={isLiveProject}
-              livePreviewUrl={
-                isLiveProject ? (designPreviewUrl ?? livePreviewUrl) : livePreviewUrl
-              }
+              livePreviewUrl={livePreviewUrl}
               livePreviewState={livePreviewState}
               livePreviewError={livePreviewError}
               projectLabel={resolvedProjectTitle}

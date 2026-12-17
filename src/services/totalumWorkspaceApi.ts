@@ -2,7 +2,6 @@ import {
   requestTotalumApi,
   type TotalumProjectSummary,
 } from './totalumApi';
-import type { ProjectDesignSystem } from '../../shared/designSystem';
 
 export type DatabaseEnv = 'dev' | 'live';
 
@@ -380,56 +379,6 @@ export function getProjectState(
     projectPath(projectId, '/state'),
     accessToken,
     { timeoutMs: 25000 }
-  );
-}
-
-export interface DesignSystemResponse {
-  designSystem: ProjectDesignSystem;
-  persisted: boolean;
-  ready: boolean;
-}
-
-export function getProjectDesignSystem(
-  accessToken: string,
-  projectId: string
-): Promise<DesignSystemResponse> {
-  return requestTotalumApi<DesignSystemResponse>(
-    projectPath(projectId, '/design-system'),
-    accessToken,
-    { timeoutMs: 25000 }
-  );
-}
-
-export function saveProjectDesignSystem(
-  accessToken: string,
-  projectId: string,
-  designSystem: ProjectDesignSystem,
-  baseRevision: number
-): Promise<{ designSystem: ProjectDesignSystem }> {
-  return requestTotalumApi<{ designSystem: ProjectDesignSystem }>(
-    projectPath(projectId, '/design-system'),
-    accessToken,
-    {
-      method: 'PUT',
-      body: { designSystem, baseRevision },
-      timeoutMs: 25000,
-    }
-  );
-}
-
-export function createDesignPreviewSession(
-  accessToken: string,
-  projectId: string,
-  designSystem: ProjectDesignSystem
-): Promise<{ url: string; snapshotId: string }> {
-  return requestTotalumApi<{ url: string; snapshotId: string }>(
-    projectPath(projectId, '/design-system/preview-session'),
-    accessToken,
-    {
-      method: 'POST',
-      body: { designSystem },
-      timeoutMs: 25000,
-    }
   );
 }
 

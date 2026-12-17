@@ -6,8 +6,6 @@ import {
   isAllowedPreviewHost,
   sanitizeApprovedPreviewUrl,
 } from '../server/preview/previewResolver.ts';
-import { injectDesignSystemIntoPreviewHtml } from '../server/designSystem/previewHtml.ts';
-import { createDefaultDesignSystem } from '../shared/designSystem.ts';
 
 const EXISTING_PROJECT_PREVIEW =
   'https://youtube-ka-clone-banao-sqxgp-dev-temporal-link-preview-w2afgo9r.totalum-project.com/';
@@ -48,25 +46,6 @@ test('resolver preserves a preview base path', () => {
   // Escaping the base path is rejected.
   assert.equal(buildPreviewTargetUrl(resolved.origin, resolved.basePath, '//evil.example.com/x'), null);
   assert.equal(buildPreviewTargetUrl(resolved.origin, resolved.basePath, '/../other'), null);
-});
-
-test('rewritten preview links strip the base path before encoding', () => {
-  const design = createDefaultDesignSystem('proj_preview');
-  const target = new URL('https://preview.totalum-project.com/demo/site/');
-  const html = injectDesignSystemIntoPreviewHtml({
-    html: '<html><head><link rel="stylesheet" href="/demo/site/assets/site.css"></head><body><a href="/demo/site/about">About</a><a href="/other/page">Outside</a></body></html>',
-    design,
-    targetUrl: target,
-    proxyBaseUrl: '/api/totalum/design-preview/proj_preview',
-    token: 'tok',
-    snapshotId: null,
-    basePath: '/demo/site',
-  });
-  assert.match(html, /path=%2Fassets%2Fsite\.css/);
-  assert.match(html, /path=%2Fabout/);
-  // A link outside the preview base path is not proxied.
-  assert.match(html, /href="\/other\/page"/);
-  assert.doesNotMatch(html, /path=%2Fother%2Fpage/);
 });
 
 test('extractTotalumPreviewUrl reads the nested preview object and rejects bad URLs', () => {

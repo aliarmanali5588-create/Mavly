@@ -13,7 +13,6 @@ import {
   Monitor,
   Moon,
   MoreHorizontal,
-  Palette,
   RotateCw,
   Share2,
   Smartphone,
@@ -110,8 +109,6 @@ export interface WorkspaceHeaderProps {
   onResetWorkspace?: () => void;
 
   // Unified Preview Controls
-  onOpenStylePanel: () => void;
-  isStyleOpen: boolean;
   onRefreshPreview: () => void;
   refreshCount: number;
   activePage: PreviewPageId;
@@ -137,8 +134,6 @@ export const WorkspaceHeader: React.FC<WorkspaceHeaderProps> = ({
   onOpenDomains,
   projectTitle,
   onNavigateExternal,
-  onOpenStylePanel,
-  isStyleOpen,
   onRefreshPreview,
   activePage,
   onSelectPage,
@@ -439,29 +434,7 @@ export const WorkspaceHeader: React.FC<WorkspaceHeaderProps> = ({
     dropdownAlignClass: string
   ) => (
     <div className="flex shrink-0 items-center gap-1 sm:gap-1.5">
-      {/* 1. Style Button */}
-      <button
-        type="button"
-        onClick={onOpenStylePanel}
-        aria-pressed={isStyleOpen}
-        title="Style & Theme Editor"
-        aria-label="Open Style editor"
-        className={`inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border px-2 text-[12.5px] font-medium transition-colors duration-150 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)] sm:px-2.5 ${
-          isStyleOpen
-            ? 'border-[var(--color-accent)] bg-[var(--color-accent-tint)] text-[var(--color-text-primary)]'
-            : 'border-[var(--color-border)] bg-[var(--color-surface)] text-[var(--color-text-secondary)] hover:border-[var(--color-accent)]/45 hover:text-[var(--color-text-primary)]'
-        }`}
-      >
-        <Palette
-          className={`h-3.5 w-3.5 ${
-            isStyleOpen ? 'text-[var(--color-accent)]' : 'text-[var(--color-text-muted)]'
-          }`}
-          strokeWidth={1.85}
-        />
-        <span className="hidden sm:inline">Style</span>
-      </button>
-
-      {/* 2. Reload Button with subtle spin feedback */}
+      {/* 1. Reload Button with subtle spin feedback */}
       <button
         type="button"
         disabled={isReloading}

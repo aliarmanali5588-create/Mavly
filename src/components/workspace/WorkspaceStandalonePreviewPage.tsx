@@ -1,28 +1,17 @@
 import React, { useMemo, useState } from 'react';
 import { IllustrativeWebsitePreview } from './IllustrativeWebsitePreview';
 import {
+  DEFAULT_COLOR_PALETTE,
+  DEFAULT_FONT_PRESET,
+  DEFAULT_THEME_PRESET,
   INITIAL_SITE_SETTINGS,
   PREVIEW_PAGES,
   WORKSPACE_PREVIEW_STORAGE_KEY,
   type PreviewPageId,
   type WorkspaceSiteSettings,
 } from './workspaceData';
-import {
-  createDefaultDesignSystem,
-  parseDesignSystemInput,
-  type ProjectDesignSystem,
-} from '../../../shared/designSystem';
-import {
-  fontViewFromDesign,
-  paletteViewFromDesign,
-  themeViewFromDesign,
-} from './designSystemView';
 
 interface SavedPreviewSnapshot {
-  themeId?: string;
-  paletteId?: string;
-  fontId?: string;
-  designSystem?: unknown;
   siteSettings?: WorkspaceSiteSettings;
 }
 
@@ -50,19 +39,6 @@ export const WorkspaceStandalonePreviewPage: React.FC = () => {
 
   const [activePage, setActivePage] = useState<PreviewPageId>(initialPage);
 
-  const designSystem: ProjectDesignSystem = (() => {
-    if (snapshot.designSystem) {
-      const parsed = parseDesignSystemInput(snapshot.designSystem, {
-        projectId: 'sample',
-        fallback: createDefaultDesignSystem('sample'),
-      });
-      if (parsed.ok) return parsed.value;
-    }
-    return createDefaultDesignSystem('sample');
-  })();
-  const selectedTheme = themeViewFromDesign(designSystem);
-  const selectedPalette = paletteViewFromDesign(designSystem);
-  const selectedFont = fontViewFromDesign(designSystem);
   const siteSettings: WorkspaceSiteSettings =
     snapshot.siteSettings ?? INITIAL_SITE_SETTINGS;
 
@@ -89,9 +65,9 @@ export const WorkspaceStandalonePreviewPage: React.FC = () => {
       <IllustrativeWebsitePreview
         activePage={activePage}
         onNavigatePage={handleNavigatePage}
-        theme={selectedTheme}
-        palette={selectedPalette}
-        font={selectedFont}
+        theme={DEFAULT_THEME_PRESET}
+        palette={DEFAULT_COLOR_PALETTE}
+        font={DEFAULT_FONT_PRESET}
         siteSettings={siteSettings}
         isMobileDevice={false}
         refreshVersion={0}

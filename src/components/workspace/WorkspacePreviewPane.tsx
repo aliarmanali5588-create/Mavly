@@ -3,6 +3,9 @@ import { motion, useReducedMotion } from 'motion/react';
 import { ExternalLink, Loader2, RefreshCw } from 'lucide-react';
 import { IllustrativeWebsitePreview } from './IllustrativeWebsitePreview';
 import {
+  DEFAULT_COLOR_PALETTE,
+  DEFAULT_FONT_PRESET,
+  DEFAULT_THEME_PRESET,
   type ColorPalettePreset,
   type FontPreset,
   type PreviewDevice,
@@ -24,9 +27,9 @@ interface WorkspacePreviewPaneProps {
   activePage: PreviewPageId;
   onSelectPage: (page: PreviewPageId) => void;
   device: PreviewDevice;
-  theme: ThemePreset;
-  palette: ColorPalettePreset;
-  font: FontPreset;
+  theme?: ThemePreset;
+  palette?: ColorPalettePreset;
+  font?: FontPreset;
   siteSettings: WorkspaceSiteSettings;
   refreshCount: number;
   isLiveProject?: boolean;
@@ -41,9 +44,9 @@ export const WorkspacePreviewPane: React.FC<WorkspacePreviewPaneProps> = ({
   activePage,
   onSelectPage,
   device,
-  theme,
-  palette,
-  font,
+  theme = DEFAULT_THEME_PRESET,
+  palette = DEFAULT_COLOR_PALETTE,
+  font = DEFAULT_FONT_PRESET,
   siteSettings,
   refreshCount,
   isLiveProject = false,
@@ -54,9 +57,6 @@ export const WorkspacePreviewPane: React.FC<WorkspacePreviewPaneProps> = ({
   onRetryLivePreview,
 }) => {
   const shouldReduceMotion = useReducedMotion();
-  const isSignedDesignPreview =
-    Boolean(livePreviewUrl) &&
-    livePreviewUrl!.startsWith('/api/totalum/design-preview');
 
   const getContainerMaxWidth = (): string | number => {
     if (device === 'desktop') return '100%';
@@ -90,21 +90,12 @@ export const WorkspacePreviewPane: React.FC<WorkspacePreviewPaneProps> = ({
         }`}
       >
         {isLiveProject ? (
-          livePreviewUrl &&
-          (livePreviewState === 'ready' || isSignedDesignPreview) ? (
+          livePreviewUrl && livePreviewState === 'ready' ? (
             <iframe
               key={`${livePreviewUrl}-${refreshCount}`}
               src={livePreviewUrl}
               title={`${projectLabel} live preview`}
-              // The same-origin design preview proxy must not get
-              // allow-same-origin, or generated site scripts could access the
-              // Mavly workspace origin. Direct Totalum origins stay isolated
-              // by their cross-origin URL.
-              sandbox={
-                livePreviewUrl.startsWith('/api/totalum/design-preview')
-                  ? 'allow-scripts allow-forms allow-popups allow-modals'
-                  : 'allow-scripts allow-same-origin allow-forms allow-popups allow-modals'
-              }
+              sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-modals"
               referrerPolicy="no-referrer"
               className="h-full min-h-[600px] w-full flex-1 border-0 bg-[#FFFFFF]"
             />

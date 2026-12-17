@@ -3,7 +3,6 @@ import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import type { ChatStatus, UIMessage } from 'ai';
 import {
   ChevronDown,
-  ChevronLeft,
   ChevronRight,
   FileText,
   Folder,
@@ -13,9 +12,7 @@ import { AgentChat } from '../agent-elements/agent-chat';
 import { Markdown } from '../agent-elements/markdown';
 import type { AgentBridgeSnapshot } from '../../services/totalumApi';
 import {
-  COLOR_PALETTE_PRESETS,
   SITE_STRUCTURE_NODES,
-  type ColorPalettePreset,
   type PreviewPageId,
   type WorkspaceMessage,
 } from './workspaceData';
@@ -30,8 +27,6 @@ const EmptyInputSlot: React.FC = () => null;
 
 interface WorkspaceConversationProps {
   messages: WorkspaceMessage[];
-  selectedPalette: ColorPalettePreset;
-  onSelectPalette: (palette: ColorPalettePreset) => void;
   activePreviewPage: PreviewPageId;
   onSelectPreviewPage: (page: PreviewPageId) => void;
   isLiveProject?: boolean;
@@ -47,8 +42,6 @@ interface WorkspaceConversationProps {
 
 export const WorkspaceConversation: React.FC<WorkspaceConversationProps> = ({
   messages,
-  selectedPalette,
-  onSelectPalette,
   activePreviewPage,
   onSelectPreviewPage,
   isLiveProject = false,
@@ -86,18 +79,6 @@ export const WorkspaceConversation: React.FC<WorkspaceConversationProps> = ({
     }
     prevCountRef.current = messages.length;
   }, [isLiveProject, messages.length, shouldReduceMotion]);
-
-  const currentPaletteIndex = Math.max(
-    0,
-    COLOR_PALETTE_PRESETS.findIndex((p) => p.id === selectedPalette.id)
-  );
-
-  const handleCyclePalette = (delta: number) => {
-    const nextIdx =
-      (currentPaletteIndex + delta + COLOR_PALETTE_PRESETS.length) %
-      COLOR_PALETTE_PRESETS.length;
-    onSelectPalette(COLOR_PALETTE_PRESETS[nextIdx]);
-  };
 
   const toggleNode = (id: string) => {
     setExpandedPages((prev) => ({ ...prev, [id]: !prev[id] }));
@@ -231,91 +212,9 @@ export const WorkspaceConversation: React.FC<WorkspaceConversationProps> = ({
               </div>
             </div>
 
-            {/* Embedded Visual Direction Cards (Initial Assistant Response) */}
-            {msg.includesVisualDirection && (
+            {/* Embedded Site Structure Hierarchy (Initial Assistant Response) */}
+            {msg.includesSiteStructure && (
               <div className="space-y-3.5 pl-0 sm:pl-9">
-                {/* C. Color Palette Visualization */}
-                <section
-                  aria-label="Color palette visualization"
-                  className="rounded-xl border border-[var(--color-border)] bg-[var(--color-surface-elevated)] p-3.5"
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="min-w-0">
-                      <h3 className="text-[12.5px] font-semibold text-[var(--color-text-primary)]">
-                        Color Palette
-                      </h3>
-                      <p className="text-[11.5px] text-[var(--color-text-muted)]">
-                        {selectedPalette.name} · {currentPaletteIndex + 1} of{' '}
-                        {COLOR_PALETTE_PRESETS.length}
-                      </p>
-                    </div>
-
-                    <div className="flex items-center gap-1">
-                      <button
-                        type="button"
-                        onClick={() => handleCyclePalette(-1)}
-                        aria-label="Previous color palette"
-                        className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg border border-[var(--color-border)] bg-[var(--color-surface-subtle)] text-[var(--color-text-secondary)] transition-colors duration-150 hover:border-[var(--color-accent)]/50 hover:text-[var(--color-text-primary)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)]"
-                      >
-                        <ChevronLeft className="h-3.5 w-3.5" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleCyclePalette(1)}
-                        aria-label="Next color palette"
-                        className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg border border-[var(--color-border)] bg-[var(--color-surface-subtle)] text-[var(--color-text-secondary)] transition-colors duration-150 hover:border-[var(--color-accent)]/50 hover:text-[var(--color-text-primary)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)]"
-                      >
-                        <ChevronRight className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-                  </div>
-
-                  {/* Large Palette Preview Strip */}
-                  <AnimatePresence mode="wait" initial={false}>
-                    <motion.div
-                      key={selectedPalette.id}
-                      initial={shouldReduceMotion ? false : { opacity: 0.5 }}
-                      animate={{ opacity: 1 }}
-                      exit={shouldReduceMotion ? undefined : { opacity: 0.5 }}
-                      transition={{ duration: 0.18, ease: easeMinimal }}
-                      className="mt-3"
-                    >
-                      <div className="flex h-10 w-full overflow-hidden rounded-lg border border-[var(--color-border)]">
-                        {selectedPalette.swatches.map((swatch) => (
-                          <div
-                            key={`${selectedPalette.id}-bar-${swatch.label}`}
-                            className="flex-1"
-                            style={{ backgroundColor: swatch.hex }}
-                            title={`${swatch.label}: ${swatch.hex}`}
-                          />
-                        ))}
-                      </div>
-
-                      {/* Individual Color Swatches + Hex Labels */}
-                      <div className="mt-3 grid grid-cols-5 gap-1.5">
-                        {selectedPalette.swatches.map((swatch) => (
-                          <div
-                            key={`${selectedPalette.id}-swatch-${swatch.label}`}
-                            className="min-w-0 text-center"
-                          >
-                            <div
-                              className="mx-auto h-6 w-full rounded-md border border-[var(--color-border-strong)]"
-                              style={{ backgroundColor: swatch.hex }}
-                            />
-                            <p className="mt-1 truncate text-[10px] font-medium text-[var(--color-text-secondary)]">
-                              {swatch.label}
-                            </p>
-                            <p className="truncate font-mono text-[9.5px] text-[var(--color-text-muted)]">
-                              {swatch.hex}
-                            </p>
-                          </div>
-                        ))}
-                      </div>
-                    </motion.div>
-                  </AnimatePresence>
-                </section>
-
-                {/* D. Site Structure Hierarchy */}
                 <section
                   aria-label="Site structure"
                   className="rounded-xl border border-[var(--color-border)] bg-[var(--color-surface-elevated)] p-3.5"
