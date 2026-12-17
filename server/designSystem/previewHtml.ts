@@ -50,13 +50,22 @@ function rewriteUrl(
     return value;
   }
   if (resolved.origin !== targetUrl.origin) return value;
+  // Always emit an origin-relative pathname. Express parses req.query with
+  // qs, which decodes "+" as a space: if this ever emitted an absolute URL
+  // (or a path containing a literal "+"), the proxy's rawPath validation
+  // would reject the request with "Invalid preview path." Keep the emitted
+  // path strictly root-relative so validation and encoding can never diverge.
+  const rootRelative = `${resolved.pathname}${resolved.search}`;
+  if (!rootRelative.startsWith('/') || rootRelative.startsWith('//')) {
+    return value;
+  }
   const base = options.proxyBaseUrl.startsWith('/')
     ? options.proxyBaseUrl
     : new URL(options.proxyBaseUrl).pathname;
   const params = new URLSearchParams();
   params.set('token', options.token);
   if (options.snapshotId) params.set('snapshot', options.snapshotId);
-  params.set('path', `${resolved.pathname}${resolved.search}`);
+  params.set('path', rootRelative);
   return `${base}?${params.toString()}`;
 }
 
