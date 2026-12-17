@@ -1,12 +1,12 @@
 /**
- * Regression tests A–J for the plan-switching fix, driven through the real
- * HTTP route (POST /api/billing/checkout) rather than the service layer.
+ * Regression tests A–J for the one-active-subscription policy, driven through
+ * the real HTTP route (POST /api/billing/checkout) rather than the service
+ * layer.
  *
- * The bug this locks down: an active Starter subscriber clicking the Starter
- * card on the pricing page posted `{ plan: 'starter' }` to /checkout and got
- * SUBSCRIPTION_ALREADY_ACTIVE. The server must answer that request with a
- * clear already-active error and never open a second subscription, while a
- * request for a DIFFERENT plan must go through the provider plan-change path.
+ * Once a paid plan is active, every other subscription checkout / plan change
+ * must be rejected with HTTP 409 `ACTIVE_SUBSCRIPTION_LOCKED` before any
+ * provider call, payment session, entitlement write or credit grant. Scheduled
+ * cancellation does not unlock plans until the paid period ends.
  *
  * Supabase and Dodo are stubbed over HTTP so no network or database is needed.
  */
@@ -417,134 +417,22 @@ function seedActiveStarter(state: StubState, cycle: 'monthly' | 'yearly' = 'mont
   });
 }
 
-// ---------------------------------------------------------------------------
-// A — Starter → Pro executes a Pro plan change, not SUBSCRIPTION_ALREADY_ACTIVE
-// ---------------------------------------------------------------------------
-test('Test A: Starter subscriber requesting Pro runs a provider plan change', async () => {
-  const state = makeState();
-  seedActiveStarter(state);
+const LOCKED_CODE = 'ACTIVE_SUBSCRIPTION_LOCKED';
+const LOCKED_MESSAGE =
+  'You already have an active subscription. Plan changes are unavailable until your current billing period ends.';
 
-  await withServer(state, async (baseUrl) => {
-    const res = await postCheckout(baseUrl, { plan: 'pro', cycle: 'monthly' });
+function assertSubscriptionLocked(res: { status: number; body: Row }) {
+  assert.equal(res.status, 409);
+  assert.equal(res.body.success, false);
+  assert.equal(res.body.code, LOCKED_CODE);
+  assert.equal(res.body.message, LOCKED_MESSAGE);
+  const errors = res.body.errors as Row;
+  assert.equal(errors.errorCode, LOCKED_CODE);
+  assert.equal(errors.errorMessage, LOCKED_MESSAGE);
+  assert.equal(res.body.data, null);
+}
 
-    assert.notEqual(res.status, 409);
-    const errors = res.body.errors as Row | null;
-    assert.notEqual(errors?.errorCode, 'SUBSCRIPTION_ALREADY_ACTIVE');
-
-    const change = state.dodoRequests.find((r) =>
-      r.path.endsWith('/change-plan')
-    );
-    assert.ok(change, 'expected a Dodo change-plan call');
-    assert.equal(change.body.product_id, 'pdt_pro_monthly');
-    assert.equal(
-      state.dodoRequests.some((r) => r.path === '/checkouts'),
-      false,
-      'must not create a second subscription checkout'
-    );
-  });
-});
-
-// ---------------------------------------------------------------------------
-// B — Starter → Agency executes an Agency plan change
-// ---------------------------------------------------------------------------
-test('Test B: Starter subscriber requesting Agency runs an Agency plan change', async () => {
-  const state = makeState();
-  seedActiveStarter(state);
-
-  await withServer(state, async (baseUrl) => {
-    const res = await postCheckout(baseUrl, { plan: 'agency', cycle: 'monthly' });
-
-    assert.notEqual(res.status, 409);
-    const change = state.dodoRequests.find((r) =>
-      r.path.endsWith('/change-plan')
-    );
-    assert.ok(change, 'expected a Dodo change-plan call');
-    assert.equal(change.body.product_id, 'pdt_agency_monthly');
-    assert.equal(
-      state.dodoRequests.some((r) => r.path === '/checkouts'),
-      false
-    );
-  });
-});
-
-// ---------------------------------------------------------------------------
-// C — Selecting Starter while Starter is active: clear error, no new sub
-// ---------------------------------------------------------------------------
-test('Test C: Starter subscriber requesting Starter gets already-active, no new subscription', async () => {
-  const state = makeState();
-  seedActiveStarter(state);
-
-  await withServer(state, async (baseUrl) => {
-    const res = await postCheckout(baseUrl, { plan: 'starter', cycle: 'monthly' });
-
-    assert.equal(res.status, 409);
-    const errors = res.body.errors as Row;
-    assert.equal(errors.errorCode, 'SUBSCRIPTION_ALREADY_ACTIVE');
-    assert.match(String(errors.errorMessage), /Starter subscription is already active/);
-
-    assert.equal(
-      state.dodoRequests.length,
-      0,
-      'no provider call should be made for the already-active plan'
-    );
-    assert.equal(state.subscriptions.length, 1);
-  });
-});
-
-// ---------------------------------------------------------------------------
-// D — Provider plan change fails: Starter unchanged, no duplicate checkout
-// ---------------------------------------------------------------------------
-test('Test D: provider change-plan failure keeps Starter and opens no second checkout', async () => {
-  const state = makeState();
-  seedActiveStarter(state);
-  state.changePlanStatus = 500;
-
-  await withServer(state, async (baseUrl) => {
-    const res = await postCheckout(baseUrl, { plan: 'pro', cycle: 'monthly' });
-
-    assert.ok(res.status >= 400, 'expected an error status');
-    const errors = res.body.errors as Row;
-    assert.notEqual(errors.errorCode, 'SUBSCRIPTION_ALREADY_ACTIVE');
-
-    assert.equal(
-      state.dodoRequests.some((r) => r.path === '/checkouts'),
-      false,
-      'must not fall through to createSubscriptionCheckout'
-    );
-    assert.equal(state.subscriptions.length, 1);
-    assert.equal(state.subscriptions[0].plan, 'Starter');
-  });
-});
-
-// ---------------------------------------------------------------------------
-// E — Provider confirms Pro: Pro active, 150 credits once, wallet preserved
-// ---------------------------------------------------------------------------
-test('Test E: provider confirmation moves subscription and entitlement to Pro', async () => {
-  const state = makeState();
-  seedActiveStarter(state);
-  state.providerProductAfterChange = 'pdt_pro_monthly';
-
-  await withServer(state, async (baseUrl) => {
-    const res = await postCheckout(baseUrl, { plan: 'pro', cycle: 'monthly' });
-    assert.ok(res.status < 400, `unexpected status ${res.status}`);
-
-    // The route reconciles the subscription after a successful change, so the
-    // stored subscription and the entitlement row both name Pro.
-    const sub = state.subscriptions[0];
-    assert.equal(sub.plan, 'Pro');
-    assert.equal(sub.provider_product_id, 'pdt_pro_monthly');
-    assert.equal(state.entitlements[0].plan, 'Pro');
-
-    // The 150-credit grant and its once-only idempotency are covered at the
-    // service layer in scripts/plan-switching-and-credits.test.ts (tests D–F).
-  });
-});
-
-// ---------------------------------------------------------------------------
-// I — Old checkout session carrying Starter metadata while Pro is current
-// ---------------------------------------------------------------------------
-test('Test I: stale Starter checkout metadata cannot override an active Pro subscription', async () => {
-  const state = makeState();
+function seedPro(state: StubState) {
   const periodEnd = new Date(Date.now() + 20 * 24 * 3600_000).toISOString();
   state.subscriptions.push({
     provider_subscription_id: 'sub_pro_1',
@@ -564,7 +452,112 @@ test('Test I: stale Starter checkout metadata cannot override an active Pro subs
     billing_cycle: 'monthly',
     current_period_end: periodEnd,
   });
-  // An old session row that still names Starter.
+}
+
+// ---------------------------------------------------------------------------
+// A — Active Starter requesting Pro is rejected before any provider call
+// ---------------------------------------------------------------------------
+test('Test A: active Starter subscriber cannot checkout Pro', async () => {
+  const state = makeState();
+  seedActiveStarter(state);
+
+  await withServer(state, async (baseUrl) => {
+    const res = await postCheckout(baseUrl, { plan: 'pro', cycle: 'monthly' });
+    assertSubscriptionLocked(res);
+    assert.equal(state.dodoRequests.length, 0);
+    assert.equal(state.subscriptions.length, 1);
+    assert.equal(state.subscriptions[0].plan, 'Starter');
+    assert.equal(state.entitlements.length, 1);
+    assert.equal(state.entitlements[0].plan, 'Starter');
+    assert.equal(state.checkoutSessions.length, 0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// B — Active Starter requesting Agency is rejected before any provider call
+// ---------------------------------------------------------------------------
+test('Test B: active Starter subscriber cannot checkout Agency', async () => {
+  const state = makeState();
+  seedActiveStarter(state);
+
+  await withServer(state, async (baseUrl) => {
+    const res = await postCheckout(baseUrl, { plan: 'agency', cycle: 'monthly' });
+    assertSubscriptionLocked(res);
+    assert.equal(state.dodoRequests.length, 0);
+    assert.equal(state.checkoutSessions.length, 0);
+    assert.equal(state.subscriptions.length, 1);
+    assert.equal(state.entitlements.length, 1);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// C — Active Starter requesting Starter (same plan) is also locked cleanly
+// ---------------------------------------------------------------------------
+test('Test C: active Starter subscriber cannot open another Starter subscription', async () => {
+  const state = makeState();
+  seedActiveStarter(state);
+
+  await withServer(state, async (baseUrl) => {
+    const res = await postCheckout(baseUrl, { plan: 'starter', cycle: 'monthly' });
+
+    assertSubscriptionLocked(res);
+    assert.equal(state.dodoRequests.length, 0);
+    assert.equal(state.subscriptions.length, 1);
+    assert.equal(state.entitlements.length, 1);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// D — Existing subscription kept untouched and no second checkout opened
+// ---------------------------------------------------------------------------
+test('Test D: rejected plan request keeps the existing subscription untouched', async () => {
+  const state = makeState();
+  seedActiveStarter(state);
+  state.changePlanStatus = 500;
+
+  await withServer(state, async (baseUrl) => {
+    const res = await postCheckout(baseUrl, { plan: 'pro', cycle: 'monthly' });
+
+    assertSubscriptionLocked(res);
+    assert.equal(
+      state.dodoRequests.some((r) => r.path === '/checkouts'),
+      false
+    );
+    assert.equal(
+      state.dodoRequests.some((r) => r.path.endsWith('/change-plan')),
+      false
+    );
+    assert.equal(state.subscriptions.length, 1);
+    assert.equal(state.subscriptions[0].plan, 'Starter');
+    assert.equal(state.entitlements[0].plan, 'Starter');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// E — No provider reconciliation or plan mutation happens on rejected switch
+// ---------------------------------------------------------------------------
+test('Test E: rejected plan switch cannot move subscription or entitlement', async () => {
+  const state = makeState();
+  seedActiveStarter(state);
+  state.providerProductAfterChange = 'pdt_pro_monthly';
+
+  await withServer(state, async (baseUrl) => {
+    const res = await postCheckout(baseUrl, { plan: 'pro', cycle: 'monthly' });
+    assertSubscriptionLocked(res);
+
+    assert.equal(state.subscriptions[0].plan, 'Starter');
+    assert.equal(state.subscriptions[0].provider_product_id, 'pdt_starter_monthly');
+    assert.equal(state.entitlements[0].plan, 'Starter');
+    assert.equal(state.dodoRequests.length, 0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// I — Stale checkout metadata cannot bypass the lock
+// ---------------------------------------------------------------------------
+test('Test I: stale Starter checkout metadata cannot bypass active Pro lock', async () => {
+  const state = makeState();
+  seedPro(state);
   state.checkoutSessions.push({
     id: 'cs_old_starter',
     provider_subscription_id: 'sub_pro_1',
@@ -578,63 +571,34 @@ test('Test I: stale Starter checkout metadata cannot override an active Pro subs
   });
 
   await withServer(state, async (baseUrl) => {
-    // Asking for Starter while Pro is active must be treated as a plan change
-    // away from Pro, never as "Starter is already active".
     const res = await postCheckout(baseUrl, { plan: 'starter', cycle: 'monthly' });
-    const errors = res.body.errors as Row | null;
-    assert.notEqual(
-      errors?.errorCode,
-      'SUBSCRIPTION_ALREADY_ACTIVE',
-      'stale Starter metadata must not make Starter look already active'
-    );
+    assertSubscriptionLocked(res);
+    assert.equal(state.dodoRequests.length, 0);
+    assert.equal(state.subscriptions.length, 1);
+    assert.equal(state.subscriptions[0].plan, 'Pro');
   });
 });
 
 // ---------------------------------------------------------------------------
-// J — Switch Pro to Agency
+// J — Active Pro requesting Agency is rejected
 // ---------------------------------------------------------------------------
-test('Test J: Pro subscriber switching to Agency runs an Agency plan change', async () => {
+test('Test J: active Pro subscriber cannot checkout Agency', async () => {
   const state = makeState();
-  const periodEnd = new Date(Date.now() + 20 * 24 * 3600_000).toISOString();
-  state.subscriptions.push({
-    provider_subscription_id: 'sub_pro_1',
-    user_id: USER_ID,
-    plan: 'Pro',
-    status: 'active',
-    billing_cycle: 'monthly',
-    provider_product_id: 'pdt_pro_monthly',
-    current_period_end: periodEnd,
-  });
-  state.entitlements.push({
-    mavly_user_id: USER_ID,
-    plan: 'Pro',
-    status: 'active',
-    provider: 'dodo',
-    provider_subscription_id: 'sub_pro_1',
-    billing_cycle: 'monthly',
-    current_period_end: periodEnd,
-  });
+  seedPro(state);
 
   await withServer(state, async (baseUrl) => {
     const res = await postCheckout(baseUrl, { plan: 'agency', cycle: 'monthly' });
-
-    assert.notEqual(res.status, 409);
-    const change = state.dodoRequests.find((r) =>
-      r.path.endsWith('/change-plan')
-    );
-    assert.ok(change, 'expected a Dodo change-plan call');
-    assert.equal(change.body.product_id, 'pdt_agency_monthly');
-    assert.equal(
-      state.dodoRequests.some((r) => r.path === '/checkouts'),
-      false
-    );
+    assertSubscriptionLocked(res);
+    assert.equal(state.dodoRequests.length, 0);
+    assert.equal(state.subscriptions.length, 1);
+    assert.equal(state.subscriptions[0].plan, 'Pro');
   });
 });
 
 // ---------------------------------------------------------------------------
-// Extra: active subscription with no provider id must not fall through
+// Extra: active subscription without a provider id is still locked
 // ---------------------------------------------------------------------------
-test('Active subscription without a provider id never opens a second checkout', async () => {
+test('Active subscription without a provider id is rejected without opening checkout', async () => {
   const state = makeState();
   const periodEnd = new Date(Date.now() + 20 * 24 * 3600_000).toISOString();
   state.entitlements.push({
@@ -650,13 +614,82 @@ test('Active subscription without a provider id never opens a second checkout', 
   await withServer(state, async (baseUrl) => {
     const res = await postCheckout(baseUrl, { plan: 'pro', cycle: 'monthly' });
 
-    assert.equal(res.status, 409);
-    const errors = res.body.errors as Row;
-    assert.equal(errors.errorCode, 'SUBSCRIPTION_CHANGE_UNAVAILABLE');
+    assertSubscriptionLocked(res);
+    assert.equal(state.dodoRequests.length, 0);
+    assert.equal(state.subscriptions.length, 0);
+    assert.equal(state.entitlements.length, 1);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Extra: scheduled cancellation still locks until the period actually ends
+// ---------------------------------------------------------------------------
+test('Scheduled cancellation still locks plan switching until period end', async () => {
+  const state = makeState();
+  const periodEnd = new Date(Date.now() + 10 * 24 * 3600_000).toISOString();
+  state.subscriptions.push({
+    provider_subscription_id: 'sub_cancel_1',
+    user_id: USER_ID,
+    plan: 'Starter',
+    status: 'cancelled',
+    billing_cycle: 'monthly',
+    provider_product_id: 'pdt_starter_monthly',
+    current_period_end: periodEnd,
+    cancel_at_next_billing_date: true,
+  });
+  state.entitlements.push({
+    mavly_user_id: USER_ID,
+    plan: 'Starter',
+    status: 'cancelled',
+    provider: 'dodo',
+    provider_subscription_id: 'sub_cancel_1',
+    billing_cycle: 'monthly',
+    current_period_end: periodEnd,
+    cancel_at_next_billing_date: true,
+  });
+
+  await withServer(state, async (baseUrl) => {
+    const res = await postCheckout(baseUrl, { plan: 'pro', cycle: 'monthly' });
+    assertSubscriptionLocked(res);
+    assert.equal(state.dodoRequests.length, 0);
+    assert.equal(state.subscriptions.length, 1);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Extra: after the paid period expires a new plan can be selected again
+// ---------------------------------------------------------------------------
+test('Expired subscription allows selecting a new plan after period end', async () => {
+  const state = makeState();
+  const pastEnd = new Date(Date.now() - 24 * 3600_000).toISOString();
+  state.subscriptions.push({
+    provider_subscription_id: 'sub_expired_1',
+    user_id: USER_ID,
+    plan: 'Starter',
+    status: 'expired',
+    billing_cycle: 'monthly',
+    provider_product_id: 'pdt_starter_monthly',
+    current_period_end: pastEnd,
+  });
+  state.entitlements.push({
+    mavly_user_id: USER_ID,
+    plan: 'Starter',
+    status: 'expired',
+    provider: 'dodo',
+    provider_subscription_id: 'sub_expired_1',
+    billing_cycle: 'monthly',
+    current_period_end: pastEnd,
+  });
+
+  await withServer(state, async (baseUrl) => {
+    const res = await postCheckout(baseUrl, { plan: 'pro', cycle: 'monthly' });
+    assert.equal(res.status, 200);
+    const data = res.body.data as Row;
+    assert.equal(data.plan, 'pro');
+    assert.equal(data.billingCycle, 'monthly');
     assert.equal(
-      state.dodoRequests.some((r) => r.path === '/checkouts'),
-      false,
-      'must not create a second subscription'
+      state.dodoRequests.filter((r) => r.path === '/checkouts').length,
+      1
     );
   });
 });

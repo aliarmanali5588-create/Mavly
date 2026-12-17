@@ -557,6 +557,15 @@ export const MavlyCheckoutProvider: React.FC<MavlyCheckoutProviderProps> = ({
           setPhase('redirecting');
           window.location.assign(checkout.checkoutUrl);
         } catch (err) {
+          if (
+            err instanceof BillingApiError &&
+            err.code === 'ACTIVE_SUBSCRIPTION_LOCKED'
+          ) {
+            setMessage(null);
+            setPhase('idle');
+            window.dispatchEvent(new CustomEvent('mavly:subscription-locked'));
+            return;
+          }
           const detail =
             err instanceof BillingApiError
               ? err.message
@@ -661,6 +670,19 @@ export const MavlyCheckoutProvider: React.FC<MavlyCheckoutProviderProps> = ({
         window.dispatchEvent(new CustomEvent('mavly:credits-updated'));
         return true;
       } catch (err) {
+        if (
+          err instanceof BillingApiError &&
+          err.code === 'ACTIVE_SUBSCRIPTION_LOCKED'
+        ) {
+          setPhase('idle');
+          setMessage(null);
+          window.dispatchEvent(new CustomEvent('mavly:subscription-locked'));
+          return {
+            ok: false,
+            code: err.code,
+            message: err.message,
+          };
+        }
         if (
           err instanceof BillingApiError &&
           (err.code === 'PREVIEW_PRICE_CHANGED' ||

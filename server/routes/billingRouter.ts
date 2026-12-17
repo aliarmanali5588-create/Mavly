@@ -44,6 +44,13 @@ import {
   prorationMinorUnitTolerance,
   type PlanChangePreviewSnapshotRecord,
 } from '../payments/previewStore.ts';
+import {
+  ACTIVE_SUBSCRIPTION_LOCKED_CODE,
+  ACTIVE_SUBSCRIPTION_LOCKED_MESSAGE,
+  acquireSubscriptionCheckoutLock,
+  loadSubscriptionLockState,
+  releaseSubscriptionCheckoutLock,
+} from '../payments/subscriptionLock.ts';
 
 /**
  * Mavly billing API.
@@ -70,6 +77,25 @@ function sendError(
 ): void {
   if (status === 401) res.setHeader('WWW-Authenticate', 'Bearer');
   res.status(status).json({ errors: { errorCode, errorMessage }, data: null });
+}
+
+/**
+ * Consistent 409 response for the one-active-subscription policy. Exposes both
+ * the flat contract (`success`/`code`/`message`) and the router's existing
+ * `errors` envelope so every client can read it.
+ */
+function sendSubscriptionLockedError(res: Response): void {
+  res.setHeader('Cache-Control', 'no-store');
+  res.status(409).json({
+    success: false,
+    code: ACTIVE_SUBSCRIPTION_LOCKED_CODE,
+    message: ACTIVE_SUBSCRIPTION_LOCKED_MESSAGE,
+    errors: {
+      errorCode: ACTIVE_SUBSCRIPTION_LOCKED_CODE,
+      errorMessage: ACTIVE_SUBSCRIPTION_LOCKED_MESSAGE,
+    },
+    data: null,
+  });
 }
 
 /** Only same-origin browser clients may open a checkout for a user. */
@@ -772,217 +798,48 @@ export function createBillingRouter(config: ServerConfig): Router {
       return;
     }
 
-    // Block duplicate subscriptions cleanly: an active/trialing subscriber on
-    // ANY plan must change their existing subscription rather than creating a
-    // second overlapping Dodo subscription.
+    // One active subscription = no further plan switching. Every subscription
+    // purchase (first-time or active subscriber) goes through this gate before
+    // any provider product lookup, checkout session or plan change is created.
+    // The in-flight reservation closes the race where two simultaneous requests
+    // both observe "no active subscription" before either finishes.
+    const checkoutLockToken = acquireSubscriptionCheckoutLock(auth.user.id);
+    if (!checkoutLockToken) {
+      sendSubscriptionLockedError(res);
+      return;
+    }
+    let checkoutLockReleased = false;
+    const releaseCheckoutLock = () => {
+      if (checkoutLockReleased) return;
+      checkoutLockReleased = true;
+      releaseSubscriptionCheckoutLock(auth.user.id, checkoutLockToken);
+    };
+    res.once('finish', releaseCheckoutLock);
+    res.once('close', releaseCheckoutLock);
+
     const { client: adminClient } = getSupabaseAdminClient(config);
     const db = adminClient ?? auth.client;
 
-    const [{ data: existingSub }, { data: existingEntitlement }, { data: customerMap }] =
-      await Promise.all([
-        db
-          .from('mavly_subscriptions')
-          .select('provider_subscription_id, status, plan, billing_cycle, current_period_end')
-          .eq('user_id', auth.user.id)
-          .in('status', ['active', 'trialing'])
-          .order('created_at', { ascending: false })
-          .limit(1),
-        db
-          .from('mavly_billing_entitlements')
-          .select('plan, status, billing_cycle, provider_subscription_id, current_period_end')
-          .eq('mavly_user_id', auth.user.id)
-          .maybeSingle(),
-        db
-          .from('mavly_dodo_customers')
-          .select('provider_customer_id')
-          .eq('mavly_user_id', auth.user.id)
-          .maybeSingle(),
-      ]);
-
-    const subRow = Array.isArray(existingSub)
-      ? (existingSub[0] as Record<string, unknown> | undefined)
-      : undefined;
-    const entRow = existingEntitlement as Record<string, unknown> | null;
-    const activeSubRow = subRow ?? (
-      entRow && (entRow.status === 'active' || entRow.status === 'trialing')
-        ? entRow
-        : undefined
-    );
-
-    if (activeSubRow) {
-      const existingPlan = String(activeSubRow.plan ?? '').toLowerCase();
-      const existingCycle = String(activeSubRow.billing_cycle ?? '').toLowerCase();
-      const periodEnd = activeSubRow.current_period_end;
-      const subscriptionId = String(activeSubRow.provider_subscription_id ?? '');
-      const stillCurrent =
-        !periodEnd || new Date(String(periodEnd)).getTime() > Date.now();
-      if (stillCurrent && existingPlan !== 'free' && existingPlan !== '') {
-        if (existingPlan === plan && (!existingCycle || existingCycle === cycle)) {
-          sendError(
-            res,
-            409,
-            'SUBSCRIPTION_ALREADY_ACTIVE',
-            `Your ${MAVLY_PLANS[plan].name} subscription is already active.`
-          );
-          return;
-        }
-        if (subscriptionId && isMavlyPlanId(plan)) {
-          try {
-            const dodo = new DodoClient(config.dodo);
-            const verified = await verifyLiveSubscriptionForPlanChange(
-              db,
-              dodo,
-              config,
-              auth.user.id
-            );
-            if (!verified.ok) {
-              sendError(res, verified.status, verified.code, verified.message);
-              return;
-            }
-            const { context } = verified;
-            const targetCycle: MavlyBillingCycle = isMavlyBillingCycle(body.cycle)
-              ? body.cycle
-              : context.currentCycle;
-            const cycleProductId = productIdForCycle(config.dodo, plan, targetCycle);
-            if (!cycleProductId || isDuplicatePlanProductId(config.dodo, plan, targetCycle)) {
-              sendError(
-                res,
-                503,
-                'PLAN_UNAVAILABLE',
-                `${MAVLY_PLANS[plan].name} is not available for ${targetCycle} billing right now.`
-              );
-              return;
-            }
-            const policy = resolvePlanChangePolicy({
-              currentPlan: context.currentPlan,
-              currentCycle: context.currentCycle,
-              targetPlan: plan,
-              targetCycle,
-            });
-            const nextMinor = authoritativeAmountMinor(plan, targetCycle);
-            const attemptId = makeAttemptId(body.attemptId);
-            const returnUrl = billingReturnUrl(config, body, {
-              attemptId,
-              kind: 'plan_change',
-            });
-            const changeResult = await dodo.changePlan({
-              subscriptionId: context.subscriptionId,
-              productId: cycleProductId,
-              prorationBillingMode: policy.prorationBillingMode,
-              onPaymentFailure: policy.onPaymentFailure,
-              collectViaPaymentLink: policy.collectViaPaymentLink,
-              cancelOlderPaymentLink: policy.collectViaPaymentLink,
-              effectiveAt: policy.effectiveAt,
-              returnUrl,
-              idempotencyKey: makeIdempotencyKey('mavly_change_plan', [
-                auth.user.id,
-                attemptId,
-                context.subscriptionId,
-                plan,
-                targetCycle,
-              ]),
-            });
-
-            if (changeResult.payment_link) {
-              const sessionKey = changeResult.payment_id ?? `pc_${attemptId}`;
-              try {
-                await db.rpc('record_checkout_session_v2', {
-                  p_provider: 'dodo',
-                  p_session_id: sessionKey,
-                  p_user_id: auth.user.id,
-                  p_user_email: auth.user.email,
-                  p_plan: MAVLY_PLANS[plan].recordName,
-                  p_billing_cycle: targetCycle,
-                  p_amount_minor: nextMinor,
-                  p_currency: 'USD',
-                  p_attempt_id: attemptId,
-                  p_checkout_kind: 'plan_change',
-                  p_product_id: cycleProductId,
-                  p_checkout_url: changeResult.payment_link,
-                  p_target_subscription_id: context.subscriptionId,
-                  p_expires_at: changeResult.expires_on,
-                });
-              } catch {
-                // ignore
-              }
-
-              res.setHeader('Cache-Control', 'no-store');
-              res.json({
-                errors: null,
-                data: {
-                  requiresPaymentAction: true,
-                  checkoutUrl: changeResult.payment_link,
-                  sessionId: sessionKey,
-                  attemptId,
-                  plan,
-                  billingCycle: targetCycle,
-                  amountMinor: nextMinor,
-                  currency: 'USD',
-                },
-              });
-              return;
-            }
-
-            const remote = await billing
-              .reconcileSubscription(db, context.subscriptionId, auth.user.id)
-              .catch((reconcileErr) => {
-                console.warn('[billing] checkout plan-switch reconcile failed', {
-                  subscriptionId: context.subscriptionId,
-                  error:
-                    reconcileErr instanceof Error
-                      ? reconcileErr.message
-                      : String(reconcileErr),
-                });
-                return null;
-              });
-            if (remote && remote.product_id && remote.product_id !== cycleProductId) {
-              sendError(
-                res,
-                402,
-                'PLAN_CHANGE_PAYMENT_REQUIRED',
-                'Payment did not succeed, so your existing plan was kept unchanged.'
-              );
-              return;
-            }
-            await billing.reconcileUserReferrals(db, auth.user.id);
-            const entitlement = await billing.readEntitlement(db, auth.user.id);
-            res.setHeader('Cache-Control', 'no-store');
-            res.json({
-              errors: null,
-              data: {
-                requiresPaymentAction: false,
-                attemptId,
-                plan: entitlement.plan,
-                status: entitlement.status,
-                billingCycle: entitlement.billingCycle,
-              },
-            });
-            return;
-          } catch (err) {
-            const mapped = mapDodoPlanChangeError(err);
-            console.error('[billing] checkout plan switch failed', {
-              status: mapped.status,
-              code: mapped.code,
-              error: err instanceof Error ? err.message : String(err),
-            });
-            sendError(res, mapped.status, mapped.code, mapped.message);
-            return;
-          }
-        }
-
-        // An active subscription that cannot be switched (missing provider
-        // subscription id, or an unrecognised plan) must never fall through to
-        // a fresh checkout: that would open a second, overlapping subscription
-        // and charge the customer twice. Return a clear, actionable error.
-        sendError(
-          res,
-          409,
-          'SUBSCRIPTION_CHANGE_UNAVAILABLE',
-          'Your current subscription cannot be switched automatically right now. Please contact support and we will move you to the new plan without charging you twice.'
-        );
-        return;
-      }
+    const lockState = await loadSubscriptionLockState(db, auth.user.id);
+    if (!lockState.ok) {
+      sendError(
+        res,
+        503,
+        'BILLING_STATE_UNAVAILABLE',
+        'Your subscription state could not be verified. Please try again.'
+      );
+      return;
     }
+    if (lockState.blocking) {
+      sendSubscriptionLockedError(res);
+      return;
+    }
+
+    const { data: customerMap } = await db
+      .from('mavly_dodo_customers')
+      .select('provider_customer_id')
+      .eq('mavly_user_id', auth.user.id)
+      .maybeSingle();
 
     const amountMinor = authoritativeAmountMinor(plan, cycle);
     const dodo = new DodoClient(config.dodo);
@@ -1539,6 +1396,22 @@ export function createBillingRouter(config: ServerConfig): Router {
 
     const { client: adminClient } = getSupabaseAdminClient(config);
     const db = adminClient ?? auth.client;
+
+    const lockState = await loadSubscriptionLockState(db, auth.user.id);
+    if (!lockState.ok) {
+      sendError(
+        res,
+        503,
+        'BILLING_STATE_UNAVAILABLE',
+        'Your subscription state could not be verified. Please try again.'
+      );
+      return;
+    }
+    if (lockState.blocking) {
+      sendSubscriptionLockedError(res);
+      return;
+    }
+
     const dodo = new DodoClient(config.dodo);
 
     const verified = await verifyLiveSubscriptionForPlanChange(
@@ -1693,6 +1566,22 @@ export function createBillingRouter(config: ServerConfig): Router {
 
     const { client: adminClient } = getSupabaseAdminClient(config);
     const db = adminClient ?? auth.client;
+
+    const lockState = await loadSubscriptionLockState(db, auth.user.id);
+    if (!lockState.ok) {
+      sendError(
+        res,
+        503,
+        'BILLING_STATE_UNAVAILABLE',
+        'Your subscription state could not be verified. Please try again.'
+      );
+      return;
+    }
+    if (lockState.blocking) {
+      sendSubscriptionLockedError(res);
+      return;
+    }
+
     const dodo = new DodoClient(config.dodo);
 
     const verified = await verifyLiveSubscriptionForPlanChange(

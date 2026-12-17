@@ -1,7 +1,10 @@
 /**
- * Comprehensive verification tests for Dodo proration preview, Adaptive
- * Currency INR/USD breakdown, subscription eligibility checks, cycle switching,
- * preview-to-execution consistency, and Decimal.js minor-unit math.
+ * Plan-change routes are now locked by the one-active-subscription policy.
+ *
+ * These tests verify that /change-plan/preview and /change-plan reject every
+ * active subscription (including scheduled cancellation) with 409
+ * ACTIVE_SUBSCRIPTION_LOCKED before calling Dodo, and preserve the pure
+ * proration/currency/preview helper behavior used elsewhere.
  */
 import assert from 'node:assert/strict';
 import http from 'node:http';
@@ -450,155 +453,83 @@ async function postJson(
   return { status: res.status, body: (await res.json()) as Row };
 }
 
-test('1. Starter -> Pro preview parses INR Adaptive Currency, GST tax, unused-time line items, settlement USD, and future renewal', async () => {
+const LOCKED_CODE = 'ACTIVE_SUBSCRIPTION_LOCKED';
+const LOCKED_MESSAGE =
+  'You already have an active subscription. Plan changes are unavailable until your current billing period ends.';
+
+function assertLocked(res: { status: number; body: Row }) {
+  assert.equal(res.status, 409);
+  assert.equal(res.body.success, false);
+  assert.equal(res.body.code, LOCKED_CODE);
+  assert.equal(res.body.message, LOCKED_MESSAGE);
+  const errors = res.body.errors as Row;
+  assert.equal(errors.errorCode, LOCKED_CODE);
+  assert.equal(errors.errorMessage, LOCKED_MESSAGE);
+  assert.equal(res.body.data, null);
+}
+
+test('1. Active subscription preview is rejected before calling Dodo (no session/entitlement/credits)', async () => {
   const state = makeState();
   await withServer(state, async (baseUrl) => {
     const res = await postJson(baseUrl, '/api/billing/change-plan/preview', {
       plan: 'pro',
       cycle: 'monthly',
     });
-    assert.equal(res.status, 200);
-    const data = res.body.data as Row;
-    assert.equal(data.targetPlan, 'Pro');
-    assert.equal(data.prorationBillingMode, 'prorated_immediately');
-    assert.equal(data.currentCredits, 100);
-    assert.equal(data.targetCredits, 150);
-
-    const recurring = data.recurringPlanPrice as Row;
-    assert.equal(recurring.amountMinor, 2900);
-    assert.equal(recurring.currency, 'USD');
-
-    const immediate = data.immediateCharge as Row;
-    assert.equal(immediate.totalAmountMinor, 113042);
-    assert.equal(immediate.currency, 'INR');
-    assert.equal(immediate.taxMinor, 17244);
-    assert.equal(immediate.subtotalAmountMinor, 95798);
-    assert.equal(immediate.settlementAmountMinor, 1357);
-    assert.equal(immediate.settlementCurrency, 'USD');
-    assert.equal(immediate.unusedPlanCreditMinor, -145360);
-    assert.equal(immediate.newPlanChargeMinor, 241158);
-    assert.equal((immediate.lineItems as Row[]).length, 2);
-
-    const future = data.futurePayments as Row;
-    assert.equal(future.nextRenewalAmountMinor, 284567);
-    assert.equal(future.currency, 'INR');
-    assert.ok(future.nextBillingDate);
-
-    // Ensure no checkout or mutation was triggered by preview.
-    assert.equal(
-      state.dodoRequests.some((r) => r.path.endsWith('/change-plan')),
-      false
-    );
-    assert.equal(
-      state.dodoRequests.some((r) => r.path === '/checkouts'),
-      false
-    );
+    assertLocked(res);
+    assert.equal(state.dodoRequests.length, 0);
+    assert.equal(state.checkoutSessions.length, 0);
+    assert.equal(state.subscriptions[0].plan, 'Starter');
+    assert.equal(state.entitlements[0].plan, 'Starter');
   });
 });
 
-test('2 & 3. Starter -> Agency and Pro -> Agency upgrades use prorated_immediately & payment link consistently across preview & confirm', async () => {
-  const state = makeState();
-  await withServer(state, async (baseUrl) => {
-    const previewRes = await postJson(baseUrl, '/api/billing/change-plan/preview', {
-      plan: 'agency',
-      cycle: 'monthly',
+test('2 & 3. Active subscriptions cannot confirm any upgrade or downgrade route', async () => {
+  for (const [plan, cycle] of [
+    ['pro', 'monthly'],
+    ['agency', 'monthly'],
+    ['starter', 'yearly'],
+  ] as const) {
+    const state = makeState();
+    await withServer(state, async (baseUrl) => {
+      const res = await postJson(baseUrl, '/api/billing/change-plan', {
+        plan,
+        cycle,
+        attemptId: `att_${plan}_${cycle}`,
+      });
+      assertLocked(res);
+      assert.equal(state.dodoRequests.length, 0);
+      assert.equal(state.checkoutSessions.length, 0);
+      assert.equal(state.subscriptions[0].plan, 'Starter');
+      assert.equal(state.entitlements[0].plan, 'Starter');
     });
-    assert.equal(previewRes.status, 200);
-    const previewData = previewRes.body.data as Row;
-    const immediate = previewData.immediateCharge as Row;
-
-    const confirmRes = await postJson(baseUrl, '/api/billing/change-plan', {
-      plan: 'agency',
-      cycle: 'monthly',
-      attemptId: 'att_agency_1',
-      preview: {
-        previewedAt: previewData.previewedAt,
-        totalAmountMinor: immediate.totalAmountMinor,
-        currency: immediate.currency,
-        prorationBillingMode: previewData.prorationBillingMode,
-      },
-    });
-    assert.equal(confirmRes.status, 200);
-    const confirmData = confirmRes.body.data as Row;
-    assert.equal(confirmData.requiresPaymentAction, true);
-    assert.equal(
-      confirmData.checkoutUrl,
-      'https://test.checkout.dodopayments.com/pay_upgrade_preview_1'
-    );
-
-    const changeCall = state.dodoRequests.find((r) => r.path.endsWith('/change-plan'));
-    assert.ok(changeCall);
-    assert.equal(changeCall.body.product_id, 'pdt_agency_monthly');
-    assert.equal(changeCall.body.proration_billing_mode, 'prorated_immediately');
-    assert.equal(changeCall.body.collect_via_payment_link, true);
-    assert.equal(changeCall.body.effective_at, 'immediately');
-    assert.equal(changeCall.body.on_payment_failure, 'prevent_change');
-
-    // Recorded checkout session stores actual provider immediate charge & currency, not USD catalog placeholder.
-    assert.equal(state.checkoutSessions.length, 1);
-    assert.equal(state.checkoutSessions[0].p_amount_minor, 113042);
-    assert.equal(state.checkoutSessions[0].p_currency, 'INR');
-  });
+  }
 });
 
-test('4. Downgrades (Pro -> Starter, Agency -> Pro) use prorated_immediately_keep_cycle without payment link', async () => {
+test('4. Downgrades cannot execute as a $0 switch while the subscription is active', async () => {
   const state = makeState();
   state.subscriptions[0].plan = 'Agency';
   state.subscriptions[0].provider_product_id = 'pdt_agency_monthly';
   state.entitlements[0].plan = 'Agency';
-  state.changePlanReturnsLink = false;
-  state.previewResponse = {
-    immediate_charge: {
-      summary: {
-        currency: 'USD',
-        total_amount: 0,
-        tax: 0,
-        customer_credits: 1500,
-        customer_credits_currency: 'USD',
-      },
-      line_items: [],
-    },
-    future_payments: [
-      {
-        billing_date: state.subscriptions[0].current_period_end,
-        amount: 2900,
-        currency: 'USD',
-        tax: 0,
-      },
-    ],
-  };
-
   await withServer(state, async (baseUrl) => {
     const previewRes = await postJson(baseUrl, '/api/billing/change-plan/preview', {
       plan: 'pro',
       cycle: 'monthly',
     });
-    assert.equal(previewRes.status, 200);
-    const previewData = previewRes.body.data as Row;
-    assert.equal(previewData.isUpgrade, false);
-    assert.equal(previewData.prorationBillingMode, 'prorated_immediately_keep_cycle');
-    assert.equal((previewData.immediateCharge as Row).customerCreditsMinor, 1500);
+    assertLocked(previewRes);
 
     const confirmRes = await postJson(baseUrl, '/api/billing/change-plan', {
       plan: 'pro',
       cycle: 'monthly',
-      preview: {
-        previewedAt: previewData.previewedAt,
-        totalAmountMinor: 0,
-        currency: 'USD',
-        prorationBillingMode: previewData.prorationBillingMode,
-      },
     });
-    assert.equal(confirmRes.status, 200);
-    const changeCall = state.dodoRequests.find((r) => r.path.endsWith('/change-plan'));
-    assert.ok(changeCall);
-    assert.equal(changeCall.body.proration_billing_mode, 'prorated_immediately_keep_cycle');
-    assert.equal(changeCall.body.collect_via_payment_link, undefined);
-    assert.equal(state.subscriptions[0].plan, 'Pro');
+    assertLocked(confirmRes);
+
+    assert.equal(state.dodoRequests.length, 0);
+    assert.equal(state.subscriptions[0].plan, 'Agency');
+    assert.equal(state.entitlements[0].plan, 'Agency');
   });
 });
 
-test('5 & 6. Monthly -> Yearly upgrade and Yearly -> Monthly downgrade policies select correct product and mode', () => {
+test('5 & 6. Plan-change policy helper still resolves upgrade/downgrade modes for internal consistency', () => {
   const sameTierUp = resolvePlanChangePolicy({
     currentPlan: 'starter',
     currentCycle: 'monthly',
@@ -607,16 +538,6 @@ test('5 & 6. Monthly -> Yearly upgrade and Yearly -> Monthly downgrade policies 
   });
   assert.equal(sameTierUp.isUpgrade, true);
   assert.equal(sameTierUp.prorationBillingMode, 'prorated_immediately');
-  assert.equal(sameTierUp.collectViaPaymentLink, true);
-
-  const crossTierFromYearly = resolvePlanChangePolicy({
-    currentPlan: 'starter',
-    currentCycle: 'yearly',
-    targetPlan: 'pro',
-    targetCycle: 'monthly',
-  });
-  assert.equal(crossTierFromYearly.isUpgrade, true);
-  assert.equal(crossTierFromYearly.prorationBillingMode, 'prorated_immediately');
 
   const sameTierDown = resolvePlanChangePolicy({
     currentPlan: 'pro',
@@ -626,28 +547,31 @@ test('5 & 6. Monthly -> Yearly upgrade and Yearly -> Monthly downgrade policies 
   });
   assert.equal(sameTierDown.isUpgrade, false);
   assert.equal(sameTierDown.prorationBillingMode, 'prorated_immediately_keep_cycle');
-  assert.equal(sameTierDown.collectViaPaymentLink, false);
 });
 
-test('7 & 8. Scheduled cancellation and expired/cancelled subscriptions are rejected before calling Dodo change-plan', async () => {
+test('7 & 8. Scheduled cancellation stays locked; expired subscription has no change-plan path', async () => {
   const scheduledState = makeState();
+  scheduledState.subscriptions[0].status = 'cancelled';
+  scheduledState.subscriptions[0].cancel_at_next_billing_date = true;
+  scheduledState.entitlements[0].status = 'cancelled';
+  scheduledState.entitlements[0].cancel_at_next_billing_date = true;
   scheduledState.remoteSubOverrides = { cancel_at_next_billing_date: true };
   await withServer(scheduledState, async (baseUrl) => {
     const res = await postJson(baseUrl, '/api/billing/change-plan/preview', {
       plan: 'pro',
       cycle: 'monthly',
     });
-    assert.equal(res.status, 409);
-    assert.equal((res.body.errors as Row).errorCode, 'SUBSCRIPTION_CANCEL_SCHEDULED');
-    assert.equal(
-      scheduledState.dodoRequests.some((r) => r.path.includes('change-plan')),
-      false
-    );
+    assertLocked(res);
+    assert.equal(scheduledState.dodoRequests.length, 0);
   });
 
-  const cancelledState = makeState();
-  cancelledState.remoteSubOverrides = { status: 'cancelled' };
-  await withServer(cancelledState, async (baseUrl) => {
+  const expiredState = makeState();
+  const pastEnd = new Date(Date.now() - 24 * 3600_000).toISOString();
+  expiredState.subscriptions[0].status = 'expired';
+  expiredState.subscriptions[0].current_period_end = pastEnd;
+  expiredState.entitlements[0].status = 'expired';
+  expiredState.entitlements[0].current_period_end = pastEnd;
+  await withServer(expiredState, async (baseUrl) => {
     const res = await postJson(baseUrl, '/api/billing/change-plan', {
       plan: 'pro',
       cycle: 'monthly',
@@ -655,100 +579,63 @@ test('7 & 8. Scheduled cancellation and expired/cancelled subscriptions are reje
     assert.equal(res.status, 409);
     assert.equal((res.body.errors as Row).errorCode, 'SUBSCRIPTION_NOT_ACTIVE');
     assert.equal(
-      cancelledState.dodoRequests.some((r) => r.path.endsWith('/change-plan')),
+      expiredState.dodoRequests.some(
+        (r) => r.path.endsWith('/change-plan') || r.path.endsWith('/change-plan/preview')
+      ),
       false
     );
   });
 });
 
-test('9. Stale or changed preview amount stops execution cleanly with 409 PREVIEW_PRICE_CHANGED and updatedPreview', async () => {
-  const state = makeState();
-  await withServer(state, async (baseUrl) => {
-    // Customer previewed ₹1,130.42, then Dodo recalculates to ₹1,150.00 before confirm.
-    const changedRes = await postJson(baseUrl, '/api/billing/change-plan', {
-      plan: 'pro',
-      cycle: 'monthly',
-      preview: {
-        previewedAt: new Date().toISOString(),
-        totalAmountMinor: 115000,
-        currency: 'INR',
-        prorationBillingMode: 'prorated_immediately',
-      },
-    });
-    assert.equal(changedRes.status, 409);
-    assert.equal((changedRes.body.errors as Row).errorCode, 'PREVIEW_PRICE_CHANGED');
-    const updatedPreview = (changedRes.body.data as Row).updatedPreview as Row;
-    assert.equal((updatedPreview.immediateCharge as Row).totalAmountMinor, 113042);
-    assert.equal(
-      state.dodoRequests.some((r) => r.path.endsWith('/change-plan')),
-      false,
-      'must not call Dodo change-plan when preview total differs'
-    );
-
-    // Expired preview (> 5 minutes old) also stops and asks for re-confirmation.
-    const staleRes = await postJson(baseUrl, '/api/billing/change-plan', {
-      plan: 'pro',
-      cycle: 'monthly',
-      preview: {
-        previewedAt: new Date(Date.now() - 6 * 60 * 1000).toISOString(),
-        totalAmountMinor: 113042,
-        currency: 'INR',
-        prorationBillingMode: 'prorated_immediately',
-      },
-    });
-    assert.equal(staleRes.status, 409);
-    assert.equal((staleRes.body.errors as Row).errorCode, 'PREVIEW_PRICE_CHANGED');
-  });
-});
-
-test('10. Provider errors map cleanly instead of opaque HTTP 502', async () => {
+test('9. Locked change-plan never calls Dodo, previews, or records checkout sessions', async () => {
   const state = makeState();
   state.previewError = {
     status: 422,
     code: 'UNSUPPORTED_OPERATION',
-    message: 'Collect plan change payments by payment link is not enabled.',
+    message: 'should not be reached',
   };
   await withServer(state, async (baseUrl) => {
-    const res = await postJson(baseUrl, '/api/billing/change-plan/preview', {
-      plan: 'pro',
+    const preview = await postJson(baseUrl, '/api/billing/change-plan/preview', {
+      plan: 'agency',
+      cycle: 'yearly',
     });
-    assert.equal(res.status, 422);
-    assert.equal((res.body.errors as Row).errorCode, 'PAYMENT_LINK_CAPABILITY_DISABLED');
+    const confirm = await postJson(baseUrl, '/api/billing/change-plan', {
+      plan: 'agency',
+      cycle: 'yearly',
+    });
+    assertLocked(preview);
+    assertLocked(confirm);
+    assert.equal(state.dodoRequests.length, 0);
+    assert.equal(state.checkoutSessions.length, 0);
   });
+});
 
-  const rateLimited = makeState();
-  rateLimited.changePlanError = {
+test('10. Locked responses remain 409 independent of provider configuration errors', async () => {
+  const state = makeState();
+  state.changePlanError = {
     status: 429,
     code: 'RATE_LIMIT',
     message: 'Too many requests',
   };
-  await withServer(rateLimited, async (baseUrl) => {
+  await withServer(state, async (baseUrl) => {
     const res = await postJson(baseUrl, '/api/billing/change-plan', {
       plan: 'pro',
     });
-    assert.equal(res.status, 503);
-    assert.equal((res.body.errors as Row).errorCode, 'PROVIDER_RATE_LIMITED');
+    assertLocked(res);
+    assert.equal(state.dodoRequests.length, 0);
   });
 });
 
-test('11. Duplicate plan-change confirmation requests re-use deterministic Idempotency-Key', async () => {
+test('11. Duplicate confirm requests are both rejected with the exact lock response', async () => {
   const state = makeState();
   await withServer(state, async (baseUrl) => {
-    const payload = {
-      plan: 'pro',
-      cycle: 'monthly',
-      attemptId: 'att_dup_same_1',
-    };
+    const payload = { plan: 'pro', cycle: 'monthly', attemptId: 'att_dup_same_1' };
     const first = await postJson(baseUrl, '/api/billing/change-plan', payload);
     const second = await postJson(baseUrl, '/api/billing/change-plan', payload);
-    assert.equal(first.status, 200);
-    assert.equal(second.status, 200);
-    const calls = state.dodoRequests.filter((r) => r.path.endsWith('/change-plan'));
-    assert.equal(calls.length, 2);
-    assert.equal(
-      calls[0].headers['idempotency-key'],
-      calls[1].headers['idempotency-key']
-    );
+    assertLocked(first);
+    assertLocked(second);
+    assert.equal(state.dodoRequests.length, 0);
+    assert.equal(state.checkoutSessions.length, 0);
   });
 });
 
@@ -817,251 +704,6 @@ test('13. DodoClient.previewChangePlan normalizes new_plan even when subscriptio
   assert.equal(preview.new_plan?.recurring_pre_tax_amount, 241158);
 });
 
-test('14. Persisted previewId: unchanged preview confirms cleanly; consumed ID cannot be double-clicked', async () => {
-  const state = makeState();
-  await withServer(state, async (baseUrl) => {
-    const prevRes = await postJson(baseUrl, '/api/billing/change-plan/preview', {
-      plan: 'pro',
-      cycle: 'monthly',
-    });
-    assert.equal(prevRes.status, 200);
-    const previewData = prevRes.body.data as Row;
-    const previewId = String(previewData.previewId);
-    assert.ok(previewId);
-
-    const confirmRes = await postJson(baseUrl, '/api/billing/change-plan', {
-      plan: 'pro',
-      cycle: 'monthly',
-      previewId,
-      attemptId: 'att_first_confirm',
-    });
-    assert.equal(confirmRes.status, 200);
-    assert.equal((confirmRes.body.data as Row).requiresPaymentAction, true);
-
-    // Double-click / replay of the same consumed previewId must be rejected cleanly.
-    const replayRes = await postJson(baseUrl, '/api/billing/change-plan', {
-      plan: 'pro',
-      cycle: 'monthly',
-      previewId,
-      attemptId: 'att_second_confirm',
-    });
-    assert.equal(replayRes.status, 409);
-    assert.equal((replayRes.body.errors as Row).errorCode, 'PREVIEW_SUPERSEDED');
-  });
-});
-
-test('15. Material change issues new previewId, rejects stale ID, and accepts updatedPreviewId', async () => {
-  const state = makeState();
-  await withServer(state, async (baseUrl) => {
-    const prevRes = await postJson(baseUrl, '/api/billing/change-plan/preview', {
-      plan: 'pro',
-      cycle: 'monthly',
-    });
-    assert.equal(prevRes.status, 200);
-    const firstPreview = prevRes.body.data as Row;
-    const firstPreviewId = String(firstPreview.previewId);
-
-    // Dodo price increases materially (₹1,130.42 -> ₹1,185.00) before user confirms.
-    const summary = (state.previewResponse.immediate_charge as Row).summary as Row;
-    summary.total_amount = 118500;
-
-    const firstConfirm = await postJson(baseUrl, '/api/billing/change-plan', {
-      plan: 'pro',
-      cycle: 'monthly',
-      previewId: firstPreviewId,
-      attemptId: 'att_mat_1',
-    });
-    assert.equal(firstConfirm.status, 409);
-    assert.equal((firstConfirm.body.errors as Row).errorCode, 'PREVIEW_PRICE_CHANGED');
-
-    const updatedPreview = (firstConfirm.body.data as Row).updatedPreview as Row;
-    const updatedPreviewId = String(updatedPreview.previewId);
-    assert.ok(updatedPreviewId);
-    assert.notEqual(updatedPreviewId, firstPreviewId);
-    assert.equal((updatedPreview.immediateCharge as Row).totalAmountMinor, 118500);
-
-    // Trying to reuse the old superseded previewId must be rejected without calling change-plan.
-    const staleConfirm = await postJson(baseUrl, '/api/billing/change-plan', {
-      plan: 'pro',
-      cycle: 'monthly',
-      previewId: firstPreviewId,
-      attemptId: 'att_mat_stale',
-    });
-    assert.equal(staleConfirm.status, 409);
-    assert.equal((staleConfirm.body.errors as Row).errorCode, 'PREVIEW_SUPERSEDED');
-    assert.equal(
-      state.dodoRequests.some((r) => r.path.endsWith('/change-plan')),
-      false
-    );
-
-    // Confirming with the NEW updatedPreviewId succeeds on the first try.
-    const finalConfirm = await postJson(baseUrl, '/api/billing/change-plan', {
-      plan: 'pro',
-      cycle: 'monthly',
-      previewId: updatedPreviewId,
-      attemptId: 'att_mat_2',
-    });
-    assert.equal(finalConfirm.status, 200);
-    assert.equal((finalConfirm.body.data as Row).requiresPaymentAction, true);
-  });
-});
-
-test('16. Minor time-based proration drift (1-5 paise) does NOT trap customer in PREVIEW_PRICE_CHANGED loop', async () => {
-  const state = makeState();
-  await withServer(state, async (baseUrl) => {
-    const prevRes = await postJson(baseUrl, '/api/billing/change-plan/preview', {
-      plan: 'pro',
-      cycle: 'monthly',
-    });
-    const firstPreview = prevRes.body.data as Row;
-    const previewId = String(firstPreview.previewId);
-
-    // Simulate 15 seconds elapsing under prorated_immediately: 113042 -> 113044 (+2 paise)
-    const summary = (state.previewResponse.immediate_charge as Row).summary as Row;
-    summary.total_amount = 113044;
-
-    const confirmRes = await postJson(baseUrl, '/api/billing/change-plan', {
-      plan: 'pro',
-      cycle: 'monthly',
-      previewId,
-      attemptId: 'att_minor_drift',
-    });
-    assert.equal(confirmRes.status, 200);
-    assert.equal((confirmRes.body.data as Row).requiresPaymentAction, true);
-  });
-});
-
-test('17. Cross-user previewId is rejected with 403 PREVIEW_FORBIDDEN and zero data leak', async () => {
-  const state = makeState();
-  await withServer(state, async (baseUrl) => {
-    const prevRes = await postJson(baseUrl, '/api/billing/change-plan/preview', {
-      plan: 'pro',
-      cycle: 'monthly',
-    });
-    assert.equal(prevRes.status, 200);
-    const victimPreviewId = String((prevRes.body.data as Row).previewId);
-
-    // Add an active subscription for the other user so subscription check passes first.
-    state.subscriptions.push({
-      provider_subscription_id: 'sub_other_user',
-      user_id: OTHER_USER_ID,
-      plan: 'Starter',
-      status: 'active',
-      billing_cycle: 'monthly',
-      provider_product_id: 'pdt_starter_monthly',
-      current_period_end: state.subscriptions[0].current_period_end,
-    });
-    state.entitlements.push({
-      mavly_user_id: OTHER_USER_ID,
-      plan: 'Starter',
-      status: 'active',
-      provider: 'dodo',
-      provider_subscription_id: 'sub_other_user',
-      billing_cycle: 'monthly',
-      current_period_end: state.subscriptions[0].current_period_end,
-    });
-
-    const hijackRes = await postJson(
-      baseUrl,
-      '/api/billing/change-plan',
-      {
-        plan: 'pro',
-        cycle: 'monthly',
-        previewId: victimPreviewId,
-      },
-      OTHER_ACCESS_TOKEN
-    );
-    assert.equal(hijackRes.status, 403);
-    assert.equal((hijackRes.body.errors as Row).errorCode, 'PREVIEW_FORBIDDEN');
-    assert.equal(hijackRes.body.data, null);
-  });
-});
-
-test('18. Final checkout payment amount mismatch stops redirect and demands renewed confirmation', async () => {
-  const state = makeState();
-  // Dodo preview quoted 113042 INR, but GET /payments/:id returns 125000 INR.
-  state.paymentDetailsOverride = {
-    total_amount: 125000,
-    currency: 'INR',
-  };
-
-  await withServer(state, async (baseUrl) => {
-    const prevRes = await postJson(baseUrl, '/api/billing/change-plan/preview', {
-      plan: 'pro',
-      cycle: 'monthly',
-    });
-    const previewId = String((prevRes.body.data as Row).previewId);
-
-    const confirmRes = await postJson(baseUrl, '/api/billing/change-plan', {
-      plan: 'pro',
-      cycle: 'monthly',
-      previewId,
-      attemptId: 'att_mismatch_1',
-    });
-    assert.equal(confirmRes.status, 409);
-    assert.equal((confirmRes.body.errors as Row).errorCode, 'PREVIEW_PRICE_CHANGED');
-    assert.equal(state.checkoutSessions.length, 0);
-  });
-});
-
-test('19. Corrupted/mislabeled futurePayments currency (327792 paired with USD for $29 plan) falls back safely to $29/month', async () => {
-  const state = makeState();
-  // Reproduce the exact reported bug: Dodo returns 327792 (INR paise + 18% GST)
-  // paired with currency: USD (or omitted currency falling back to new_plan.currency USD).
-  state.previewResponse.future_payments = [
-    {
-      billing_date: '2027-01-16T00:00:00Z',
-      amount: 327792,
-      currency: 'USD',
-      tax: 50002,
-    },
-  ];
-  (state.previewResponse.new_plan as Row).currency = 'USD';
-  (state.previewResponse.new_plan as Row).recurring_pre_tax_amount = 277790;
-
-  await withServer(state, async (baseUrl) => {
-    const res = await postJson(baseUrl, '/api/billing/change-plan/preview', {
-      plan: 'pro',
-      cycle: 'monthly',
-    });
-    assert.equal(res.status, 200);
-    const data = res.body.data as Row;
-    const future = data.futurePayments as Row;
-    assert.equal(future.localizedConfirmed, false);
-    assert.equal(future.nextRenewalAmountMinor, null);
-    assert.equal(future.currency, null);
-    assert.equal(future.fallbackRecurringAmountMinor, 2900);
-    assert.equal(future.fallbackRecurringCurrency, 'USD');
-    assert.equal(future.nextBillingDate, '2027-01-16T00:00:00Z');
-  });
-});
-
-test('20. FuturePayments without explicit currency on item never inherits USD from new_plan for localized INR amount', async () => {
-  const state = makeState();
-  state.previewResponse.future_payments = [
-    {
-      billing_date: '2027-01-16T00:00:00Z',
-      amount: 327792,
-      tax: 50002,
-    },
-  ];
-  (state.previewResponse.new_plan as Row).currency = 'USD';
-  (state.previewResponse.new_plan as Row).recurring_pre_tax_amount = 277790;
-
-  await withServer(state, async (baseUrl) => {
-    const res = await postJson(baseUrl, '/api/billing/change-plan/preview', {
-      plan: 'pro',
-      cycle: 'monthly',
-    });
-    assert.equal(res.status, 200);
-    const future = (res.body.data as Row).futurePayments as Row;
-    assert.equal(future.localizedConfirmed, false);
-    assert.equal(future.nextRenewalAmountMinor, null);
-    assert.equal(future.currency, null);
-    assert.equal(future.fallbackRecurringAmountMinor, 2900);
-  });
-});
-
 test('21. Currency-aware proration rounding tolerance & financial comparison rules', () => {
   assert.equal(
     prorationMinorUnitTolerance('INR', 113042, 'prorated_immediately'),
@@ -1098,7 +740,6 @@ test('21. Currency-aware proration rounding tolerance & financial comparison rul
     futureRenewalConfirmed: true,
   };
 
-  // 2-paisa time drift is tolerated
   const driftRes = comparePreviewFinancials(base, {
     ...base,
     immediateTotalMinor: 113044,
@@ -1106,7 +747,6 @@ test('21. Currency-aware proration rounding tolerance & financial comparison rul
   });
   assert.equal(driftRes.materialChange, false);
 
-  // ₹20 material price increase triggers materialChange
   const materialRes = comparePreviewFinancials(base, {
     ...base,
     immediateTotalMinor: 115042,
@@ -1114,48 +754,4 @@ test('21. Currency-aware proration rounding tolerance & financial comparison rul
   });
   assert.equal(materialRes.materialChange, true);
   assert.equal(materialRes.reason, 'immediate_charge_changed');
-});
-
-test('22. Stored previewId expires after 5-minute TTL and returns fresh previewId for confirmation', async (t) => {
-  const state = makeState();
-  const baseNow = Date.now();
-  t.mock.timers.enable({ apis: ['Date'], now: baseNow });
-  try {
-    await withServer(state, async (baseUrl) => {
-      const prevRes = await postJson(baseUrl, '/api/billing/change-plan/preview', {
-        plan: 'pro',
-        cycle: 'monthly',
-      });
-      assert.equal(prevRes.status, 200);
-      const firstId = String((prevRes.body.data as Row).previewId);
-
-      // Advance clock past the 5-minute TTL.
-      t.mock.timers.tick(6 * 60 * 1000);
-
-      const expiredConfirm = await postJson(baseUrl, '/api/billing/change-plan', {
-        plan: 'pro',
-        cycle: 'monthly',
-        previewId: firstId,
-        attemptId: 'att_ttl_1',
-      });
-      assert.equal(expiredConfirm.status, 409);
-      assert.equal((expiredConfirm.body.errors as Row).errorCode, 'PREVIEW_PRICE_CHANGED');
-      assert.equal((expiredConfirm.body.data as Row).reason, 'PREVIEW_EXPIRED');
-
-      const refreshed = (expiredConfirm.body.data as Row).updatedPreview as Row;
-      const newId = String(refreshed.previewId);
-      assert.ok(newId);
-      assert.notEqual(newId, firstId);
-
-      const confirmUpdated = await postJson(baseUrl, '/api/billing/change-plan', {
-        plan: 'pro',
-        cycle: 'monthly',
-        previewId: newId,
-        attemptId: 'att_ttl_2',
-      });
-      assert.equal(confirmUpdated.status, 200);
-    });
-  } finally {
-    t.mock.timers.reset();
-  }
 });

@@ -1,6 +1,6 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
-import { AlertCircle, ArrowRight, Check, Loader2, RefreshCw, ShieldCheck, X } from 'lucide-react';
+import { AlertCircle, ArrowRight, Check, Loader2, Lock, RefreshCw, ShieldCheck, X } from 'lucide-react';
 import { MavlyButton } from './MavlyButton';
 import { useAuth } from '../context/AuthContext';
 import { useEntitlements } from '../hooks/useEntitlements';
@@ -500,29 +500,55 @@ export const PricingSection: React.FC<PricingSectionProps> = ({
   const isYearly = billing === 'yearly';
   const isDashboard = variant === 'dashboard';
   const isAuthenticated = Boolean(accessToken) && authStatus === 'authenticated';
-  const canChangeActiveSub =
-    (effectiveSubscriptionStatus === 'active' ||
-      effectiveSubscriptionStatus === 'trialing') &&
-    (effectivePlanKey === 'starter' ||
-      effectivePlanKey === 'pro' ||
-      effectivePlanKey === 'agency');
-  // A cancelled subscription that still has time left on its paid period is
-  // still the customer's current plan. It must be shown as Current Plan and
-  // must never be sold to them a second time.
+
+  // One active subscription = no further plan switching. Once a paid plan is
+  // active (including a scheduled cancellation that still has paid time left),
+  // the current plan is shown as Current Plan and every other paid plan is
+  // locked until the billing period actually ends.
+  const nowMs = Date.now();
+  const normalizedSubStatus = (effectiveSubscriptionStatus ?? '').trim().toLowerCase();
+  const parsePeriodEnd = (value: string | null | undefined): number | null => {
+    if (!value) return null;
+    const parsed = Date.parse(value);
+    return Number.isFinite(parsed) ? parsed : null;
+  };
+  const entitlementPeriodEndMs = parsePeriodEnd(
+    entitlements?.currentPeriodEnd ?? null
+  );
+  const fallbackPeriodEndMs = parsePeriodEnd(
+    subscriptionFallback?.currentPeriodEnd ?? null
+  );
+  const knownPeriodEndMs =
+    entitlementPeriodEndMs !== null ? entitlementPeriodEndMs : fallbackPeriodEndMs;
+  const hasKnownPeriodExpired =
+    knownPeriodEndMs !== null && knownPeriodEndMs <= nowMs;
+  const isPaidStatus = [
+    'active',
+    'trialing',
+    'past_due',
+    'paused',
+    'unpaid',
+  ].includes(normalizedSubStatus);
+  const isCancelledStatus =
+    normalizedSubStatus === 'cancelled' || normalizedSubStatus === 'canceled';
+  const hasPaidPlanKey =
+    effectivePlanKey === 'starter' ||
+    effectivePlanKey === 'pro' ||
+    effectivePlanKey === 'agency';
   const hasActivePaidSub =
-    (canChangeActiveSub ||
-      ((effectiveSubscriptionStatus === 'cancelled' ||
-        effectiveSubscriptionStatus === 'canceled') &&
+    hasPaidPlanKey &&
+    normalizedSubStatus !== 'expired' &&
+    ((isPaidStatus &&
+      (Boolean(entitlements?.entitled) || !hasKnownPeriodExpired)) ||
+      (isCancelledStatus &&
         (Boolean(entitlements?.entitled) ||
-          Boolean(subscriptionFallback?.currentPeriodEnd)))) &&
-    (effectivePlanKey === 'starter' ||
-      effectivePlanKey === 'pro' ||
-      effectivePlanKey === 'agency');
+          (knownPeriodEndMs !== null && knownPeriodEndMs > nowMs))));
   const activePaidPlanId: MavlyPlanId | null = hasActivePaidSub
     ? (effectivePlanKey as MavlyPlanId)
     : null;
-  const activeCycle: BillingCycle =
-    effectiveBillingCycle === 'yearly' ? 'yearly' : 'monthly';
+  const [lockedPlanModal, setLockedPlanModal] = useState<{
+    planName: string;
+  } | null>(null);
 
   const pendingMode = pendingAction?.mode ?? null;
   const pendingPlanId = pendingAction?.plan.id ?? null;
@@ -590,6 +616,70 @@ export const PricingSection: React.FC<PricingSectionProps> = ({
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [pendingAction, submitting]);
+
+  useEffect(() => {
+    if (!lockedPlanModal) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setLockedPlanModal(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [lockedPlanModal]);
+
+  // Show the subscription-locked popup if a locked checkout is reached via a
+  // frontend route/query (for example /dashboard/pricing?plan=pro&checkout=1)
+  // or if any checkout request returns ACTIVE_SUBSCRIPTION_LOCKED.
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+
+    if (hasActivePaidSub && activePaidPlanId) {
+      const params = new URLSearchParams(window.location.search);
+      const planParam =
+        params.get('plan') ??
+        params.get('planId') ??
+        params.get('plan_id') ??
+        params.get('checkoutPlan') ??
+        params.get('checkout_plan') ??
+        params.get('upgrade') ??
+        params.get('switch') ??
+        params.get('changePlan') ??
+        params.get('change_plan') ??
+        '';
+      const requestedPlan = planParam.trim().toLowerCase();
+      const hasCheckoutIntent =
+        params.has('plan') ||
+        params.has('planId') ||
+        params.has('plan_id') ||
+        params.has('checkoutPlan') ||
+        params.has('checkout_plan') ||
+        params.has('upgrade') ||
+        params.has('switch') ||
+        params.has('changePlan') ||
+        params.has('change_plan') ||
+        params.get('checkout') === '1';
+      if (
+        hasCheckoutIntent &&
+        (requestedPlan === 'starter' ||
+          requestedPlan === 'pro' ||
+          requestedPlan === 'agency')
+      ) {
+        setLockedPlanModal({
+          planName:
+            requestedPlan.charAt(0).toUpperCase() + requestedPlan.slice(1),
+        });
+      }
+    }
+
+    const onLocked = () => {
+      setLockedPlanModal({
+        planName: activePaidPlanId
+          ? activePaidPlanId.charAt(0).toUpperCase() + activePaidPlanId.slice(1)
+          : 'Current plan',
+      });
+    };
+    window.addEventListener('mavly:subscription-locked', onLocked);
+    return () => window.removeEventListener('mavly:subscription-locked', onLocked);
+  }, [hasActivePaidSub, activePaidPlanId]);
 
   const handleConfirmAction = async () => {
     if (!pendingAction || submitting || submittingRef.current) return;
@@ -793,31 +883,15 @@ export const PricingSection: React.FC<PricingSectionProps> = ({
               hasActivePaidSub &&
               paidPlanId !== null &&
               activePaidPlanId === paidPlanId;
-            const isCurrentPlanAndCycle = isCurrentTier && activeCycle === billing;
-            const isSameTierDifferentCycle =
-              isCurrentTier && activeCycle !== billing;
-            const isUpgradeTarget =
-              canChangeActiveSub &&
-              paidPlanId !== null &&
-              activePaidPlanId !== null &&
-              PLAN_RANK[paidPlanId] > PLAN_RANK[activePaidPlanId];
-            const isDowngradeTarget =
-              canChangeActiveSub &&
-              paidPlanId !== null &&
-              activePaidPlanId !== null &&
-              PLAN_RANK[paidPlanId] < PLAN_RANK[activePaidPlanId];
-
-            const buttonLabel = isCurrentPlanAndCycle
+            // Any other paid plan is locked for the active billing period.
+            // Plan switching (upgrade, downgrade, or cycle change) is disabled.
+            const isLockedPlan =
+              hasActivePaidSub && paidPlanId !== null && !isCurrentTier;
+            const buttonLabel = isCurrentTier
               ? 'Current Plan'
-              : isSameTierDifferentCycle
-                ? canChangeActiveSub && effectiveChangePlan
-                  ? `Switch to ${billing === 'yearly' ? 'Yearly' : 'Monthly'}`
-                  : 'Manage Billing Cycle'
-                : isUpgradeTarget
-                  ? `Upgrade to ${plan.name}`
-                  : isDowngradeTarget
-                    ? `Switch to ${plan.name}`
-                    : plan.ctaLabel;
+              : isLockedPlan
+                ? 'Locked'
+                : plan.ctaLabel;
 
             return (
               <motion.article
@@ -830,10 +904,17 @@ export const PricingSection: React.FC<PricingSectionProps> = ({
                   delay: 0.06 + index * 0.06,
                   ease: easeMinimal,
                 }}
+                onClick={
+                  isLockedPlan
+                    ? () => setLockedPlanModal({ planName: plan.name })
+                    : undefined
+                }
                 className={`flex flex-col justify-between rounded-2xl border bg-[var(--color-surface)] p-6 transition-colors duration-200 shadow-[var(--color-shadow-card)] sm:p-7 ${
-                  isCurrentTier || plan.highlighted
+                  isCurrentTier || (plan.highlighted && !isLockedPlan)
                     ? 'border-[var(--color-accent)]/65 hover:border-[var(--color-accent)]'
-                    : 'border-[var(--color-border)] hover:border-[var(--color-accent)]/55'
+                    : isLockedPlan
+                      ? 'cursor-pointer border-[var(--color-border)] opacity-80'
+                      : 'border-[var(--color-border)] hover:border-[var(--color-accent)]/55'
                 }`}
               >
                 <div>
@@ -845,6 +926,11 @@ export const PricingSection: React.FC<PricingSectionProps> = ({
                     {isCurrentTier ? (
                       <span className="rounded-md bg-[var(--color-accent-tint)] px-2 py-0.5 text-[11px] font-semibold text-[var(--color-accent)]">
                         Current Plan
+                      </span>
+                    ) : isLockedPlan ? (
+                      <span className="inline-flex items-center gap-1 rounded-md border border-[var(--color-divider)] bg-[var(--color-surface-subtle)] px-2 py-0.5 text-[11px] font-semibold text-[var(--color-text-muted)]">
+                        <Lock className="h-3 w-3" strokeWidth={2} aria-hidden="true" />
+                        Locked
                       </span>
                     ) : (
                       plan.highlighted && (
@@ -978,30 +1064,27 @@ export const PricingSection: React.FC<PricingSectionProps> = ({
                 </div>
 
                 {/* Aligned Stationary CTA Button */}
-                <div className="mt-8 pt-2">
+                <div className="relative mt-8 pt-2">
                   <MavlyButton
                     variant={
-                      isCurrentPlanAndCycle
+                      isCurrentTier || isLockedPlan
                         ? 'secondary'
-                        : plan.highlighted || isUpgradeTarget
+                        : plan.highlighted
                           ? 'primary'
                           : 'secondary'
                     }
                     size="md"
                     fullWidth
-                    disabled={isCurrentPlanAndCycle || isCheckoutBusy}
+                    disabled={
+                      isCurrentTier || isLockedPlan || isCheckoutBusy
+                    }
+                    aria-disabled={isLockedPlan || isCurrentTier}
                     onClick={() => {
-                      if (isCurrentPlanAndCycle || isCheckoutBusy) return;
-                      if (isCustom || (!isAuthenticated && !isDashboard) || !effectiveSelectPlan) {
-                        onNavigateToLogin();
+                      if (isCurrentTier || isLockedPlan || isCheckoutBusy) {
                         return;
                       }
-                      if (canChangeActiveSub && effectiveChangePlan && (!isCurrentTier || isSameTierDifferentCycle)) {
-                        setPendingAction({
-                          mode: 'plan_change',
-                          plan: plan as PlanSpec & { id: MavlyPlanId },
-                          cycle: billing,
-                        });
+                      if (isCustom || (!isAuthenticated && !isDashboard) || !effectiveSelectPlan) {
+                        onNavigateToLogin();
                         return;
                       }
                       // Never start a fresh checkout for a plan the customer
@@ -1025,8 +1108,23 @@ export const PricingSection: React.FC<PricingSectionProps> = ({
                     }}
                   >
                     <span>{buttonLabel}</span>
-                    {!isCurrentPlanAndCycle && <ArrowRight className="h-4 w-4" />}
+                    {isLockedPlan ? (
+                      <Lock className="h-4 w-4" strokeWidth={2} aria-hidden="true" />
+                    ) : (
+                      !isCurrentTier && <ArrowRight className="h-4 w-4" />
+                    )}
                   </MavlyButton>
+                  {isLockedPlan && (
+                    <button
+                      type="button"
+                      aria-label={`${plan.name} plan is locked. View subscription details.`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setLockedPlanModal({ planName: plan.name });
+                      }}
+                      className="absolute inset-0 z-10 cursor-not-allowed rounded-lg focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)]/30"
+                    />
+                  )}
                 </div>
               </motion.article>
             );
@@ -1457,6 +1555,74 @@ export const PricingSection: React.FC<PricingSectionProps> = ({
                 ) : (
                   <ArrowRight className="h-4 w-4" strokeWidth={1.9} />
                 )}
+              </MavlyButton>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Subscription-locked modal — shown for locked plan clicks/routes */}
+      {lockedPlanModal && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="subscription-locked-title"
+          className="fixed inset-0 z-[80] flex items-center justify-center bg-black/50 p-4 backdrop-blur-[2px]"
+          onClick={() => setLockedPlanModal(null)}
+        >
+          <div
+            className="w-full max-w-[500px] rounded-2xl border border-[var(--color-border)] bg-[var(--color-surface-elevated)] p-6 shadow-[var(--color-shadow-popover)]"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-start gap-3">
+                <span className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[var(--color-accent-tint)] text-[var(--color-accent)]">
+                  <Lock className="h-5 w-5" strokeWidth={2} aria-hidden="true" />
+                </span>
+                <div>
+                  <p className="text-[11px] font-semibold tracking-[0.08em] uppercase text-[var(--color-accent)]">
+                    Plan Locked
+                  </p>
+                  <h3
+                    id="subscription-locked-title"
+                    className="mt-1 text-[19px] font-semibold leading-snug tracking-[-0.02em] text-[var(--color-text-primary)]"
+                  >
+                    Your subscription is active
+                  </h3>
+                </div>
+              </div>
+              <button
+                type="button"
+                aria-label="Close subscription notice"
+                onClick={() => setLockedPlanModal(null)}
+                className="cursor-pointer rounded-lg p-1.5 text-[var(--color-text-muted)] transition-colors hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-text-primary)]"
+              >
+                <X className="h-4 w-4" strokeWidth={2} />
+              </button>
+            </div>
+
+            <p className="mt-4 whitespace-pre-line text-[13.5px] leading-relaxed text-[var(--color-text-secondary)]">
+              {'You have already purchased a subscription plan. You cannot upgrade or switch to another plan while your current subscription is active.\n\nYou can continue using your current plan and recharge additional credits whenever you need them.\n\nYou can select a new subscription plan after your current billing period ends.'}
+            </p>
+
+            <div className="mt-5 flex flex-wrap items-center justify-end gap-2.5">
+              <MavlyButton
+                variant="primary"
+                size="md"
+                onClick={() => {
+                  setLockedPlanModal(null);
+                  window.location.assign('/dashboard/credits');
+                }}
+              >
+                <span>Recharge Credits</span>
+                <ArrowRight className="h-4 w-4" strokeWidth={1.9} />
+              </MavlyButton>
+              <MavlyButton
+                variant="secondary"
+                size="md"
+                onClick={() => setLockedPlanModal(null)}
+              >
+                <span>Got it</span>
               </MavlyButton>
             </div>
           </div>
