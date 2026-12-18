@@ -5,6 +5,7 @@ import { useAuth } from '../../context/AuthContext';
 import {
   clearGenerationOperationId,
   generationOperationId,
+  shouldClearGenerationOperationId,
 } from '../../lib/generationOperation';
 import {
   deployTotalumProject,
@@ -917,8 +918,10 @@ export const ProjectWorkspacePage: React.FC<ProjectWorkspacePageProps> = ({
       setPendingUserMessages((prev) => prev.filter((p) => p.id !== pendingId));
       if (
         err instanceof TotalumApiClientError &&
-        err.status > 0 &&
-        err.status < 500
+        shouldClearGenerationOperationId({
+          status: err.status,
+          errorCode: err.errorCode,
+        })
       ) {
         clearGenerationOperationId();
       }

@@ -155,6 +155,45 @@ async function rpcEnforce(
 // 1. Migration 038 seeding
 // ---------------------------------------------------------------------------
 
+test('038: three-argument RPC signature, security, and grants match the backend call', async () => {
+  const db = await makeDb();
+  const rows = await db.query<{
+    sig: string;
+    proargnames: string[];
+    prosecdef: boolean;
+    proconfig: string[] | null;
+    service_exec: boolean;
+    anon_exec: boolean;
+  }>(
+    `select p.oid::regprocedure::text as sig,
+            p.proargnames,
+            p.prosecdef,
+            p.proconfig,
+            has_function_privilege('service_role', p.oid, 'EXECUTE') as service_exec,
+            has_function_privilege('anon', p.oid, 'EXECUTE') as anon_exec
+       from pg_proc p
+       join pg_namespace n on n.oid = p.pronamespace
+      where n.nspname = 'public'
+        and p.proname = 'enforce_project_limit'
+      order by p.oid::regprocedure::text`
+  );
+  const three = rows.rows.find((r) =>
+    r.sig.includes('enforce_project_limit(uuid,integer,jsonb)')
+  );
+  assert.ok(three, 'three-argument enforce_project_limit must exist');
+  assert.deepEqual(three!.proargnames, ['p_user_id', 'p_limit', 'p_record']);
+  assert.equal(three!.prosecdef, true, 'function stays SECURITY DEFINER');
+  assert.ok(
+    (three!.proconfig ?? []).some((v) => v.startsWith('search_path=')),
+    'function keeps a fixed search_path'
+  );
+  assert.equal(three!.service_exec, true, 'service_role can execute');
+  assert.equal(three!.anon_exec, false, 'anon cannot execute');
+  // 015 check-only two-argument form remains callable; 038 adds the
+  // three-argument form. Named-argument RPC calls resolve unambiguously.
+  assert.equal(rows.rows.length, 2);
+});
+
 test('038 seeds starter=10, pro=50, agency=200 project limits', async () => {
   const db = await makeDb();
   const rows = await db.query<{ plan_key: string; v: number }>(

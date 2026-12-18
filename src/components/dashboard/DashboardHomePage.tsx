@@ -26,6 +26,7 @@ import {
 import {
   clearGenerationOperationId,
   generationOperationId,
+  shouldClearGenerationOperationId,
 } from '../../lib/generationOperation';
 import {
   launchTotalumProject,
@@ -200,7 +201,13 @@ export const DashboardHomePage: React.FC<DashboardHomePageProps> = ({
     } catch (err) {
       let msg =
         err instanceof Error ? err.message : 'Unable to launch project.';
-      if (err instanceof TotalumApiClientError && err.status > 0 && err.status < 500) {
+      if (
+        err instanceof TotalumApiClientError &&
+        shouldClearGenerationOperationId({
+          status: err.status,
+          errorCode: err.errorCode,
+        })
+      ) {
         clearGenerationOperationId();
       }
       if (err instanceof TotalumApiClientError && err.retryAfterSeconds) {

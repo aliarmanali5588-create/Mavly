@@ -1894,6 +1894,33 @@ export class CreditEngine {
     return null;
   }
 
+  /**
+   * Latest operation for a project id, matching either the originally
+   * requested project id or the authoritative Totalum id. Used by launch
+   * idempotency so a retry with a fresh client operation id still replays the
+   * existing operation instead of creating a second remote project.
+   */
+  async getLatestLaunchOperationForProject(
+    userId: string,
+    projectId: string
+  ): Promise<GenerationOperation | null> {
+    const admin = this.admin();
+    if (!admin) return null;
+    const { data, error } = await admin
+      .from('generation_operations')
+      .select('*')
+      .eq('user_id', userId)
+      .or(`project_id.eq.${projectId},totalum_project_id.eq.${projectId}`)
+      .order('created_at', { ascending: false })
+      .limit(5);
+    if (error || !Array.isArray(data)) return null;
+    for (const row of data) {
+      const op = toGenerationOperation(row);
+      if (op) return op;
+    }
+    return null;
+  }
+
   async getGenerationOperationForRun(input: {
     userId: string;
     totalumProjectId: string;

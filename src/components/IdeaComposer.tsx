@@ -19,6 +19,7 @@ import {
 import {
   clearGenerationOperationId,
   generationOperationId,
+  shouldClearGenerationOperationId,
 } from '../lib/generationOperation';
 import {
   launchTotalumProject,
@@ -292,7 +293,13 @@ export const IdeaComposer: React.FC<IdeaComposerProps> = ({
 
       // A definitive rejection will never produce a run, so a retry should use
       // a fresh operation id. Ambiguous failures keep it for idempotent retry.
-      if (err instanceof TotalumApiClientError && err.status > 0 && err.status < 500) {
+      if (
+        err instanceof TotalumApiClientError &&
+        shouldClearGenerationOperationId({
+          status: err.status,
+          errorCode: err.errorCode,
+        })
+      ) {
         clearGenerationOperationId();
       }
 

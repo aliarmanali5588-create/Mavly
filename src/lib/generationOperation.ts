@@ -85,6 +85,27 @@ export function generationOperationId(
   return id;
 }
 
+/**
+ * True only for errors that definitively end this operation id. Retryable
+ * server states (pending verification, registration retry, 5xx, timeouts)
+ * must keep the id so the next click replays the same operation instead of
+ * starting a second remote project or credit reservation.
+ */
+export function shouldClearGenerationOperationId(input: {
+  status: number;
+  errorCode: string;
+}): boolean {
+  if (input.errorCode === 'LAUNCH_OPERATION_EXPIRED') return true;
+  if (input.status <= 0 || input.status >= 500) return false;
+  if (
+    input.errorCode === 'GENERATION_SUBMISSION_PENDING' ||
+    input.errorCode === 'PROJECT_NOT_PERSISTED'
+  ) {
+    return false;
+  }
+  return true;
+}
+
 /** Clears the stored id after a terminal outcome (success or rejection). */
 export function clearGenerationOperationId(): void {
   if (typeof window === 'undefined') return;

@@ -52,6 +52,11 @@ import { reconcileGenerationOperations } from '../credits/generationReconciler.t
 import { convertTotalumToMavly } from '../credits/creditMath.ts';
 import type { GenerationOperation } from '../credits/creditEngine.ts';
 import {
+  isActiveLaunchOperation,
+  isMissingRpcFunctionError,
+  isStaleLaunchOperation,
+} from '../launchRecoveryPolicy.ts';
+import {
   checkLimit,
   requireEntitlement,
   type EntitledRequest,
@@ -1437,10 +1442,19 @@ export function createTotalumRouter(config: ServerConfig): Router {
     '/projects/launch',
     requireEntitlement('website.generate'),
     async (req: AuthedRequest, res) => {
+    const rawRequestId = req.headers['x-request-id'];
+    const requestId =
+      typeof rawRequestId === 'string' && rawRequestId.trim()
+        ? rawRequestId.trim().slice(0, 120)
+        : randomUUID();
+    let launchUserId: string = req.verifiedUser?.id ?? '';
+    let launchProjectId = '';
+    let launchOperationId: string = randomUUID();
     try {
       const user = req.verifiedUser!;
       const client = req.supabaseAdmin!;
       const body = (req.body ?? {}) as Record<string, unknown>;
+      launchUserId = user.id;
 
       const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
       if (!prompt) {
@@ -1487,10 +1501,10 @@ export function createTotalumRouter(config: ServerConfig): Router {
       }
 
       // Launch requires a projectId: derive one when the caller did not pick it.
-      const launchProjectId =
+      launchProjectId =
         requestedProjectId ?? deriveLaunchProjectId(label, prompt);
 
-      const launchOperationId =
+      launchOperationId =
         typeof body.operationId === 'string' && body.operationId.trim()
           ? body.operationId.trim().slice(0, 120)
           : randomUUID();
@@ -1520,6 +1534,7 @@ export function createTotalumRouter(config: ServerConfig): Router {
         }
       } catch (limitError) {
         console.error('[totalum] project limit check failed:', {
+          requestId,
           error:
             limitError instanceof Error
               ? limitError.message
@@ -1534,20 +1549,156 @@ export function createTotalumRouter(config: ServerConfig): Router {
         return;
       }
 
+      console.info('[totalum] project launch start', {
+        requestId,
+        operationId: launchOperationId,
+        userId: user.id,
+        projectId: launchProjectId,
+        launchState: 'validated',
+      });
+
+      // Idempotent replay by project id: if this project is already registered
+      // for the caller, return it. A lost response or a retry with a fresh
+      // client operation id must not create a second remote project.
+      let existingProjectBeforeLaunch = await getOwnedProjectFromDb(
+        client,
+        launchProjectId,
+        user.id,
+        config.hmacSecret
+      );
+      if (!existingProjectBeforeLaunch) {
+        // Totalum may have suffixed the requested id on an earlier launch.
+        // Resolve the stored row through requested_project_id as well.
+        const requestedLookup = await client
+          .from('totalum_projects')
+          .select('project_id')
+          .eq('owner_id', user.id)
+          .eq('requested_project_id', launchProjectId)
+          .limit(1)
+          .maybeSingle();
+        if (requestedLookup.error) {
+          console.error('[totalum] project launch replay lookup failed', {
+            requestId,
+            operationId: launchOperationId,
+            userId: user.id,
+            projectId: launchProjectId,
+            failureStage: 'idempotency_lookup',
+            errorCode: requestedLookup.error.code ?? 'LOOKUP_FAILED',
+            retryability: 'retryable',
+          });
+          sendError(
+            res,
+            503,
+            'PROJECT_REGISTRATION_FAILED',
+            'Unable to check your project state right now. Please retry in a moment.',
+            { retryable: true },
+            5
+          );
+          return;
+        }
+        const requestedRowId = asString(requestedLookup.data?.project_id);
+        if (requestedRowId) {
+          existingProjectBeforeLaunch = await getOwnedProjectFromDb(
+            client,
+            requestedRowId,
+            user.id,
+            config.hmacSecret
+          );
+        }
+      }
+      if (existingProjectBeforeLaunch) {
+        console.info('[totalum] project launch replay (existing project)', {
+          requestId,
+          operationId: launchOperationId,
+          userId: user.id,
+          projectId: existingProjectBeforeLaunch.project_id,
+          launchState: 'registered',
+          idempotentReplay: true,
+        });
+        res.status(200).json({
+          errors: null,
+          data: {
+            project: normalizeRemoteProjectSnapshot(
+              null,
+              existingProjectBeforeLaunch
+            ),
+            projectId: existingProjectBeforeLaunch.project_id,
+            requestedProjectId,
+            label: existingProjectBeforeLaunch.label,
+            agent: {
+              started: true,
+              status: existingProjectBeforeLaunch.agent_status,
+              runId: null,
+              expectedMinutes: null,
+            },
+            agentRunId: null,
+            tier: normalizeAgentTier(existingProjectBeforeLaunch.default_tier),
+            creditLimits: existingProjectBeforeLaunch.credit_limits,
+            idempotentReplay: true,
+          },
+        });
+        return;
+      }
+
+      // Idempotent replay by project regardless of client operation id. If an
+      // active launch operation already exists for this project id, replay it
+      // instead of reserving credits again or launching a duplicate project.
+      let priorLaunchOperation: GenerationOperation | null = null;
+      try {
+        const prior = await creditEngine.getLatestLaunchOperationForProject(
+          user.id,
+          launchProjectId
+        );
+        if (
+          prior &&
+          prior.client_operation_id !== launchOperationId &&
+          isActiveLaunchOperation(prior.state)
+        ) {
+          priorLaunchOperation = prior;
+        }
+      } catch (lookupErr) {
+        console.error('[totalum] launch operation lookup failed', {
+          requestId,
+          operationId: launchOperationId,
+          userId: user.id,
+          projectId: launchProjectId,
+          failureStage: 'idempotency_lookup',
+          error:
+            lookupErr instanceof Error ? lookupErr.message : String(lookupErr),
+        });
+      }
+
       // The launch starts the first generation run, so it is billable. The
       // operation id makes a retried submission idempotent: beginGenerationBilling
       // reserves once, claims the submission once and replays a submitted run.
-      const billing = await beginGenerationBilling({
-        config,
-        engine: creditEngine,
-        userId: user.id,
-        projectId: launchProjectId,
-        totalumProjectId: launchProjectId,
-        operationId: launchOperationId,
-        taskPrompt: prompt,
-        isNewProject: true,
-      });
+      const billing = priorLaunchOperation
+        ? ({
+            ok: true as const,
+            metered: true,
+            replay: Boolean(priorLaunchOperation.totalum_run_id),
+            shouldSubmit: false,
+            operation: priorLaunchOperation,
+          })
+        : await beginGenerationBilling({
+            config,
+            engine: creditEngine,
+            userId: user.id,
+            projectId: launchProjectId,
+            totalumProjectId: launchProjectId,
+            operationId: launchOperationId,
+            taskPrompt: prompt,
+            isNewProject: true,
+          });
       if (!billing.ok) {
+        console.error('[totalum] launch billing begin failed', {
+          requestId,
+          operationId: launchOperationId,
+          userId: user.id,
+          projectId: launchProjectId,
+          failureStage: 'billing_reservation',
+          errorCode: billing.code,
+          retryability: billing.status >= 500 ? 'retryable' : 'not_retryable',
+        });
         sendError(
           res,
           billing.status,
@@ -1559,44 +1710,322 @@ export function createTotalumRouter(config: ServerConfig): Router {
       }
 
       if (!billing.shouldSubmit) {
+        const operation = billing.operation;
         const recovered = await recoverExistingGeneration(billing, user.id);
-        if (recovered?.runId) {
-          const existing = await getOwnedProjectFromDb(
+        let recoveredRunId: string | null = recovered?.runId ?? null;
+        let remoteProject: Record<string, unknown> | null = null;
+        let remoteProjectStatus: number | null = null;
+
+        // When no run id is recorded, read the project directly. This repairs
+        // the historical partial-failure state (Totalum project exists, Mavly
+        // row missing) and safely closes an abandoned claim that never
+        // produced a remote project.
+        if (!recoveredRunId && operation) {
+          const remoteCheck = await callTotalumApi<Record<string, unknown>>(
+            config,
+            `/projects/${encodeURIComponent(
+              operation.totalum_project_id || launchProjectId
+            )}`,
+            { method: 'GET', timeoutMs: 20000 }
+          );
+          remoteProjectStatus = remoteCheck.status;
+          if (remoteCheck.ok && remoteCheck.data) {
+            remoteProject = remoteCheck.data;
+          }
+        }
+
+        if (operation && (recoveredRunId || remoteProject)) {
+          const recoveryProjectId =
+            operation.totalum_project_id ||
+            operation.project_id ||
+            launchProjectId;
+          let persisted = await getOwnedProjectFromDb(
             client,
-            billing.operation!.totalum_project_id,
+            recoveryProjectId,
             user.id,
             config.hmacSecret
           );
-          if (!existing) {
-            sendError(
-              res,
-              409,
-              'PROJECT_NOT_PERSISTED',
-              'That launch already started but its project is still being saved. Retry shortly.'
+          if (!persisted && recoveryProjectId !== launchProjectId) {
+            persisted = await getOwnedProjectFromDb(
+              client,
+              launchProjectId,
+              user.id,
+              config.hmacSecret
             );
-            return;
           }
-          res.json({
+
+          if (!persisted) {
+            if (!remoteProject) {
+              const snapshotRes = await callTotalumApi<
+                Record<string, unknown>
+              >(
+                config,
+                `/projects/${encodeURIComponent(recoveryProjectId)}`,
+                { method: 'GET', timeoutMs: 20000 }
+              );
+              if (snapshotRes.ok && snapshotRes.data) {
+                remoteProject = snapshotRes.data;
+              }
+            }
+            const recoveryRecord = {
+              project_id: recoveryProjectId,
+              requested_project_id:
+                requestedProjectId ??
+                (recoveryProjectId !== launchProjectId
+                  ? launchProjectId
+                  : null),
+              owner_email: user.email,
+              ownership_hmac: computeOwnershipHmac(
+                recoveryProjectId,
+                user.id,
+                config.hmacSecret
+              ),
+              label:
+                label ||
+                asString(remoteProject?.label) ||
+                recoveryProjectId,
+              description,
+              default_tier: tier,
+              credit_limits: creditLimits,
+              agent_status:
+                asString(remoteProject?.agentProcessStatus) ??
+                asString(remoteProject?.status) ??
+                'queued',
+              preview_url: normalizeTotalumUrl(
+                remoteProject?.temporalDevelopmentProjectUrl
+              ),
+              production_url: null,
+              deployment_status: 'not_deployed',
+              last_build_error: null,
+            } as unknown as Record<string, unknown>;
+
+            const enforcedRecovery = await client.rpc(
+              'enforce_project_limit',
+              {
+                p_user_id: user.id,
+                p_limit: precheckLimit > 0 ? precheckLimit : null,
+                p_record: recoveryRecord,
+              }
+            );
+            if (enforcedRecovery.error) {
+              const missingRpc = isMissingRpcFunctionError(
+                enforcedRecovery.error,
+                'enforce_project_limit'
+              );
+              console.error(
+                '[totalum] launch recovery project registration failed',
+                {
+                  requestId,
+                  operationId: launchOperationId,
+                  userId: user.id,
+                  projectId: recoveryProjectId,
+                  launchState: operation.state,
+                  rpc: 'enforce_project_limit',
+                  failureStage: 'project_registration',
+                  errorCode: missingRpc
+                    ? 'RPC_FUNCTION_MISSING'
+                    : enforcedRecovery.error.code ??
+                      'PROJECT_REGISTRATION_FAILED',
+                  retryability: 'retryable',
+                  billingReservation: operation.reservation_key,
+                }
+              );
+              sendError(
+                res,
+                503,
+                'PROJECT_REGISTRATION_FAILED',
+                'The project was created, but Mavly could not save it yet. Please retry in a moment.',
+                {
+                  retryable: true,
+                  operationId: launchOperationId,
+                },
+                5
+              );
+              return;
+            }
+            const recoveryOutcome = enforcedRecovery.data as {
+              ok?: boolean;
+              code?: string;
+              limit?: number | null;
+              current?: number | null;
+            } | null;
+            if (!recoveryOutcome || recoveryOutcome.ok !== true) {
+              if (recoveryOutcome?.code === 'LIMIT_REACHED') {
+                // This project already started remotely before the row was
+                // missing. Registering it is reconciliation, not a new
+                // creation, so it is grandfathered (existing users over the
+                // new seeded limit stay accessible). New launches still pass
+                // the strict limit check in the main path.
+                const grandfathered = await client.rpc(
+                  'enforce_project_limit',
+                  {
+                    p_user_id: user.id,
+                    p_limit: null,
+                    p_record: recoveryRecord,
+                  }
+                );
+                const grandfatheredOutcome = grandfathered.data as {
+                  ok?: boolean;
+                } | null;
+                if (grandfathered.error || grandfatheredOutcome?.ok !== true) {
+                  console.error(
+                    '[totalum] launch recovery grandfather registration failed',
+                    {
+                      requestId,
+                      operationId: launchOperationId,
+                      userId: user.id,
+                      projectId: recoveryProjectId,
+                      launchState: operation.state,
+                      rpc: 'enforce_project_limit',
+                      failureStage: 'project_registration',
+                      errorCode: 'PROJECT_REGISTRATION_FAILED',
+                      retryability: 'retryable',
+                    }
+                  );
+                  sendError(
+                    res,
+                    503,
+                    'PROJECT_REGISTRATION_FAILED',
+                    'The project was created, but Mavly could not save it yet. Please retry in a moment.',
+                    { retryable: true, operationId: launchOperationId },
+                    5
+                  );
+                  return;
+                }
+                console.warn('[totalum] launch recovery registered over-limit project', {
+                  requestId,
+                  operationId: launchOperationId,
+                  userId: user.id,
+                  projectId: recoveryProjectId,
+                  current: recoveryOutcome.current ?? null,
+                  limit: recoveryOutcome.limit ?? null,
+                  launchState: operation.state,
+                });
+              } else {
+                sendError(
+                  res,
+                  503,
+                  'PROJECT_LIMIT_CHECK_FAILED',
+                  'Your project limit could not be verified. Please try again.',
+                  { retryable: true },
+                  5
+                );
+                return;
+              }
+            }
+            persisted = await getOwnedProjectFromDb(
+              client,
+              recoveryProjectId,
+              user.id,
+              config.hmacSecret
+            );
+            if (!persisted) {
+              sendError(
+                res,
+                503,
+                'PROJECT_REGISTRATION_FAILED',
+                'The project was created, but Mavly could not save it yet. Please retry in a moment.',
+                {
+                  retryable: true,
+                  operationId: launchOperationId,
+                },
+                5
+              );
+              return;
+            }
+            console.info('[totalum] launch recovery registered project', {
+              requestId,
+              operationId: launchOperationId,
+              userId: user.id,
+              projectId: persisted.project_id,
+              previousLaunchState: operation.state,
+              launchState: 'registered',
+              billingReservation: operation.reservation_key,
+            });
+          }
+
+          // Finish the operation record only after the project row exists.
+          if (
+            operation.state === 'submitting' ||
+            operation.state === 'submission_unknown' ||
+            operation.state === 'reserved'
+          ) {
+            await completeGenerationSubmission({
+              engine: creditEngine,
+              operation,
+              runId: recoveredRunId,
+              totalumProjectId: persisted.project_id,
+            });
+          }
+
+          const recoveryWarnings = recoveredRunId
+            ? undefined
+            : [
+                'The build agent did not start; open the project to retry.',
+              ];
+          res.status(200).json({
             errors: null,
             data: {
-              project: normalizeRemoteProjectSnapshot(null, existing),
-              projectId: existing.project_id,
+              project: normalizeRemoteProjectSnapshot(
+                remoteProject,
+                persisted
+              ),
+              projectId: persisted.project_id,
               requestedProjectId,
-              label: existing.label,
+              label: persisted.label,
               agent: {
-                started: true,
-                status: recovered.status ?? existing.agent_status,
-                runId: recovered.runId,
+                started: Boolean(recoveredRunId),
+                status: recovered?.status ?? persisted.agent_status,
+                runId: recoveredRunId,
                 expectedMinutes: null,
+                ...(recoveryWarnings
+                  ? { warnings: recoveryWarnings }
+                  : {}),
               },
-              agentRunId: recovered.runId,
-              tier,
-              creditLimits: existing.credit_limits,
+              agentRunId: recoveredRunId,
+              tier: normalizeAgentTier(persisted.default_tier),
+              creditLimits: persisted.credit_limits,
               idempotentReplay: true,
             },
           });
           return;
         }
+
+        if (operation && isStaleLaunchOperation(operation)) {
+          const canClose =
+            remoteProjectStatus === 404 ||
+            (remoteProjectStatus === null && !operation.totalum_run_id);
+          if (canClose) {
+            await failGenerationSubmission({
+              engine: creditEngine,
+              operation,
+              reason: 'Launch operation expired before a remote project existed',
+              definitive: true,
+              config,
+            });
+            console.warn('[totalum] launch operation expired and released', {
+              requestId,
+              operationId: launchOperationId,
+              userId: user.id,
+              projectId: launchProjectId,
+              previousLaunchState: operation.state,
+              launchState: 'failed',
+              errorCode: 'LAUNCH_OPERATION_EXPIRED',
+              retryability: 'retryable',
+              billingReservation: operation.reservation_key,
+            });
+            sendError(
+              res,
+              409,
+              'LAUNCH_OPERATION_EXPIRED',
+              'The previous launch attempt did not start. Please try again.',
+              { retryable: true },
+              null
+            );
+            return;
+          }
+        }
+
         if (billing.replay) {
           sendError(
             res,
@@ -1611,7 +2040,8 @@ export function createTotalumRouter(config: ServerConfig): Router {
           409,
           'GENERATION_SUBMISSION_PENDING',
           'A previous launch attempt is still being verified. Please wait a moment and retry.',
-          { retryAfterSeconds: 10 }
+          { retryAfterSeconds: 10 },
+          10
         );
         return;
       }
@@ -1677,6 +2107,18 @@ export function createTotalumRouter(config: ServerConfig): Router {
         return;
       }
 
+      // Record the authoritative project id before any later step can fail so
+      // a retry/reconciler always looks up the right Totalum project.
+      if (
+        launchOperation &&
+        launchOperation.totalum_project_id !== authorativeProjectId
+      ) {
+        await creditEngine.setGenerationOperationProject(
+          launchOperation.id,
+          authorativeProjectId
+        );
+      }
+
       const agentSnapshot = readAgentLaunchSnapshot(returnedData);
       const launchWarnings: string[] = [...agentSnapshot.warnings];
 
@@ -1705,15 +2147,6 @@ export function createTotalumRouter(config: ServerConfig): Router {
               'The build agent did not start; open the project to retry.'
           );
         }
-      }
-
-      if (launchOperation) {
-        await completeGenerationSubmission({
-          engine: creditEngine,
-          operation: launchOperation,
-          runId: agentSnapshot.runId,
-          totalumProjectId: authorativeProjectId,
-        });
       }
 
       const ownershipHmac = computeOwnershipHmac(
@@ -1771,7 +2204,33 @@ export function createTotalumRouter(config: ServerConfig): Router {
           p_record: projectRecord as unknown as Record<string, unknown>,
         });
         if (enforced.error) {
-          throw new Error(enforced.error.message);
+          const missingRpc = isMissingRpcFunctionError(
+            enforced.error,
+            'enforce_project_limit'
+          );
+          console.error('[totalum] project registration RPC failed', {
+            requestId,
+            operationId: launchOperationId,
+            userId: user.id,
+            projectId: authorativeProjectId,
+            launchState: launchOperation?.state ?? 'submitting',
+            rpc: 'enforce_project_limit',
+            failureStage: 'project_registration',
+            errorCode: missingRpc
+              ? 'RPC_FUNCTION_MISSING'
+              : enforced.error.code ?? 'PROJECT_REGISTRATION_FAILED',
+            retryability: 'retryable',
+            billingReservation: launchOperation?.reservation_key ?? null,
+          });
+          sendError(
+            res,
+            503,
+            'PROJECT_REGISTRATION_FAILED',
+            'The project was created, but Mavly could not save it yet. Please retry in a moment.',
+            { retryable: true, operationId: launchOperationId },
+            5
+          );
+          return;
         }
         const outcome = enforced.data as {
           ok?: boolean;
@@ -1868,17 +2327,47 @@ export function createTotalumRouter(config: ServerConfig): Router {
       // exactly the "Project not found" dead end this guards against.
       if (!savedRow) {
         console.error('[totalum] launch persisted no owned row', {
+          requestId,
+          operationId: launchOperationId,
           projectId: authorativeProjectId,
           ownerId: user.id,
+          failureStage: 'project_registration',
+          errorCode: 'PROJECT_REGISTRATION_FAILED',
+          retryability: 'retryable',
         });
         sendError(
           res,
           503,
           'PROJECT_NOT_PERSISTED',
-          'The project was created but could not be saved to your account. Please retry.'
+          'The project was created but could not be saved to your account. Please retry.',
+          { retryable: true, operationId: launchOperationId },
+          5
         );
         return;
       }
+
+      // Mark the operation submitted only after the project row exists. If a
+      // later step fails, the operation stays recoverable instead of being
+      // reported as started with no owned project row.
+      if (launchOperation) {
+        await completeGenerationSubmission({
+          engine: creditEngine,
+          operation: launchOperation,
+          runId: agentSnapshot.runId,
+          totalumProjectId: authorativeProjectId,
+        });
+      }
+
+      console.info('[totalum] project launch registered', {
+        requestId,
+        operationId: launchOperationId,
+        userId: user.id,
+        projectId: authorativeProjectId,
+        previousLaunchState: launchOperation?.state ?? null,
+        launchState: 'registered',
+        alreadyStored: projectAlreadyStored,
+        billingReservation: launchOperation?.reservation_key ?? null,
+      });
 
       const mergedSnapshot = projectSnapshot
         ? normalizeRemoteProjectSnapshot(projectSnapshot, savedRow)
@@ -1906,13 +2395,21 @@ export function createTotalumRouter(config: ServerConfig): Router {
         return;
       }
       console.error('[totalum] project launch failed:', {
+        requestId,
+        operationId: launchOperationId,
+        userId: launchUserId,
+        projectId: launchProjectId,
+        failureStage: 'launch',
         error: err instanceof Error ? err.message : String(err),
+        retryability: 'retryable',
       });
       sendError(
         res,
         500,
         'LAUNCH_PROJECT_FAILED',
-        'Unable to launch the project right now. Please try again.'
+        'Unable to launch the project right now. Please try again.',
+        { retryable: true, operationId: launchOperationId },
+        5
       );
     }
   });

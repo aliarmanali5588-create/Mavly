@@ -33,7 +33,8 @@
     "test:cloudflare-dns": "tsx --test scripts/cloudflare-dns.test.ts",
     "test:migration-030": "tsx --test scripts/migration-030-removal.test.ts",
     "smoke:deploy": "tsx scripts/deploy-smoke.ts",
-    "smoke:local": "MAVLY_SMOKE_BASE_URL=http://localhost:3000 tsx scripts/deploy-smoke.ts"
+    "smoke:local": "MAVLY_SMOKE_BASE_URL=http://localhost:3000 tsx scripts/deploy-smoke.ts",
+    "test:launch-reliability": "tsx --test scripts/launch-reliability.test.ts"
   },
   "dependencies": {
     "@base-ui/react": "^1.9.0",
