@@ -1,7 +1,9 @@
 import { Router } from 'express';
 import type { ServerConfig } from '../config.ts';
+import { computeOwnershipHmac, isValidTotalumProjectId } from '../config.ts';
 import { requireMavlyAdmin, sendAdminError, type AdminRequest } from '../adminAuth.ts';
 import { getSupabaseAdminClient } from '../supabaseAdmin.ts';
+import { callTotalumApi } from '../totalumClient.ts';
 import { getCreditEngine } from '../credits/creditEngine.ts';
 import { toCreditEngineStatus } from '../credits/config.ts';
 import { fetchTotalumAccount, fetchTotalumCreditCosts } from '../credits/totalumMetering.ts';
@@ -19,6 +21,18 @@ import {
 import { loadAdminCostIntelligence } from '../credits/v2/repository.ts';
 
 type PendingReservationRow = Record<string, unknown>;
+
+/** Preview URL for a recovery row: Totalum's dev URL, scheme-normalized. */
+function normalizeRecoveryPreviewUrl(remote: Record<string, unknown>): string | null {
+  const value = remote.temporalDevelopmentProjectUrl;
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  const withScheme = /^https?:\/\//i.test(trimmed)
+    ? trimmed
+    : `https://${trimmed.replace(/^\/+/, '')}`;
+  return withScheme;
+}
 
 /**
  * Lists genuinely pending reservations. The SQL helper excludes reservations
@@ -272,6 +286,175 @@ export function createAdminCreditsRouter(config: ServerConfig): Router {
       limit: 200,
     });
     res.json({ errors: null, data: result });
+  });
+
+  /**
+   * Targeted recovery for a known orphaned remote project.
+   *
+   * Given the authoritative Totalum project id and the owner's Mavly user id,
+   * this verifies the remote project exists, verifies the owner through the
+   * original generation_operations record (never through name matching or
+   * possession of an API key alone), and re-registers the missing
+   * totalum_projects row through the atomic enforce_project_limit RPC.
+   * Idempotent: an existing owned row is reported, never duplicated.
+   *
+   * Body: { totalumProjectId: string, ownerId: string, label?: string }
+   */
+  router.post('/generation/recover-project', async (req: AdminRequest, res) => {
+    const adminClient = req.mavlyAdminSupabase ?? getSupabaseAdminClient(config).client;
+    if (!adminClient) {
+      sendAdminError(res, 503, 'CREDIT_ADMIN_UNAVAILABLE', 'Credit data is not configured.');
+      return;
+    }
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const totalumProjectId =
+      typeof body.totalumProjectId === 'string' ? body.totalumProjectId.trim() : '';
+    const ownerId = typeof body.ownerId === 'string' ? body.ownerId.trim() : '';
+    if (!totalumProjectId || !isValidTotalumProjectId(totalumProjectId)) {
+      sendAdminError(res, 400, 'INVALID_TOTALUM_PROJECT_ID', 'A valid Totalum project id is required.');
+      return;
+    }
+    if (!ownerId) {
+      sendAdminError(res, 400, 'OWNER_ID_REQUIRED', 'The owner user id is required.');
+      return;
+    }
+
+    // 1. Verify the remote project exists (authoritative source of truth).
+    const remoteRes = await callTotalumApi<Record<string, unknown>>(
+      config,
+      `/projects/${encodeURIComponent(totalumProjectId)}`,
+      { method: 'GET', timeoutMs: 20000 }
+    );
+    if (remoteRes.status === 404) {
+      sendAdminError(res, 404, 'REMOTE_PROJECT_NOT_FOUND', 'Totalum has no project with this id.');
+      return;
+    }
+    if (!remoteRes.ok || !remoteRes.data) {
+      sendAdminError(res, 502, 'REMOTE_LOOKUP_FAILED', 'Totalum could not be reached; retry.');
+      return;
+    }
+
+    // 2. Verify ownership through the original generation operation. An
+    // operation for this user referencing this project id (requested or
+    // authoritative) is the trusted link; without it we refuse to adopt.
+    const opRes = await adminClient
+      .from('generation_operations')
+      .select('id, user_id, project_id, totalum_project_id, state, created_at')
+      .eq('user_id', ownerId)
+      .or(`project_id.eq.${totalumProjectId},totalum_project_id.eq.${totalumProjectId}`)
+      .order('created_at', { ascending: false })
+      .limit(1);
+    if (opRes.error) {
+      sendAdminError(res, 500, 'OPERATION_LOOKUP_FAILED', 'Could not verify the ownership trail.');
+      return;
+    }
+    const owningOp = Array.isArray(opRes.data) ? opRes.data[0] : null;
+    if (!owningOp) {
+      sendAdminError(
+        res,
+        403,
+        'OWNERSHIP_UNVERIFIED',
+        'No generation operation links this user to this project. Refusing to adopt.'
+      );
+      return;
+    }
+
+    // 3. Idempotent registration through the atomic RPC (grandfathered with
+    //    a NULL limit: the remote project already exists and credits were
+    //    already reserved by the original operation). Ownership is anchored
+    //    to the operation found above, never to the request body.
+    const operation = owningOp as {
+      id: string;
+      user_id: string;
+      project_id: string;
+      totalum_project_id: string;
+    };
+    if (operation.user_id !== ownerId) {
+      sendAdminError(
+        res,
+        403,
+        'OWNERSHIP_MISMATCH',
+        'The operation trail belongs to a different user.'
+      );
+      return;
+    }
+    const ownerAuth = await adminClient.auth.admin.getUserById(ownerId);
+    const ownerEmail = ownerAuth.data?.user?.email ?? '';
+    if (!ownerEmail) {
+      sendAdminError(res, 400, 'OWNER_EMAIL_UNRESOLVED', 'Could not resolve the owner email for the row.');
+      return;
+    }
+    const existing = await adminClient
+      .from('totalum_projects')
+      .select('project_id, owner_id')
+      .eq('project_id', totalumProjectId)
+      .limit(1)
+      .maybeSingle();
+    if (existing.data && existing.data.owner_id === ownerId) {
+      res.json({ errors: null, data: { recovered: false, alreadyRegistered: true, ownerId, operationId: owningOp.id } });
+      return;
+    }
+    if (existing.data && existing.data.owner_id !== ownerId) {
+      sendAdminError(res, 409, 'PROJECT_ID_CONFLICT', 'This project id belongs to another owner.');
+      return;
+    }
+
+    const record = {
+      project_id: totalumProjectId,
+      requested_project_id:
+        typeof operation.project_id === 'string' &&
+        operation.project_id !== totalumProjectId
+          ? operation.project_id
+          : null,
+      owner_email: ownerEmail,
+      ownership_hmac: computeOwnershipHmac(totalumProjectId, ownerId, config.hmacSecret),
+      label:
+        (typeof body.label === 'string' && body.label.trim()) ||
+        (typeof remoteRes.data.label === 'string' && remoteRes.data.label.trim()) ||
+        totalumProjectId,
+      description: null,
+      default_tier: 'auto',
+      credit_limits: null,
+      agent_status:
+        (typeof remoteRes.data.agentProcessStatus === 'string' && remoteRes.data.agentProcessStatus) ||
+        (typeof remoteRes.data.status === 'string' && remoteRes.data.status) ||
+        'queued',
+      preview_url: normalizeRecoveryPreviewUrl(remoteRes.data),
+      production_url: null,
+      deployment_status: 'not_deployed',
+      last_build_error: null,
+    };
+    const enforced = await adminClient.rpc('enforce_project_limit', {
+      p_user_id: ownerId,
+      p_limit: null,
+      p_record: record,
+    });
+    if (enforced.error) {
+      sendAdminError(res, 500, 'RECOVERY_REGISTRATION_FAILED', enforced.error.message ?? 'RPC failed.');
+      return;
+    }
+    const outcome = enforced.data as { ok?: boolean; already_stored?: boolean } | null;
+    if (outcome?.ok !== true) {
+      sendAdminError(res, 500, 'RECOVERY_REGISTRATION_FAILED', 'enforce_project_limit did not accept the recovery record.');
+      return;
+    }
+    const verified = await adminClient
+      .from('totalum_projects')
+      .select('project_id, owner_id')
+      .eq('project_id', totalumProjectId)
+      .eq('owner_id', ownerId)
+      .limit(1)
+      .maybeSingle();
+    res.json({
+      errors: null,
+      data: {
+        recovered: !outcome.already_stored,
+        alreadyRegistered: Boolean(outcome.already_stored),
+        verified: Boolean(verified.data),
+        ownerId,
+        operationId: owningOp.id,
+      },
+    });
   });
 
   /** Clears the operational block on a reviewed unbilled overrun. */

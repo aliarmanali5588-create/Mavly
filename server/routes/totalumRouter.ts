@@ -2108,15 +2108,64 @@ export function createTotalumRouter(config: ServerConfig): Router {
       }
 
       // Record the authoritative project id before any later step can fail so
-      // a retry/reconciler always looks up the right Totalum project.
+      // a retry/reconciler always looks up the right Totalum project. The
+      // remote project already exists at this point: if this write cannot be
+      // verified, we must NOT proceed to registration with an operation whose
+      // stored id could be a suffix-less slug, because a later retry would
+      // then look up the wrong Totalum project and could create a duplicate.
       if (
         launchOperation &&
         launchOperation.totalum_project_id !== authorativeProjectId
       ) {
-        await creditEngine.setGenerationOperationProject(
+        const updated = await creditEngine.setGenerationOperationProject(
           launchOperation.id,
-          authorativeProjectId
+          authorativeProjectId,
+          { requestId, stage: 'launch_totalum_id_persistence' }
         );
+        if (!updated) {
+          console.error(
+            '[totalum] authoritative project id persistence failed',
+            {
+              requestId,
+              operationId: launchOperation.id,
+              userId: user.id,
+              projectId: authorativeProjectId,
+              requestedProjectId: launchProjectId,
+              failureStage: 'operation_project_persistence',
+              errorCode: 'PROJECT_ID_PERSISTENCE_FAILED',
+              retryability: 'retryable',
+              note: 'Remote project exists. The operation stays in submission_unknown so a retry reconciles it from the remote project before any new remote creation.',
+            }
+          );
+          // Keep the operation recoverable (never mark it submitted or fail
+          // it: the remote project exists) and tell the client to retry.
+          await creditEngine
+            .markGenerationSubmissionUnknown(
+              launchOperation.id,
+              'Authoritative Totalum project id could not be persisted'
+            )
+            .catch((markErr) => {
+              console.error(
+                '[totalum] markGenerationSubmissionUnknown failed after id persistence failure',
+                {
+                  requestId,
+                  operationId: launchOperation.id,
+                  projectId: authorativeProjectId,
+                  error:
+                    markErr instanceof Error ? markErr.message : String(markErr),
+                }
+              );
+            });
+          sendError(
+            res,
+            503,
+            'PROJECT_REGISTRATION_FAILED',
+            'The project was created, but Mavly could not save it yet. Please retry in a moment.',
+            { retryable: true, operationId: launchOperationId },
+            5
+          );
+          return;
+        }
       }
 
       const agentSnapshot = readAgentLaunchSnapshot(returnedData);

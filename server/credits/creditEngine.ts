@@ -1181,13 +1181,36 @@ export class CreditEngine {
     };
   }
 
-  /** Records the authoritative Totalum project id (often corrected on launch). */
+  /**
+   * Records the authoritative Totalum project id (often corrected on launch).
+   *
+   * Returns the updated operation on success, and `null` ONLY after a logged,
+   * structured failure. This write is the single durable trace of a real
+   * remote project id when Totalum suffixes the requested id, so swallowing
+   * the error here once turned recoverable launches into orphaned remote
+   * projects. Callers MUST treat `null` as a failure and keep the operation
+   * recoverable; they must never proceed as if the id were stored.
+   */
   async setGenerationOperationProject(
     operationId: string,
-    totalumProjectId: string
+    totalumProjectId: string,
+    context?: { requestId?: string; stage?: string }
   ): Promise<GenerationOperation | null> {
     const admin = this.admin();
-    if (!admin) return null;
+    if (!admin) {
+      console.error(
+        '[credits] setGenerationOperationProject: service-role client unavailable',
+        {
+          operationId,
+          totalumProjectId,
+          requestId: context?.requestId ?? null,
+          failureStage: context?.stage ?? 'operation_project_persistence',
+          errorCode: 'CREDIT_ENGINE_UNAVAILABLE',
+          retryability: 'retryable',
+        }
+      );
+      return null;
+    }
     const { data, error } = await admin.rpc(
       'generation_operation_set_project',
       {
@@ -1195,10 +1218,39 @@ export class CreditEngine {
         p_totalum_project_id: totalumProjectId,
       }
     );
-    if (error) return null;
-    return toGenerationOperation(
+    if (error) {
+      console.error(
+        '[credits] setGenerationOperationProject RPC failed',
+        {
+          operationId,
+          totalumProjectId,
+          requestId: context?.requestId ?? null,
+          failureStage: context?.stage ?? 'operation_project_persistence',
+          errorCode: error.code ?? 'OPERATION_PROJECT_PERSISTENCE_FAILED',
+          errorMessage: error.message,
+          retryability: 'retryable',
+        }
+      );
+      return null;
+    }
+    const operation = toGenerationOperation(
       (data as { operation?: unknown } | null)?.operation
     );
+    if (!operation) {
+      console.error(
+        '[credits] setGenerationOperationProject returned an invalid operation',
+        {
+          operationId,
+          totalumProjectId,
+          requestId: context?.requestId ?? null,
+          failureStage: context?.stage ?? 'operation_project_persistence',
+          errorCode: 'OPERATION_PROJECT_INVALID',
+          retryability: 'retryable',
+        }
+      );
+      return null;
+    }
+    return operation;
   }
 
   /** Persists the deterministic ledger reservation key for an operation. */

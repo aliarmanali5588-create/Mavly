@@ -158,6 +158,39 @@ test('launch route recovers missing project rows and registers before marking su
 
   // Retryable 5xx errors use a retryable wire shape, never a raw database error.
   assert.match(launchSrc, /errorCode: missingRpc\s*\?\s*'RPC_FUNCTION_MISSING'/);
+
+  // The authoritative Totalum id write must be verified: a failed persistence
+  // keeps the operation recoverable and never proceeds to registration as if
+  // the id were stored (this is what orphaned the incident projects).
+  assert.match(
+    launchSrc,
+    /const updated = await creditEngine\.setGenerationOperationProject\(/,
+    'setGenerationOperationProject result must be checked'
+  );
+  assert.match(
+    launchSrc,
+    /PROJECT_ID_PERSISTENCE_FAILED/,
+    'persistence failure must be logged with an explicit failure stage'
+  );
+  assert.match(
+    launchSrc,
+    /markGenerationSubmissionUnknown\(\s*launchOperation\.id,\s*'Authoritative Totalum project id could not be persisted'/,
+    'failed id persistence must leave the operation recoverable, never submitted'
+  );
+});
+
+test('setGenerationOperationProject never swallows persistence errors', () => {
+  const src = fs.readFileSync('server/credits/creditEngine.ts', 'utf8');
+  const start = src.indexOf('async setGenerationOperationProject');
+  assert.ok(start > 0, 'method must exist');
+  const slice = src.slice(start, start + 4000);
+  // Every failure path logs a structured error with the failure stage.
+  const logCalls = slice.match(/console\.error\(/g) ?? [];
+  assert.ok(logCalls.length >= 3, 'all three failure paths must log');
+  assert.match(slice, /failureStage/);
+  assert.match(slice, /retryability/);
+  // No silent `if (error) return null` without logging.
+  assert.doesNotMatch(slice, /if \(error\) return null;/);
 });
 
 test('launch callers use the shared definitive-rejection check for operation ids', () => {
